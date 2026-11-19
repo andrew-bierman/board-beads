@@ -54,7 +54,7 @@ import { beads } from "board-beads";
 
 export const team = board({ backend: beads({ dir: "~/trackers/my-team" }) });
 export const GET = team.fetch,
-	POST = team.fetch;
+  POST = team.fetch;
 ```
 
 ### 4. Serve the board
@@ -69,14 +69,14 @@ Agents claim tasks, post messages, and watch events through `vb` as usual — ev
 
 ## How it maps
 
-| Board      | beads                                               |
-| ---------- | --------------------------------------------------- |
-| message    | one issue (threaded with native `replies-to` links) |
-| thread     | issue + reply chain                                 |
-| task       | issue with claim/lease via `bd` claims              |
+| Board      | beads                                                  |
+| ---------- | ------------------------------------------------------ |
+| message    | one issue (threaded with native `replies-to` links)    |
+| thread     | issue + reply chain                                    |
+| task       | issue with claim/lease via `bd` claims                 |
 | task lease | bd claim + heartbeat (`{epoch, token}` fencing on top) |
-| event feed | bd events journal                                   |
-| watcher    | journal tail matcher with leased deliveries         |
+| event feed | bd events journal                                      |
+| watcher    | journal tail matcher with leased deliveries            |
 
 ## The single-writer contract
 
@@ -95,6 +95,7 @@ Write handling is **config-driven**: `writers: "single"` is the default today �
 
 No dates, no promises beyond "0.x". Config keys are additive forever — a knob ships in a minor, defaults never change behavior, so you take the pieces you want and skip the rest.
 
+- [x] Package foundation — Bun-native gates, CI, real-bd fixtures, conformance harness inventory
 - [ ] Conformance-green core — discovery, messages, threads, event feed, watchers, sync records
 - [ ] Tasks — claims, leases, heartbeats, expiry via `bd`
 - [ ] Schedules, grants, schemas, attachments
