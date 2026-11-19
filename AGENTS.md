@@ -10,9 +10,9 @@ Instructions for coding agents working in this repository.
 
 ```bash
 bun install          # deps
-bun run fmt          # format (native Bun formatter)
+bun fmt          # format (native Bun formatter)
 bun fmt --check      # format gate
-bun run check        # typecheck (native Bun checker; strict + noUncheckedIndexedAccess via tsconfig)
+bun check        # typecheck (native Bun checker; strict + noUncheckedIndexedAccess via tsconfig)
 bun test             # all tests — run against REAL disposable bd trackers, no mocks
 bun test src/bd      # focused: transport layer
 bun run verify:platform
