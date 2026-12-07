@@ -30,7 +30,7 @@ bun fmt             # format (bun fmt)
 bun check           # typecheck (bun check)
 bun test                # real-bd integration tests (no mocks)
 bun run verify:platform
-bun run conformance     # non-blocking in CI until the suite fully lands
+bun run conformance     # required in CI (--backend beads)
 ```
 
 Tests run against real disposable beads trackers — never against the operator's tracker, and always with an isolated `HOME`.
@@ -48,7 +48,7 @@ Tests run against real disposable beads trackers — never against the operator'
 Regular PRs merge with the existing package version. To cut a release, commit a
 fresh 0.x version in a release PR and tag the merged commit with the matching
 `vX.Y.Z` tag. Use a patch for compatible fixes and a minor for new functionality
-or pre-1.0 contract changes. The first working adapter is planned for `0.2.0`.
+or pre-1.0 contract changes.
 
 Release tags require the Board conformance suite to pass. Stable versions go to
 npm's `latest` dist-tag and prereleases such as `0.2.0-rc.1` go to `next`.
