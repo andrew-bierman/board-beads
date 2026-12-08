@@ -7,6 +7,18 @@ SemVer during early development.
 License: MPL-2.0. Requires Node ≥ 22.18 and `bd` ≥ 1.3.4, < 2 (the `bd` range
 is checked when the backend binds).
 
+## 0.3.1 — 2026-12-08
+
+### Fixed
+
+- **Tests**: restored task-feed regression in CI (#17).
+
+### Documentation & Tooling
+
+- Corrected Board Beads schema availability in README (#16).
+- Updated conformance and release notes in `CONTRIBUTING.md` (#20).
+- Tracked portable shared Beads configuration.
+
 ## 0.3.0 — 2026-11-20
 
 ### Added
