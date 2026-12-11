@@ -1,15 +1,19 @@
 import { spawn } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 
 /**
  * A disposable, real beads tracker for tests. No mocks: every test exercises the actual
  * `bd` CLI against its own Dolt-backed tracker in an isolated temp HOME (KTD10).
  */
 export interface BdFixture {
+  /** Root directory for tracker data, HOME, and files owned by the test. */
+  root: string;
   /** Tracker workspace directory (bd's cwd for every call). */
   dir: string;
+  /** Isolated launcher for the backend's bdPath option. */
+  bdPath: string;
   /** Run bd in the fixture. Rejects on spawn failure; exit codes are returned, not thrown. */
   run: (args: string[], options?: { journal?: boolean }) => Promise<BdRun>;
   /** The parsed bd version this fixture booted with. */
@@ -62,26 +66,29 @@ function assertSupported(version: {
   }
 }
 
-/** Boot a real beads tracker in a temp dir with an isolated HOME (bd init installs hook files into HOME). */
+function shellQuote(value: string): string {
+  return "'" + value.replaceAll("'", "'\\''") + "'";
+}
+
+/** Boot a real beads tracker with an isolated HOME and temporary directory. */
 export async function createBdFixture(bdPath = "bd"): Promise<BdFixture> {
-  const root = mkdtempSync(join(tmpdir(), "board-beads-"));
+  const root = mkdtempSync(resolve(tmpdir(), "board-beads-"));
   const home = join(root, "home");
   const dir = join(root, "tracker");
+  const beadsDir = join(dir, ".beads");
+  const scratch = join(root, "tmp");
+  const launcher = join(root, "bd");
+  const path = process.env.PATH ?? "/usr/bin:/bin";
   const close = () => rmSync(root, { recursive: true, force: true });
-  // Inherited tracker and Dolt settings could redirect fixture writes.
-  const baseEnv = { PATH: process.env.PATH, HOME: home };
 
   const run = (
     args: string[],
     options?: { journal?: boolean },
   ): Promise<BdRun> =>
     new Promise((resolve, reject) => {
-      const child = spawn(bdPath, args, {
+      const child = spawn(launcher, args, {
         cwd: dir,
-        env:
-          options?.journal === false
-            ? baseEnv
-            : { ...baseEnv, BD_EVENTS_JOURNAL: "1" },
+        env: options?.journal === false ? {} : { BD_EVENTS_JOURNAL: "1" },
       });
       let stdout = "";
       let stderr = "";
@@ -99,7 +106,25 @@ export async function createBdFixture(bdPath = "bd"): Promise<BdFixture> {
 
   try {
     mkdirSync(home);
-    mkdirSync(dir);
+    mkdirSync(beadsDir, { recursive: true });
+    mkdirSync(scratch);
+    // Both callers get the same allowlist. The transport adds the actor,
+    // envelope and journal settings at spawn time.
+    // Pin database discovery so bd never walks up to an ancestor tracker.
+    const launcherLines = [
+      "#!/bin/sh",
+      "exec /usr/bin/env -i \\",
+      "  HOME=" + shellQuote(home) + " \\",
+      "  PATH=" + shellQuote(path) + " \\",
+      "  TMPDIR=" + shellQuote(scratch) + " \\",
+      "  BEADS_DIR=" + shellQuote(beadsDir) + " \\",
+      '  ${BEADS_ACTOR+BEADS_ACTOR="$BEADS_ACTOR"} \\',
+      '  ${BD_JSON_ENVELOPE+BD_JSON_ENVELOPE="$BD_JSON_ENVELOPE"} \\',
+      '  ${BD_EVENTS_JOURNAL+BD_EVENTS_JOURNAL="$BD_EVENTS_JOURNAL"} \\',
+      "  " + shellQuote(bdPath) + ' "$@"',
+      "",
+    ];
+    writeFileSync(launcher, launcherLines.join("\n"), { mode: 0o700 });
     const versionRun = await run(["--version"]);
     if (versionRun.code !== 0) {
       throw new Error(
@@ -115,7 +140,7 @@ export async function createBdFixture(bdPath = "bd"): Promise<BdFixture> {
         `board-beads fixture: bd init failed (${initRun.code}): ${initRun.stderr.trim()}`,
       );
     }
-    return { dir, run, version, close };
+    return { root, dir, bdPath: launcher, run, version, close };
   } catch (error) {
     close();
     throw error;
