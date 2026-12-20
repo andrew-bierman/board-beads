@@ -54,7 +54,16 @@ import {
   decodeMessageCursor,
   decodeOlderCursor,
 } from "../model/cursors.ts";
+import {
+  actorParts,
+  leads,
+  mentionTerm,
+  mentionsIn,
+  nameOrUnder,
+  underPrefix,
+} from "../model/profiles.ts";
 import type { LabelsApi, MetadataCodec } from "../model/types.ts";
+import type { ActorCard } from "./threads.ts";
 import { guardBdRoute } from "./unavailable.ts";
 
 /** The protocol's long-poll ceiling, in seconds. */
@@ -91,6 +100,8 @@ export interface EventRouteDeps {
   labels: LabelsApi;
   /** bd actor slug → the writer's identity card (the actor map). */
   authorFor?: AuthorLookup;
+  /** Known actor cards, for expanding handles/IDs in `by` and `mentions` filters. */
+  actorCards?: () => readonly ActorCard[];
   /** Journal re-read cadence while a long-poll waits (ms). */
   cadenceMs?: number;
   /** How long a bare create may wait for its metadata (ms). */
@@ -162,11 +173,137 @@ function payloadBy(event: BoardEventView): MessageView["by"] | null {
   return null;
 }
 
-function accessOf(caller: Caller): Access {
-  if ("identity" in caller) return caller.identity.principal.access;
-  return caller.can === undefined
-    ? FULL_ACCESS
-    : FULL_ACCESS.narrow(parseCan(caller.can));
+interface CallerFilterContext {
+  actorId: string;
+  handle: string;
+  access: Access;
+  cards: readonly ActorCard[];
+}
+
+function callerContextOf(
+  caller: Caller,
+  cards: readonly ActorCard[],
+): CallerFilterContext {
+  if ("identity" in caller) {
+    return {
+      actorId: caller.identity.author.actor,
+      handle: caller.identity.actor.handle,
+      access: caller.identity.principal.access,
+      cards,
+    };
+  }
+  const actorId =
+    caller.self === null ? "board:client" : `board:client:${caller.self}`;
+  const access =
+    caller.can === undefined
+      ? FULL_ACCESS
+      : FULL_ACCESS.narrow(parseCan(caller.can));
+  return {
+    actorId,
+    handle: caller.self ?? "client",
+    access,
+    cards,
+  };
+}
+
+function resolveActorsByName(
+  name: string,
+  cards: readonly ActorCard[],
+): ActorCard[] {
+  const lower = name.toLowerCase();
+  const byId = cards.filter(
+    (card) => card.actorId === name || card.actor === name,
+  );
+  if (byId.length > 0) return byId;
+  return cards.filter((card) => card.handle.toLowerCase() === lower);
+}
+
+function matchesByFilter(
+  raw: string,
+  by: MessageView["by"] | null,
+  handle: string | undefined,
+  ctx: CallerFilterContext,
+): boolean {
+  if (raw === "me") {
+    if (by === null) return false;
+    const canonical =
+      by.profile !== null && by.principal !== ""
+        ? `${by.principal}+${by.profile}`
+        : by.principal || by.actor;
+    return by.actor === ctx.actorId || canonical === ctx.actorId;
+  }
+  const { name, under } = nameOrUnder(raw);
+  const matchedCards = resolveActorsByName(name, ctx.cards);
+  const actorIds = new Set<string>([name]);
+  const principals = new Set<string>();
+  const prefixes: string[] = [];
+  for (const card of matchedCards) {
+    const id = card.actorId ?? card.actor;
+    actorIds.add(id);
+    actorIds.add(card.actor);
+    if (under) {
+      if (actorParts(id).profile === null) principals.add(id);
+      const pref = underPrefix(id);
+      if (pref !== null) prefixes.push(pref);
+    }
+  }
+  if (under && name.includes(":")) {
+    if (actorParts(name).profile === null) principals.add(name);
+    const pref = underPrefix(name);
+    if (pref !== null) prefixes.push(pref);
+  }
+  if (by !== null) {
+    const canonical =
+      by.profile !== null && by.principal !== ""
+        ? `${by.principal}+${by.profile}`
+        : by.principal !== ""
+          ? by.principal
+          : by.actor;
+    if (actorIds.has(by.actor) || actorIds.has(canonical)) return true;
+    if (under) {
+      if (principals.has(by.principal)) return true;
+      if (prefixes.some((prefix) => leads(prefix, canonical))) return true;
+    }
+  }
+  if (handle !== undefined) {
+    const lower = handle.toLowerCase();
+    const target = name.toLowerCase();
+    if (lower === target) return true;
+    if (under && lower.startsWith(`${target}/`)) return true;
+  }
+  return false;
+}
+
+function matchesMentionsFilter(
+  raw: string,
+  text: string,
+  ctx: CallerFilterContext,
+): boolean {
+  const cleaned = raw.replace(/^@/, "");
+  if (cleaned === "me") {
+    const terms = [ctx.actorId];
+    if (ctx.handle !== "") terms.push(mentionTerm(ctx.handle));
+    return mentionsIn(text, { terms, prefixes: [] });
+  }
+  const { name, under } = nameOrUnder(cleaned);
+  const terms = new Set<string>();
+  const prefixes = new Set<string>();
+  const add = (term: string): void => {
+    terms.add(term);
+    if (!under) return;
+    const prefix = term.includes(":") ? underPrefix(term) : `${term}/`;
+    if (prefix !== null) prefixes.add(prefix);
+  };
+  add(mentionTerm(name));
+  if (ctx.access.readsAll) {
+    for (const card of resolveActorsByName(name, ctx.cards)) {
+      const id = card.actorId ?? card.actor;
+      add(id);
+      if (card.actor !== id) add(card.actor);
+      add(mentionTerm(card.handle));
+    }
+  }
+  return mentionsIn(text, { terms: [...terms], prefixes: [...prefixes] });
 }
 
 function hasMessageFilter(input: EventsInput): boolean {
@@ -184,19 +321,21 @@ function hasMessageFilter(input: EventsInput): boolean {
 function matchesFilters(
   event: BoardEventView,
   input: EventsInput,
-  access: Access,
+  ctx: CallerFilterContext,
   priorLabels?: MessageView["labels"],
 ): boolean {
   if (event.type === "channel.renamed") {
     return (
       input.all === true &&
       !hasMessageFilter(input) &&
-      access.readable(event.payload.from) &&
-      access.readable(event.payload.to)
+      ctx.access.readable(event.payload.from) &&
+      ctx.access.readable(event.payload.to)
     );
   }
   const message = event.message;
-  if (message !== undefined && !access.readable(message.channel)) return false;
+  if (message !== undefined && !ctx.access.readable(message.channel)) {
+    return false;
+  }
   if (input.channel !== undefined) {
     if (message === undefined) return false;
     if (!channelMatches(message.channel, input.channel)) return false;
@@ -204,15 +343,13 @@ function matchesFilters(
   if (input.re !== undefined && payloadThread(event) !== input.re) return false;
   if (input.by !== undefined) {
     const by = payloadBy(event);
-    const matched =
-      (by !== null && (by.actor === input.by || by.principal === input.by)) ||
-      message?.author?.handle === input.by;
-    if (!matched) return false;
+    if (!matchesByFilter(input.by, by, message?.author?.handle, ctx)) {
+      return false;
+    }
   }
   if (input.mentions !== undefined && input.mentions !== "") {
     if (message === undefined) return false;
-    const needle = `@${input.mentions.replace(/^@/, "").toLowerCase()}`;
-    if (!message.text.toLowerCase().includes(needle)) return false;
+    if (!matchesMentionsFilter(input.mentions, message.text, ctx)) return false;
   }
   if (input.from !== undefined) {
     if (message === undefined) return false;
@@ -368,7 +505,7 @@ export function createEventRoutes(deps: EventRouteDeps): EventRoutes {
   async function readPage(
     cursor: string,
     input: EventsInput,
-    access: Access,
+    caller: Caller,
   ): Promise<
     | { kind: "page"; events: BoardEventView[]; cursor: string; held: boolean }
     | { kind: "truncated"; floor: number; head: number | null }
@@ -386,6 +523,7 @@ export function createEventRoutes(deps: EventRouteDeps): EventRoutes {
       return { kind: "truncated", floor: page.floor, head: page.head };
     }
     if (page.kind === "disabled") return { kind: "disabled" };
+    const ctx = callerContextOf(caller, deps.actorCards?.() ?? []);
     const matched: BoardEventView[] = [];
     let advanced = base.value;
     let held = false;
@@ -407,14 +545,14 @@ export function createEventRoutes(deps: EventRouteDeps): EventRoutes {
         matchesFilters(
           outcome.view,
           input,
-          access,
+          ctx,
           outcome.taskEvents?.[0]?.priorLabels,
         )
       ) {
         matched.push(outcome.view);
       }
       for (const one of outcome.taskEvents ?? []) {
-        if (matchesFilters(one.view, input, access, one.priorLabels)) {
+        if (matchesFilters(one.view, input, ctx, one.priorLabels)) {
           matched.push(one.view);
         }
       }
@@ -427,7 +565,6 @@ export function createEventRoutes(deps: EventRouteDeps): EventRoutes {
     input: EventsInput,
     signal: AbortSignal,
   ): Promise<EventsPage> => {
-    const access = accessOf(caller);
     if (input.last !== undefined) {
       throw new HttpError(
         501,
@@ -490,7 +627,7 @@ export function createEventRoutes(deps: EventRouteDeps): EventRoutes {
       }
       let page: Awaited<ReturnType<typeof readPage>>;
       try {
-        page = await readPage(cursor, input, access);
+        page = await readPage(cursor, input, caller);
       } catch (error) {
         if (error instanceof HttpError) throw error;
         // A failed read retries on cadence until the wait runs out: bd

@@ -157,6 +157,7 @@ export function beads(options: BeadsBackendOptions): Backend {
     codec: store.codec,
     labels: store.labels,
     authorFor: (slug) => store.authorForSlug(slug),
+    actorCards: () => store.actorCards(),
     holdMs: 10_000,
   });
   const watchers = createWatcherRoutes({ store });

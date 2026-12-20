@@ -871,6 +871,25 @@ export function createEventTranslator(deps: TranslatorDeps): EventTranslator {
       return { kind: "skip" };
     }
     holds.delete(row.issueId);
+    if (row.op === "create") {
+      // Cache the post's complete initial view (labels included) so the
+      // trailing label/metadata setup rows of the same create never synthesize
+      // a spurious `labels.changed` event after `message.posted`.
+      seen.set(row.issueId, view);
+      return { kind: "event", view: postedEvent(row, view, authorFor) };
+    }
+    if (row.op === "update" && deps.codec !== undefined) {
+      // A pre-metadata update row (the initial `addBdLabel` rows of a post or
+      // reply before its metadata blob has landed) carries no `<ns>.v` in its
+      // snapshot; its labels were already delivered on `message.posted`.
+      const rowMeta = asRecord(metadataAtRow(row));
+      if (
+        rowMeta === null ||
+        rowMeta[`${deps.codec.namespace}.v`] === undefined
+      ) {
+        return { kind: "noop" };
+      }
+    }
     // What this row says the labels were: the snapshot's own, decoded, when
     // it names them; the row before it's, when the write moved no label; the
     // issue's present, when there is nothing else to go on. A replayed walk
@@ -885,11 +904,6 @@ export function createEventTranslator(deps: TranslatorDeps): EventTranslator {
           ? view
           : { ...view, labels: deps.labels.fromBdLabels(atRow) };
     seen.set(row.issueId, labeled);
-    if (row.op === "create") {
-      // A thread that is a task posts; its task events ride the metadata
-      // write's own move, which lands in the rows right after its create.
-      return { kind: "event", view: postedEvent(row, view, authorFor) };
-    }
     if (row.op === "update") {
       const base = classifyUpdate(row, prior ?? null, labeled);
       // A task's state can move with no message-visible delta (a renewal is

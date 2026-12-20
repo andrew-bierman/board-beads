@@ -62,6 +62,14 @@ import {
 import type { JsonValue } from "../model/types.ts";
 import type { BdJournalRecord } from "../bd/transport.ts";
 import { createLabels } from "../model/labels.ts";
+import {
+  actorParts,
+  leads,
+  mentionTerm,
+  mentionsIn,
+  nameOrUnder,
+  underPrefix,
+} from "../model/profiles.ts";
 import { guardBdRoutes } from "./unavailable.ts";
 
 /** How many watchers one registration may hold (the protocol's own bound). */
@@ -245,16 +253,49 @@ function tailMatches(tail: CompiledTail, event: BoardEventView): boolean {
   if (tail.re !== undefined && thread !== tail.re) return false;
   const by = (event.payload as { by?: MessageViewBy }).by ?? null;
   if (tail.by !== undefined) {
+    const { name, under } = nameOrUnder(tail.by);
     const handle = message?.author?.handle;
+    const canonical =
+      by !== null
+        ? by.profile !== null && by.principal !== ""
+          ? `${by.principal}+${by.profile}`
+          : by.principal !== ""
+            ? by.principal
+            : by.actor
+        : null;
+    const prefix = under && name.includes(":") ? underPrefix(name) : null;
     const matched =
-      (by !== null && (by.actor === tail.by || by.principal === tail.by)) ||
-      handle === tail.by;
+      (by !== null &&
+        (by.actor === name ||
+          canonical === name ||
+          (under &&
+            ((actorParts(name).profile === null && by.principal === name) ||
+              (prefix !== null &&
+                canonical !== null &&
+                leads(prefix, canonical)))))) ||
+      (handle !== undefined &&
+        (handle.toLowerCase() === name.toLowerCase() ||
+          (under &&
+            handle.toLowerCase().startsWith(`${name.toLowerCase()}/`))));
     if (!matched) return false;
   }
   if (tail.mentions !== undefined) {
     if (message === undefined) return false;
-    const needle = `@${tail.mentions.toLowerCase()}`;
-    if (!message.text.toLowerCase().includes(needle)) return false;
+    const { name, under } = nameOrUnder(tail.mentions);
+    const term = mentionTerm(name);
+    const prefix = !under
+      ? null
+      : term.includes(":")
+        ? underPrefix(term)
+        : `${term}/`;
+    if (
+      !mentionsIn(message.text, {
+        terms: [term],
+        prefixes: prefix !== null ? [prefix] : [],
+      })
+    ) {
+      return false;
+    }
   }
   if (tail.from !== undefined) {
     if (message === undefined) return false;
