@@ -17,6 +17,7 @@ No dates, no promises beyond `0.x`.
 - **Reliability (`0.3.1`+):** move-stamp delivery hardening under contention, task-feed regression coverage in CI, and Beads JSONL round-trip verification for Board tasks.
 - **`br` engine (unreleased):** `beads({ engine })` runs on `br` (beads_rust) trackers as well as `bd`; the `br` engine supplies metadata, labels in `br`'s alphabet, fenced claims and leases, and a per-replica events journal. The whole suite and conformance run on both in CI.
 - **Reconcile writer mode (unreleased):** `beads({ writers: "reconcile" })` carries out-of-band changes (direct `bd`/`br` writes, other tools, `git pull`) into the event feed; single-writer stays the default.
+- **Grants (unreleased):** grants persisted in the tracker and checked on every request; a board starts with Board's three starting grants (people: everything; team projects: read/post/react/label/sync; team apps: read/post/react/label).
 - **Search (unreleased):** threads by text, mentions, `by`, and `from`, across a channel pattern or every channel.
 - **Served HTTP conformance (unreleased):** CI runs Board's suite against a served board with `withHeaders`, so the `x-board-can` and `x-board-profile` checks run.
 
@@ -26,7 +27,6 @@ Items below are listed in rough priority order and will ship as independent mino
 
 ### Protocol groups (currently HTTP 501)
 
-- **Grants** (`grants`, `createGrant`, `createGrants`, `updateGrant`, `explain`, `revokeGrant`; currently `no_grants`): replace the single open self-hosted grant with a persisted grants store so callers can manage per-principal permissions through Board.
 - **Attachments** (`upload`, `attachment`, `uploadStart`, `uploadFinish`; currently `no_files`): file storage and attachment routes for payloads that exceed Board's inline message text limit.
 - **Schedules** (`schedule`, `schedules`, `cancelSchedule`; currently `no_scheduler`): persisted scheduled posts and cancellations.
 

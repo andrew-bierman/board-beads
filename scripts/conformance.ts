@@ -303,8 +303,8 @@ const run = async (): Promise<void> => {
   console.log(`  ok: ${report.ok}`);
 
   // Honest exit: every kept group (core, paging, watchers, sync, tasks,
-  // schemas, typing, inbox) must have zero failed checks, and declared-501
-  // groups (search, schedules, grants, attachments) must skip cleanly with
+  // schemas, typing, inbox, search, grants) must have zero failed checks,
+  // and declared-501 groups (schedules, attachments) must skip cleanly with
   // zero failures (`report.ok === true`).
   const groups = summaryOf(report) as unknown as Record<
     string,
@@ -319,6 +319,8 @@ const run = async (): Promise<void> => {
     "schemas",
     "typing",
     "inbox",
+    "search",
+    "grants",
   ];
   const failedOutsideKept = Object.entries(groups)
     .filter(([group]) => !kept.includes(group))

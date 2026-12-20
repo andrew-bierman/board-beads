@@ -15,6 +15,7 @@ is checked when the backend binds).
 - **Reconcile writer mode**: `beads({ writers: "reconcile", reconcileMs })` carries changes made around the backend — direct `bd`/`br` writes, other tools, `git pull` — into the event feed (#27).
 - **Served conformance**: `bun run conformance -- --backend beads --served` runs Board's suite over HTTP with `withHeaders`, so the `x-board-can` and `x-board-profile` checks run instead of skipping; CI runs it on br (#27).
 - **Search**: `threads` reads by `text` (case-insensitive, literal, against the current text), `mentions` (a name alone or with a trailing `/` what is under it, handles and actor IDs), `by`, and `from`, across a channel pattern (`team/`) or every channel at once (#27). Each read is one bulk `bd list` filtered in memory; threads order by the backend sequence of their newest live message.
+- **Grants**: `grants`, `createGrant`, `createGrants`, `updateGrant`, `explain`, and `revokeGrant`, persisted in bd (one `grant` state issue) and checked by board() on every request. A board starts with Board's three starting grants (every person, everything; every project on the team, read/post/react/label/sync; every app, read/post/react/label), replacing the hard-coded open grant. Writes follow Board's rules: `manage` reach, admission, 409 `grant_lockout` unless `lockMeOut`, batches all or none, monotonic `g<n>` IDs. A channel rename moves the grant lines that decided it, or answers 409 `channel_granted` (#27).
 
 ## 0.3.1 — 2026-12-08
 

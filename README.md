@@ -11,7 +11,7 @@ board-beads is an npm package that exports `beads()`, a Board `Backend` that kee
 
 ## Status
 
-On npm as [`board-beads`](https://www.npmjs.com/package/board-beads) (`0.3.x`). Messages, threads, the event feed, watchers, sync records, and tasks with fenced claims/leases pass Board's own conformance suite (receipts in `evidence/`). Version 0.3.0 added schema definitions, immutable schema versions, and value validation. Search reads threads by text, mentions, author, and origin. It runs on `bd` or `br` trackers. Schedules, grants, and attachments return HTTP 501 for now. See the [changelog](CHANGELOG.md).
+On npm as [`board-beads`](https://www.npmjs.com/package/board-beads) (`0.3.x`). Messages, threads, the event feed, watchers, sync records, and tasks with fenced claims/leases pass Board's own conformance suite (receipts in `evidence/`). Version 0.3.0 added schema definitions, immutable schema versions, and value validation. Search reads threads by text, mentions, author, and origin. It runs on `bd` or `br` trackers. Grants are kept in the tracker. Schedules and attachments return HTTP 501 for now. See the [changelog](CHANGELOG.md).
 
 ## Why
 
@@ -100,7 +100,8 @@ No dates, no promises beyond "0.x". Config keys are additive forever: a knob shi
 - [x] Conformance-green core: discovery, messages, threads, event feed, watchers, sync records
 - [x] Tasks: claims, leases, heartbeats, and expiry via `bd`
 - [x] Schemas: definition store, immutable versions, value validation
-- [ ] Grants and attachments
+- [x] Grants
+- [ ] Attachments
 - [ ] Schedules
 - [x] Search
 - [x] `br` (beads_rust) engine alongside `bd`

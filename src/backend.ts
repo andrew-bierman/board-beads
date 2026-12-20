@@ -6,11 +6,12 @@
  * completes, its factory spreads into the registry and its family leaves
  * the table.
  *
- * Access: a self-hosted, single-operator board is open to whoever board()
- * authenticates — one grant, everyone, everything (the grants group itself
- * is 501 until a grants store lands). Per-channel narrowing still applies:
- * the routes honor each caller's access, and `as(profile, { can })` narrows
- * agents on top of this grant.
+ * Access: the board's grants live in bd (`src/routes/grants.ts`), starting
+ * with the three every Board board starts with — every person, everything;
+ * every project on the team and every app, the everyday permissions — and
+ * board() checks each request against them. Per-channel narrowing still
+ * applies: the routes honor each caller's access, and `as(profile, { can })`
+ * narrows agents on top of it.
  */
 import {
   HttpError,
@@ -21,6 +22,7 @@ import {
 } from "@vercel/board";
 import { createReconciler } from "./events/reconciler.ts";
 import { createEventRoutes } from "./routes/events.ts";
+import { createGrantRoutes } from "./routes/grants.ts";
 import { createInboxRoutes } from "./routes/inbox.ts";
 import { createSchemaRoutes } from "./routes/schemas.ts";
 import { createSyncRoutes } from "./routes/sync.ts";
@@ -86,18 +88,6 @@ const REFUSED: readonly {
       "assignTask",
       "setTaskNeeds",
       "cancelTask",
-    ],
-  },
-  {
-    code: "no_grants",
-    message: "this board keeps no grants",
-    methods: [
-      "grants",
-      "createGrant",
-      "createGrants",
-      "updateGrant",
-      "explain",
-      "revokeGrant",
     ],
   },
   {
@@ -183,8 +173,10 @@ export function beads(options: BeadsBackendOptions): Backend {
           intervalMs: options.reconcileMs,
         })
       : null;
+  // The grants: board()'s trust, the grant routes, and a rename's grant lines.
+  const grants = createGrantRoutes({ store });
   const routes = {
-    ...threadsRoutes(store),
+    ...threadsRoutes(store, { renameGrants: grants.renameGrants }),
     events: events.events,
     ...watchers.routes,
     ...sync.routes,
@@ -192,6 +184,7 @@ export function beads(options: BeadsBackendOptions): Backend {
     ...schemas.routes,
     ...typing.routes,
     ...inbox.routes,
+    ...grants.routes,
   };
   const landed = new Set(Object.keys(routes));
   const backend: Backend = {
@@ -199,17 +192,8 @@ export function beads(options: BeadsBackendOptions): Backend {
     routes: [],
     ...notKept(landed),
     ...routes,
-    // A self-hosted, single-operator board: open to whoever board() authenticates.
-    // The routes still honor per-caller, per-channel narrowing on top of this.
-    trust: {
-      grants: async () => [
-        {
-          id: "bb-open",
-          principals: [{ kind: "everyone" }],
-          can: { "*": "all" },
-        },
-      ],
-    },
+    // The grants as stored: board() checks every request against them.
+    trust: grants.trust,
     bind(binding: BoardBinding) {
       // No I/O here per the Backend contract — the first route call initializes.
       store.bind(binding);
