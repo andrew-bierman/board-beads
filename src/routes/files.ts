@@ -312,21 +312,31 @@ export function createFileRoutes(deps: FileRouteDeps): FileRoutes {
     who: RouteCaller,
     id: string,
   ): Promise<boolean> => {
-    const rows = await store.rows([
-      "list",
-      "--all",
-      "--limit",
-      "0",
-      "--has-metadata-key",
-      `${ns}.attachments`,
-    ]);
-    for (const row of rows) {
-      const decoded = store.codec.decode(row.issue.metadata);
-      if (!decoded.ok || decoded.value.role !== "message") continue;
-      const meta = decoded.value;
-      if (meta.deleted) continue;
-      if (!(meta.attachments ?? []).some((file) => file.id === id)) continue;
-      if (who.access.readable(meta.channel)) return true;
+    // A file is carried as one of a message's own, or as the copy a sync
+    // import made for one of its links.
+    for (const key of [`${ns}.attachments`, `${ns}.links`]) {
+      const rows = await store.rows([
+        "list",
+        "--all",
+        "--limit",
+        "0",
+        "--has-metadata-key",
+        key,
+      ]);
+      for (const row of rows) {
+        const decoded = store.codec.decode(row.issue.metadata);
+        if (!decoded.ok || decoded.value.role !== "message") continue;
+        const meta = decoded.value;
+        if (meta.deleted) continue;
+        const carried =
+          (meta.attachments ?? []).some((file) => file.id === id) ||
+          (meta.links ?? []).some((link) =>
+            (link.snapshot?.files ?? []).some(
+              (file) => file.attachment?.id === id,
+            ),
+          );
+        if (carried && who.access.readable(meta.channel)) return true;
+      }
     }
     return false;
   };

@@ -61,7 +61,13 @@ import {
   checkRevisionFence,
   initialMessageMeta,
 } from "../model/metadata.ts";
-import type { JsonValue, MessageMeta } from "../model/types.ts";
+import type {
+  JsonValue,
+  MessageAttachment,
+  MessageLink,
+  MessageMeta,
+} from "../model/types.ts";
+import type { AttachmentResolver } from "./files.ts";
 import { guardBdRoutes } from "./unavailable.ts";
 
 /** The longest inbox event ID a board takes (the protocol's own bound). */
@@ -97,11 +103,18 @@ export type SyncRouteTable = Pick<
 
 export interface SyncRouteDeps {
   store: BoardStore;
+  /** Turns a copied file's attachment ID into the file; without one, links carry no copies. */
+  attachments?: AttachmentResolver;
 }
 
 export interface SyncRoutes {
   routes: SyncRouteTable;
 }
+
+/** A link as an import sends it: a copied file names its attachment by ID. */
+type ImportLink = NonNullable<
+  Extract<Protocol["syncImport"]["input"], { op: "links" }>["links"]
+>[number];
 
 interface PlatformUser {
   id: string;
@@ -204,6 +217,65 @@ function rewriteMentions(
 
 export function createSyncRoutes(deps: SyncRouteDeps): SyncRoutes {
   const store = deps.store;
+
+  /**
+   * An import's links, as the message keeps them: a file the import copied
+   * for one names the board's stored attachment, held to the caller's reach.
+   */
+  const storedLinks = async (
+    caller: Caller,
+    links: readonly ImportLink[] | undefined,
+  ): Promise<MessageLink[]> => {
+    if (links === undefined || links.length === 0) return [];
+    const copied = links.flatMap((link) =>
+      (link.snapshot?.files ?? []).flatMap((file) =>
+        file.attachment === undefined ? [] : [file.attachment],
+      ),
+    );
+    if (copied.length > 0 && deps.attachments === undefined) {
+      throw new HttpError(
+        501,
+        "no_files",
+        "this board keeps no files for link snapshots",
+      );
+    }
+    const files = new Map<string, MessageAttachment>();
+    for (const id of new Set(copied)) {
+      const [file] = (await deps.attachments?.resolve(caller, [id])) ?? [];
+      if (file !== undefined) {
+        files.set(id, {
+          id: file.id,
+          name: file.name,
+          type: file.type,
+          size: file.size,
+        });
+      }
+    }
+    return links.map((link) => ({
+      url: link.url,
+      message: link.message === null ? null : String(link.message),
+      unavailable: link.unavailable ?? null,
+      snapshot:
+        link.snapshot === null || link.snapshot === undefined
+          ? null
+          : {
+              author: link.snapshot.author,
+              text: link.snapshot.text,
+              createdAt: link.snapshot.createdAt ?? null,
+              files: link.snapshot.files.map((file) => {
+                const stored =
+                  file.attachment === undefined
+                    ? undefined
+                    : files.get(file.attachment);
+                return {
+                  name: file.name,
+                  url: file.url ?? null,
+                  ...(stored !== undefined && { attachment: stored }),
+                };
+              }),
+            },
+    }));
+  };
   const state: PersistedStore = createPersistedStore(store);
   const labels = createLabels({ namespace: store.codec.namespace });
 
@@ -593,6 +665,7 @@ export function createSyncRoutes(deps: SyncRouteDeps): SyncRoutes {
                 from,
                 origin: origin as unknown as JsonValue,
                 noSync: body.noSync ?? false,
+                links: await storedLinks(caller, body.links),
               });
               await addLabel(
                 issueId,
@@ -679,6 +752,7 @@ export function createSyncRoutes(deps: SyncRouteDeps): SyncRoutes {
               from,
               origin: origin as unknown as JsonValue,
               noSync: body.noSync ?? false,
+              links: await storedLinks(caller, body.links),
             });
             await addLabel(
               issueId,
@@ -753,19 +827,24 @@ export function createSyncRoutes(deps: SyncRouteDeps): SyncRoutes {
       const authorSlug = await mapPlatformUser(who, author, from);
 
       if (body.op === "links") {
-        // This board keeps no file attachments, so a link carrying a copied
-        // file attachment is refused as `no_files`; otherwise record the
-        // author update and answer cleanly.
-        const hasAttachment = body.links.some((link) =>
-          link.snapshot?.files.some((file) => file.attachment !== undefined),
-        );
-        if (hasAttachment) {
-          throw new HttpError(
-            501,
-            "no_files",
-            "this board keeps no files for link snapshots",
+        // The links replace the message's own: a copy no longer named is let go.
+        const links = await storedLinks(caller, body.links);
+        await store.gate.run(`issue:${targetId}`, async () => {
+          const current = await entryOf(targetId);
+          if (current === null) {
+            throw new HttpError(
+              404,
+              "message_not_found",
+              `message not found: ${targetId}`,
+            );
+          }
+          const { links: _dropped, ...rest } = current.meta;
+          await writeIssue(
+            targetId,
+            links.length > 0 ? { ...rest, links } : rest,
+            authorSlug,
           );
-        }
+        });
         return { message: targetId };
       }
 

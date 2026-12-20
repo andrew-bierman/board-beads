@@ -159,7 +159,7 @@ export function beads(options: BeadsBackendOptions): Backend {
     attachments: files.attachments,
   });
   const watchers = createWatcherRoutes({ store });
-  const sync = createSyncRoutes({ store });
+  const sync = createSyncRoutes({ store, attachments: files.attachments });
   // The schema registry: the definitions board() holds blocks against.
   const schemas = createSchemaRoutes({ store });
   // Actor inboxes and follows: persisted in beads, fed by posts and task news.

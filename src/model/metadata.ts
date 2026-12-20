@@ -3,6 +3,7 @@ import type {
   EncodeResult,
   JsonValue,
   MessageAttachment,
+  MessageLink,
   MessageMeta,
   MetadataCodec,
   MetadataDecodeResult,
@@ -71,6 +72,46 @@ const isClaim = (
   );
 };
 
+const isLinks = (value: unknown): value is MessageLink[] => {
+  if (!Array.isArray(value)) return false;
+  for (const link of value) {
+    if (!isPlainObject(link)) return false;
+    const fields = link as Record<string, unknown>;
+    if (
+      typeof fields.url !== "string" ||
+      !isStringOrNull(fields.message) ||
+      !isStringOrNull(fields.unavailable)
+    ) {
+      return false;
+    }
+    const snapshot = fields.snapshot;
+    if (snapshot === null) continue;
+    if (!isPlainObject(snapshot)) return false;
+    const shot = snapshot as Record<string, unknown>;
+    if (
+      typeof shot.author !== "string" ||
+      typeof shot.text !== "string" ||
+      !isStringOrNull(shot.createdAt) ||
+      !Array.isArray(shot.files)
+    ) {
+      return false;
+    }
+    for (const file of shot.files) {
+      if (!isPlainObject(file)) return false;
+      const f = file as Record<string, unknown>;
+      if (typeof f.name !== "string" || !isStringOrNull(f.url)) return false;
+      if (f.attachment !== undefined && !isAttachments([f.attachment])) {
+        return false;
+      }
+    }
+  }
+  return true;
+};
+
+/** A link as JSON for bd metadata: the same shape, copied. */
+const linkRecord = (link: MessageLink): JsonValue =>
+  JSON.parse(JSON.stringify(link)) as JsonValue;
+
 const isAttachments = (value: unknown): value is MessageAttachment[] => {
   if (!Array.isArray(value)) return false;
   for (const file of value) {
@@ -122,6 +163,8 @@ export function initialMessageMeta(input: {
   attachments?: readonly MessageAttachment[];
   /** The schedule send that posted it. */
   schedule?: { id: string; n: number } | null;
+  /** The platform messages it links to, as a sync import said. */
+  links?: readonly MessageLink[];
 }): MessageMeta {
   return {
     role: "message",
@@ -153,6 +196,11 @@ export function initialMessageMeta(input: {
       input.schedule !== null && {
         schedule: { id: input.schedule.id, n: input.schedule.n },
       }),
+    ...((input.links?.length ?? 0) > 0 && {
+      links: (input.links ?? []).map(
+        (link) => linkRecord(link) as unknown as MessageLink,
+      ),
+    }),
   };
 }
 
@@ -277,6 +325,10 @@ export function createMetadataCodec(options?: {
     if (meta.schedule !== undefined) {
       record[key("schedule")] = { id: meta.schedule.id, n: meta.schedule.n };
     }
+    // Like files: only a message that links somewhere carries the key.
+    if (meta.links !== undefined && meta.links.length > 0) {
+      record[key("links")] = meta.links.map(linkRecord);
+    }
     const limit = tooLarge(record);
     return limit ? { ok: false, error: limit } : { ok: true, value: record };
   };
@@ -337,11 +389,13 @@ export function createMetadataCodec(options?: {
         !isFiniteInt(m[key("epoch")]) ||
         !isClaim(m[key("claim")]) ||
         (m[key("attachments")] !== undefined &&
-          !isAttachments(m[key("attachments")]))
+          !isAttachments(m[key("attachments")])) ||
+        (m[key("links")] !== undefined && !isLinks(m[key("links")]))
       ) {
         return { ok: false, reason: "corrupt" };
       }
       const files = m[key("attachments")] as MessageAttachment[] | undefined;
+      const links = m[key("links")] as MessageLink[] | undefined;
       const sent = m[key("schedule")];
       const schedule =
         isPlainObject(sent) &&
@@ -386,6 +440,12 @@ export function createMetadataCodec(options?: {
               })),
             }),
           ...(schedule !== undefined && { schedule }),
+          ...(links !== undefined &&
+            links.length > 0 && {
+              links: links.map(
+                (link) => linkRecord(link) as unknown as MessageLink,
+              ),
+            }),
         },
       };
     }

@@ -128,7 +128,16 @@ export function issueToMessage(
       undelivered: {},
       attachments: (meta.attachments ?? []).map((file) => ({ ...file })),
       ...(meta.schedule !== undefined && { schedule: { ...meta.schedule } }),
-      links: [],
+      links: (meta.links ?? []).map((link) => ({
+        ...link,
+        snapshot:
+          link.snapshot === null
+            ? null
+            : {
+                ...link.snapshot,
+                files: link.snapshot.files.map((file) => ({ ...file })),
+              },
+      })),
       blocks: blocksOf(issue.description ?? ""),
       version: meta.version,
       revision: meta.revision,
