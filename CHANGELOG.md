@@ -7,6 +7,13 @@ SemVer during early development.
 License: MPL-2.0. Requires Node ≥ 22.18 and `bd` ≥ 1.3.4, < 2 (the `bd` range
 is checked when the backend binds).
 
+## Unreleased
+
+### Added
+
+- **Schedules**: `schedule`, `schedules`, `cancelSchedule`. Each schedule is a bd issue labeled `bb.schedule` (closed once done or canceled); an unref'd in-process timer posts each due send through board() as its creator, with a derived post ID so a retried send never posts twice, and cancels it `revoked`, `thread_deleted`, or `dropped` as Board's scheduler does. Pending schedules reload from the tracker when the backend binds. Messages a schedule posts carry `schedule: { id, n }`.
+- **Attachments**: `upload`, `attachment`, `uploadStart` (501 `no_direct_uploads` on the filesystem store), `uploadFinish`. Bytes live in a blob store, by default under `<dir>/.board-beads/attachments` (git-ignored); `beads({ blob })` takes any store of Board's blob shape. Posts, new tasks, and schedules carry files; message metadata records them as `bb.attachments`.
+
 ## 0.3.1 — 2026-12-08
 
 ### Fixed

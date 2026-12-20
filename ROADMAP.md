@@ -15,6 +15,7 @@ No dates, no promises beyond `0.x`.
 - **Tasks (`0.2.0`):** all 16 Board task routes mapped onto `bd` claims and heartbeats, `{epoch, token, until}` fencing, empirically probed lease TTL with automatic renewal, dependency completion readying waiters, and journal-woken claim long-poll (`claimReadyTask`).
 - **Schemas (`0.3.0`):** schema definition store, immutable schema versions, built-in schema name reservations, JSON-schema value validation through `board()`, narrowed-caller access checks, and `blocks` projection on message views.
 - **Reliability (`0.3.1`+):** move-stamp delivery hardening under contention, task-feed regression coverage in CI, and Beads JSONL round-trip verification for Board tasks.
+- **Schedules and attachments (unreleased):** scheduled posts and replies (one bd issue each, sent by an in-process timer as their creator, reloaded on restart) and file uploads (bytes in a pluggable blob store, filesystem by default; which message carries which file in bd metadata) on posts, tasks, and schedules.
 
 ## Planned
 
@@ -23,8 +24,6 @@ Items below are listed in rough priority order and will ship as independent mino
 ### Protocol groups (currently HTTP 501)
 
 - **Grants** (`grants`, `createGrant`, `createGrants`, `updateGrant`, `explain`, `revokeGrant`; currently `no_grants`): replace the single open self-hosted grant with a persisted grants store so callers can manage per-principal permissions through Board.
-- **Attachments** (`upload`, `attachment`, `uploadStart`, `uploadFinish`; currently `no_files`): file storage and attachment routes for payloads that exceed Board's inline message text limit.
-- **Schedules** (`schedule`, `schedules`, `cancelSchedule`; currently `no_scheduler`): persisted scheduled posts and cancellations.
 - **Search** (currently `not_supported`): text and pattern queries across messages and threads stored in beads.
 
 ### Writer modes and transport
