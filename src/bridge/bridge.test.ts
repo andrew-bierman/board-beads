@@ -9,7 +9,7 @@ import { beads } from "../backend.ts";
 import { bridge, type BridgeReport } from "./bridge.ts";
 import { boardAt } from "./connect.ts";
 import { fileState, memoryState } from "./state.ts";
-import { mkdtempSync, rmSync, readFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { homedir } from "node:os";
 
@@ -23,6 +23,13 @@ import { homedir } from "node:os";
 
 const sleep = (ms: number) =>
   new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+/** Scratch dir under ~/.cache. Runners do not create that directory. */
+function scratchDir(prefix: string): string {
+  const root = join(homedir(), ".cache");
+  mkdirSync(root, { recursive: true });
+  return mkdtempSync(join(root, prefix));
+}
 
 /** Live texts of a channel, oldest first, deleted messages left out. */
 async function texts(on: Board, channel: string): Promise<string[]> {
@@ -387,7 +394,7 @@ describe("bridge between a beads board and a remote board", () => {
 
   test("cursors kept in a file survive a restart", async () => {
     const channel = "restart";
-    const dir = mkdtempSync(join(homedir(), ".cache", "board-beads-bridge-"));
+    const dir = scratchDir("board-beads-bridge-");
     try {
       const path = join(dir, "cursors.json");
       await localBoard.post(channel, "one");
@@ -471,7 +478,7 @@ describe("bridge to a board over HTTP", () => {
     const channel = "from-the-cli";
     await localBoard.post(channel, "sent by the cli");
     await remoteBoard.post(channel, "waiting on the url");
-    const dir = mkdtempSync(join(homedir(), ".cache", "board-beads-cli-"));
+    const dir = scratchDir("board-beads-cli-");
     try {
       const env = { ...process.env };
       delete env.BOARD_TOKEN;
