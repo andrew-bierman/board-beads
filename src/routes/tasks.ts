@@ -198,6 +198,9 @@ interface RouteIdentity {
     handle: string;
     name: string;
     avatar: string | null;
+    via?: { name: string; environment: string | null };
+    platform?: string;
+    person?: string;
   };
 }
 
@@ -218,6 +221,8 @@ export interface TaskNewsEvent {
   /** The actor whose write triggered the news. */
   by: string;
   at: string;
+  /** Strictly monotonic board sequence allocated via `store.nextSeq()`. */
+  seq: number;
 }
 
 export interface TaskRoutesDeps {
@@ -322,6 +327,9 @@ function identityOf(caller: Caller): RouteIdentity {
         handle: actor.handle,
         name: actor.name,
         avatar: actor.avatar ?? null,
+        ...(actor.via !== undefined && { via: { ...actor.via } }),
+        ...(actor.platform !== undefined && { platform: actor.platform }),
+        ...(actor.person !== undefined && { person: actor.person }),
       },
     };
   }
@@ -1569,7 +1577,7 @@ export function createTaskRoutes(
 
       const entries = await scanTaskEntries();
       const now = Date.now();
-      const cards = store.actorCards();
+      const cards = identity.access.readsAll ? store.actorCards() : [];
       const namedMatcher = (value: string): ((id: string) => boolean) => {
         const { name, under } = nameOrUnder(value);
         const ids = new Set<string>([name]);
@@ -1915,6 +1923,7 @@ export function createTaskRoutes(
             for: assigned,
             by: identity.actorId,
             at: new Date().toISOString(),
+            seq: await store.nextSeq(),
           });
         }
         return {
@@ -2148,6 +2157,7 @@ export function createTaskRoutes(
             for: assigned,
             by: identity.actorId,
             at: new Date().toISOString(),
+            seq: await store.nextSeq(),
           });
         }
         return {
@@ -2454,6 +2464,7 @@ export function createTaskRoutes(
               for: recordFor,
               by: identity.actorId,
               at: new Date().toISOString(),
+              seq: await store.nextSeq(),
             });
           }
         }
@@ -3086,6 +3097,7 @@ export function createTaskRoutes(
               for: fresh.task.for,
               by: identity.actorId,
               at: new Date().toISOString(),
+              seq: await store.nextSeq(),
             });
           }
           return viewOf(fresh);
@@ -3220,6 +3232,7 @@ export function createTaskRoutes(
               for: assigned,
               by: identity.actorId,
               at: new Date().toISOString(),
+              seq: await store.nextSeq(),
             });
           }
           return viewOf(fresh);
@@ -3327,6 +3340,7 @@ export function createTaskRoutes(
               for: fresh.task.for,
               by: identity.actorId,
               at: new Date().toISOString(),
+              seq: await store.nextSeq(),
             });
           }
           return viewOf(fresh);
@@ -3533,6 +3547,7 @@ export function createTaskRoutes(
           for: fresh.task.for,
           by: byActor,
           at: new Date().toISOString(),
+          seq: await store.nextSeq(),
         });
       });
     }
