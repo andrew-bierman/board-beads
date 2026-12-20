@@ -1180,13 +1180,17 @@ export function createBoardStore(options: BoardStoreOptions): BoardStore {
         return changed;
       };
 
+      const baseCard: ActorCard = {
+        ...identity.card,
+        actorId: identity.card.actorId ?? identity.actorId,
+      };
       const resolvedCard: ActorCard =
-        identity.card.avatar === null && identity.card.kind === "agent"
+        baseCard.avatar === null && baseCard.kind === "agent"
           ? {
-              ...identity.card,
+              ...baseCard,
               avatar: avatarFromAbove(identity.actorId),
             }
-          : identity.card;
+          : baseCard;
       const existing = state.assignments.principals[identity.actorId];
       const card = JSON.stringify(resolvedCard);
       if (existing !== undefined) {

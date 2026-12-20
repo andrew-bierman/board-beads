@@ -191,6 +191,7 @@ interface RouteIdentity {
   expiresAt: string | null;
   card: {
     actor: string;
+    actorId?: string;
     principal: string;
     profile: string | null;
     kind: string;
@@ -314,6 +315,7 @@ function identityOf(caller: Caller): RouteIdentity {
         // derivation), never the raw principal id: authorship reads back
         // through this card, so `by.actor` stays a valid BEADS_ACTOR shape.
         actor: deriveActorSlug(author.actor),
+        actorId: author.actor,
         principal: author.principal,
         profile: author.profile,
         kind: actor.kind,
@@ -339,6 +341,7 @@ function identityOf(caller: Caller): RouteIdentity {
     expiresAt: null,
     card: {
       actor: actorId,
+      actorId,
       principal: actorId,
       profile: null,
       kind: "deployment",
