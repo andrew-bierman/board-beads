@@ -14,9 +14,5 @@ export {
   type Tally,
   bridge,
 } from "./bridge/bridge.ts";
-export {
-  type BridgeState,
-  fileState,
-  memoryState,
-} from "./bridge/state.ts";
+export { type BridgeState, fileState, memoryState } from "./bridge/state.ts";
 export { boardAt } from "./bridge/connect.ts";
