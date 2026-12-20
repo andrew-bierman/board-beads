@@ -227,6 +227,51 @@ withBr("br engine (real br)", () => {
     expect(last.labels).toEqual(["bb.state=inbox"]);
   }, 60_000);
 
+  test("keeps labels too long for br: on create, label add, update, filters, and list-all", async () => {
+    const deep = "bb.channel=conformance/grants/kept/a-long-channel-path";
+    const value = `note=${"x".repeat(80)}`;
+    expect(encodeBrLabel(deep).length).toBeGreaterThan(50);
+    const labelsOf = async (id: string): Promise<string[]> => {
+      const shown = await alice.run(["show", id, "--json"]);
+      const rows = shown.data as { labels?: string[] }[];
+      return [...(rows[0]?.labels ?? [])].sort();
+    };
+    const made = await alice.run([
+      "create",
+      "--title=long labels",
+      `--labels=short,${deep}`,
+      "--json",
+    ]);
+    const id = (made.data as { id?: unknown }).id;
+    if (typeof id !== "string") throw new Error("create answered no id");
+    expect(await labelsOf(id)).toEqual([deep, "short"].sort());
+
+    await alice.run(["label", "add", id, value]);
+    expect(await labelsOf(id)).toEqual([deep, "short", value].sort());
+    await alice.run(["label", "remove", id, deep]);
+    expect(await labelsOf(id)).toEqual(["short", value].sort());
+    await alice.run(["update", id, `--add-label=${deep}`, "--json"]);
+    expect(await labelsOf(id)).toEqual([deep, "short", value].sort());
+
+    const filtered = await alice.run(["list", "--label", deep, "--json"]);
+    expect((filtered.data as { id: string }[]).map((row) => row.id)).toEqual([
+      id,
+    ]);
+    const all = await alice.run(["label", "list-all", "--json"]);
+    const counts = new Map(
+      (all.data as { label: string; count: number }[]).map((row) => [
+        row.label,
+        row.count,
+      ]),
+    );
+    expect(counts.get(deep)).toBe(1);
+    expect(counts.get(value)).toBe(1);
+    expect(counts.get("short")).toBeGreaterThanOrEqual(1);
+
+    await alice.run(["update", id, "--set-labels=short", "--json"]);
+    expect(await labelsOf(id)).toEqual(["short"]);
+  }, 60_000);
+
   test("a batch that fails partway leaves none of its creates behind", async () => {
     const listed = async (): Promise<string[]> =>
       ((await alice.run(["list", "--json"])).data as { title: string }[]).map(

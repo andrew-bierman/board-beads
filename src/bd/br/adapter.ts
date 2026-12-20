@@ -29,7 +29,7 @@
  *     leaves nothing behind.
  */
 import { readFileSync } from "node:fs";
-import { decodeBrLabel, encodeBrLabel } from "./labels.ts";
+import { decodeBrLabel, encodeBrLabel, fitsBrLabel } from "./labels.ts";
 import {
   appendJournal,
   createJournalCache,
@@ -81,6 +81,8 @@ interface Envelope {
   } | null;
   /** The design text the issue had before the engine wrote to it. */
   text: string | null;
+  /** Labels too long for br's own (bd spelling), kept here instead. */
+  labels: string[];
 }
 
 type Row = Record<string, unknown>;
@@ -114,7 +116,7 @@ function asRecord(value: unknown): Row | null {
 
 function readEnvelope(design: unknown): Envelope {
   if (typeof design !== "string" || design === "") {
-    return { metadata: null, lease: null, text: null };
+    return { metadata: null, lease: null, text: null, labels: [] };
   }
   try {
     const parsed = asRecord(JSON.parse(design));
@@ -136,12 +138,17 @@ function readEnvelope(design: unknown): Envelope {
               }
             : null,
         text: typeof parsed.text === "string" ? parsed.text : null,
+        labels: Array.isArray(parsed.labels)
+          ? parsed.labels.filter(
+              (label): label is string => typeof label === "string",
+            )
+          : [],
       };
     }
   } catch {
     // Someone's own design notes: kept as text.
   }
-  return { metadata: null, lease: null, text: design };
+  return { metadata: null, lease: null, text: design, labels: [] };
 }
 
 function writeEnvelope(value: Envelope): string {
@@ -150,6 +157,7 @@ function writeEnvelope(value: Envelope): string {
     ...(value.metadata !== null ? { metadata: value.metadata } : {}),
     ...(value.lease !== null ? { lease: value.lease } : {}),
     ...(value.text !== null ? { text: value.text } : {}),
+    ...(value.labels.length > 0 ? { labels: value.labels } : {}),
   });
 }
 
@@ -165,10 +173,13 @@ export function bdIssueOf(row: Row): Row {
   const out: Row = { ...rest };
   if (kept.text !== null) out.design = kept.text;
   if (kept.metadata !== null) out.metadata = kept.metadata;
-  if (Array.isArray(labels)) {
-    out.labels = labels
-      .filter((label): label is string => typeof label === "string")
-      .map(decodeBrLabel);
+  if (Array.isArray(labels) || kept.labels.length > 0) {
+    out.labels = [
+      ...(Array.isArray(labels) ? labels : [])
+        .filter((label): label is string => typeof label === "string")
+        .map(decodeBrLabel),
+      ...kept.labels,
+    ];
   }
   // bd counts a row's edges on every read; br lists the edges on `show`.
   if (out.dependency_count === undefined && Array.isArray(row.dependencies)) {
@@ -424,8 +435,10 @@ export class BrEngine {
     const labels = all(parsed, "--labels", "-l")
       .flatMap((list) => list.split(","))
       .filter((label) => label !== "");
-    if (labels.length > 0) {
-      brArgs.push("--labels", labels.map(encodeBrLabel).join(","));
+    const short = labels.filter(fitsBrLabel);
+    const long = labels.filter((label) => !fitsBrLabel(label));
+    if (short.length > 0) {
+      brArgs.push("--labels", short.map(encodeBrLabel).join(","));
     }
     const metadata = one(parsed, "--metadata");
     let blob: Record<string, unknown> | null = null;
@@ -440,12 +453,17 @@ export class BrEngine {
     if (typeof id !== "string") {
       return fail(1, "br create answered no issue id");
     }
-    if (blob !== null) {
+    if (blob !== null || long.length > 0) {
       const wrote = await this.#json([
         "update",
         id,
         "--design",
-        writeEnvelope({ metadata: blob, lease: null, text: null }),
+        writeEnvelope({
+          metadata: blob,
+          lease: null,
+          text: null,
+          labels: [...new Set(long)],
+        }),
         "--force",
       ]);
       if (!wrote.ok) return wrote.outcome;
@@ -604,13 +622,12 @@ export class BrEngine {
     const status = one(parsed, "--status", "-s");
     const priority = one(parsed, "--priority", "-p");
     const assignee = one(parsed, "--assignee", "-a");
-    const addLabels = all(parsed, "--add-label").map(encodeBrLabel);
-    const removeLabels = all(parsed, "--remove-label").map(encodeBrLabel);
+    const addLabels = all(parsed, "--add-label");
+    const removeLabels = all(parsed, "--remove-label");
     const setLabels = parsed.values.has("--set-labels")
       ? all(parsed, "--set-labels")
           .flatMap((list) => list.split(","))
           .filter((label) => label !== "")
-          .map(encodeBrLabel)
       : null;
 
     const result = await this.#cas(id, (row, kept) => {
@@ -665,6 +682,24 @@ export class BrEngine {
           touchedDesign = true;
         }
       }
+      // Labels too long for br live in the envelope; the rest are br's.
+      const longNow = new Set(next.labels);
+      if (setLabels !== null) {
+        longNow.clear();
+        for (const label of setLabels)
+          if (!fitsBrLabel(label)) longNow.add(label);
+      }
+      for (const label of addLabels)
+        if (!fitsBrLabel(label)) longNow.add(label);
+      for (const label of removeLabels) longNow.delete(label);
+      const longList = [...longNow];
+      if (
+        longList.length !== next.labels.length ||
+        longList.some((label, i) => label !== next.labels[i])
+      ) {
+        next = { ...next, labels: longList };
+        touchedDesign = true;
+      }
       if (touchedDesign) brArgs.push("--design", writeEnvelope(next));
       if (title !== undefined) brArgs.push("--title", title);
       if (description !== undefined) brArgs.push("--description", description);
@@ -672,9 +707,18 @@ export class BrEngine {
         brArgs.push("--status", status);
       }
       if (priority !== undefined) brArgs.push("--priority", priority);
-      for (const label of addLabels) brArgs.push("--add-label", label);
-      for (const label of removeLabels) brArgs.push("--remove-label", label);
-      if (setLabels !== null) brArgs.push("--set-labels", setLabels.join(","));
+      for (const label of addLabels.filter(fitsBrLabel)) {
+        brArgs.push("--add-label", encodeBrLabel(label));
+      }
+      for (const label of removeLabels.filter(fitsBrLabel)) {
+        brArgs.push("--remove-label", encodeBrLabel(label));
+      }
+      if (setLabels !== null) {
+        brArgs.push(
+          "--set-labels",
+          setLabels.filter(fitsBrLabel).map(encodeBrLabel).join(","),
+        );
+      }
       // br refuses to shrink a text field without --force; bd never asks.
       if (touchedDesign || description !== undefined || title !== undefined) {
         brArgs.push("--force");
@@ -831,11 +875,23 @@ export class BrEngine {
     if (id === undefined || labels.length === 0) {
       return fail(1, `label ${verb} requires an issue id and a label`);
     }
-    const brArgs = ["label", verb, id];
-    for (const label of labels) brArgs.push("--label", encodeBrLabel(label));
-    const done = await this.#json(brArgs);
-    if (!done.ok) return done.outcome;
-    await this.#journalIssue("update", id);
+    if (labels.every(fitsBrLabel)) {
+      const brArgs = ["label", verb, id];
+      for (const label of labels) brArgs.push("--label", encodeBrLabel(label));
+      const done = await this.#json(brArgs);
+      if (!done.ok) return done.outcome;
+      await this.#journalIssue("update", id);
+    } else {
+      // A label too long for br lives in the envelope: an update writes it.
+      const updated = await this.#update({
+        positional: [id],
+        values: new Map([
+          [verb === "add" ? "--add-label" : "--remove-label", labels],
+        ]),
+        switches: new Set(),
+      });
+      if (updated.kind !== "exit" || updated.code !== 0) return updated;
+    }
     return ok(
       envelope(
         labels.map((label) => ({
@@ -850,16 +906,31 @@ export class BrEngine {
   async #labelsAll(): Promise<BrOutcome> {
     const answer = await this.#json(["label", "list-all"]);
     if (!answer.ok) return answer.outcome;
-    const rows = Array.isArray(answer.value) ? answer.value : [];
+    const counts = new Map<string, number>();
+    for (const row of (Array.isArray(answer.value) ? answer.value : []).filter(
+      isRow,
+    )) {
+      if (typeof row.label !== "string") continue;
+      const label = decodeBrLabel(row.label);
+      const count = typeof row.count === "number" ? row.count : 1;
+      counts.set(label, (counts.get(label) ?? 0) + count);
+    }
+    // Labels too long for br live in each issue's envelope: count them too.
+    const listed = await this.#json(["list", "--all", "--limit", "0"]);
+    if (!listed.ok) return listed.outcome;
+    const issues = Array.isArray(listed.value)
+      ? listed.value
+      : ((asRecord(listed.value)?.issues as unknown[] | undefined) ?? []);
+    for (const row of issues.filter(isRow)) {
+      for (const label of new Set(readEnvelope(row.design).labels)) {
+        counts.set(label, (counts.get(label) ?? 0) + 1);
+      }
+    }
     return ok(
       envelope(
-        rows.filter(isRow).map((row) => ({
-          ...row,
-          label:
-            typeof row.label === "string"
-              ? decodeBrLabel(row.label)
-              : row.label,
-        })),
+        [...counts]
+          .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+          .map(([label, count]) => ({ label, count })),
       ),
     );
   }

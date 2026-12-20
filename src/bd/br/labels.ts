@@ -13,6 +13,17 @@
 
 const PLAIN = /^[A-Za-z0-9:-]$/;
 
+/** The longest label br stores. */
+export const BR_LABEL_MAX = 50;
+
+/**
+ * Whether a bd label's br spelling fits in a br label. One that doesn't (a
+ * deep channel, a long value) is kept beside the issue's metadata instead.
+ */
+export function fitsBrLabel(label: string): boolean {
+  return encodeBrLabel(label).length <= BR_LABEL_MAX;
+}
+
 /** The br spelling of a bd label. */
 export function encodeBrLabel(label: string): string {
   let out = "";
