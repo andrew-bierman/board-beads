@@ -56,6 +56,7 @@
  */
 import {
   HttpError,
+  type Attachment,
   type Caller,
   type MessageView,
   type Protocol,
@@ -74,6 +75,7 @@ import {
   wroteAsAuthor,
 } from "../model/profiles.ts";
 import type { BdResult } from "../bd/transport.ts";
+import type { AttachmentResolver } from "./files.ts";
 import { createLabels } from "../model/labels.ts";
 import { deriveTitle } from "../model/message.ts";
 import { METADATA_BYTE_LIMIT, initialMessageMeta } from "../model/metadata.ts";
@@ -236,6 +238,8 @@ export interface TaskRoutesDeps {
   poller?: Pick<EventPoller, "waitBeyond" | "head">;
   /** Optional listener for task inbox news (`assigned` / `ready`). */
   onTaskNews?: (event: TaskNewsEvent) => void;
+  /** Turns a new task's attachment IDs into the files its root carries. */
+  attachments?: AttachmentResolver;
 }
 
 /** The wake surface a waiting claim scan uses. */
@@ -1939,7 +1943,19 @@ export function createTaskRoutes(
         );
       }
       const text = input.text ?? "";
-      if (text.trim().length === 0) throw badRequest("message text is empty");
+      let files: Attachment[] = [];
+      if ((input.attachments?.length ?? 0) > 0) {
+        if (deps.attachments === undefined) {
+          throw new HttpError(
+            501,
+            "no_files",
+            "this board keeps no files: tasks carry none here",
+          );
+        }
+        files = await deps.attachments.resolve(caller, input.attachments);
+      }
+      if (text.trim().length === 0 && files.length === 0)
+        throw badRequest("message text is empty");
       const channel = input.channel;
       if (!identity.access.can("post", channel)) {
         throw new HttpError(
@@ -2030,6 +2046,7 @@ export function createTaskRoutes(
           thread: id,
           client: input.id ?? null,
           noSync: input.noSync ?? false,
+          attachments: files,
         });
         const encoded = codec.encodeMessage(meta);
         if (!encoded.ok) {

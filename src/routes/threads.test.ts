@@ -610,14 +610,15 @@ describe("threads and messages routes (real bd, mounted through board())", () =>
         code: "invalid_request",
       },
       {
-        call: async () => team.schedule("hostile", { text: "later", in: "1h" }),
-        status: 501,
-        code: "no_scheduler",
+        call: async () =>
+          team.schedule("hostile", { text: "too often", every: "30s" }),
+        status: 400,
+        code: "invalid_request",
       },
       {
-        call: async () => team.schedules(),
-        status: 501,
-        code: "no_scheduler",
+        call: async () => team.cancelSchedule("s999999"),
+        status: 404,
+        code: "schedule_not_found",
       },
       {
         call: async () =>
@@ -629,11 +630,11 @@ describe("threads and messages routes (real bd, mounted through board())", () =>
         call: async () =>
           team.upload({
             data: new Uint8Array([1]),
-            name: "f",
+            name: ".f",
             type: "text/plain",
           }),
-        status: 501,
-        code: "no_files",
+        status: 400,
+        code: "invalid_attachment",
       },
     ];
     for (const check of checks) {

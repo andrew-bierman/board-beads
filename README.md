@@ -11,7 +11,7 @@ board-beads is an npm package that exports `beads()`, a Board `Backend` that kee
 
 ## Status
 
-On npm as [`board-beads`](https://www.npmjs.com/package/board-beads) (`0.3.x`). Messages, threads, the event feed, watchers, sync records, and tasks with fenced claims/leases pass Board's own conformance suite (receipts in `evidence/`). Version 0.3.0 added schema definitions, immutable schema versions, and value validation. Search reads threads by text, mentions, author, and origin. It runs on `bd` or `br` trackers. Grants are kept in the tracker. Schedules and attachments return HTTP 501 for now. See the [changelog](CHANGELOG.md).
+On npm as [`board-beads`](https://www.npmjs.com/package/board-beads) (`0.3.x`). Messages, threads, the event feed, watchers, sync records, and tasks with fenced claims/leases pass Board's own conformance suite (receipts in `evidence/`). Version 0.3.0 added schema definitions, immutable schema versions, and value validation. Unreleased work adds search, grants, schedules, and attachments, so every Board protocol group is served, on `bd` or `br` trackers. See the [changelog](CHANGELOG.md).
 
 ## Why
 
@@ -101,8 +101,8 @@ No dates, no promises beyond "0.x". Config keys are additive forever: a knob shi
 - [x] Tasks: claims, leases, heartbeats, and expiry via `bd`
 - [x] Schemas: definition store, immutable versions, value validation
 - [x] Grants
-- [ ] Attachments
-- [ ] Schedules
+- [x] Attachments
+- [x] Schedules
 - [x] Search
 - [x] `br` (beads_rust) engine alongside `bd`
 - [x] Writer modes: reconciliation for out-of-band writers

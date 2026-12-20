@@ -23,7 +23,14 @@ import {
 import { createReconciler } from "./events/reconciler.ts";
 import { createEventRoutes } from "./routes/events.ts";
 import { createGrantRoutes } from "./routes/grants.ts";
+import {
+  createFileRoutes,
+  defaultAttachmentsDir,
+  fsBlobStore,
+  type BlobStore,
+} from "./routes/files.ts";
 import { createInboxRoutes } from "./routes/inbox.ts";
+import { createScheduleRoutes } from "./routes/schedules.ts";
 import { createSchemaRoutes } from "./routes/schemas.ts";
 import { createSyncRoutes } from "./routes/sync.ts";
 import { createTaskRoutes } from "./routes/tasks.ts";
@@ -48,6 +55,12 @@ export interface BeadsBackendOptions extends BoardStoreOptions {
   writers?: "single" | "reconcile";
   /** How often reconcile mode looks for changes made around the backend, in ms. */
   reconcileMs?: number;
+  /**
+   * Where attachments' bytes live: Board's blob-store shape. Defaults to the
+   * filesystem under `<dir>/.board-beads/attachments`, which ignores itself
+   * for git.
+   */
+  blob?: BlobStore;
 }
 
 /**
@@ -63,11 +76,6 @@ const REFUSED: readonly {
   message: string;
   methods: readonly Method[];
 }[] = [
-  {
-    code: "no_scheduler",
-    message: "this board keeps no schedules",
-    methods: ["schedule", "schedules", "cancelSchedule"],
-  },
   {
     code: "no_tasks",
     message: "this board keeps no tasks",
@@ -89,11 +97,6 @@ const REFUSED: readonly {
       "setTaskNeeds",
       "cancelTask",
     ],
-  },
-  {
-    code: "no_files",
-    message: "this board keeps no files",
-    methods: ["upload", "attachment", "uploadStart", "uploadFinish"],
   },
   {
     code: "no_managed_sync",
@@ -145,6 +148,16 @@ export function beads(options: BeadsBackendOptions): Backend {
     actorCards: () => store.actorCards(),
     holdMs: 10_000,
   });
+  // Files: bytes in the blob store, which message carries which in bd.
+  const files = createFileRoutes({
+    store,
+    blob: options.blob ?? fsBlobStore(defaultAttachmentsDir(options.dir)),
+  });
+  // Schedules: one bd issue each, sent by an in-process timer as their creator.
+  const schedules = createScheduleRoutes({
+    store,
+    attachments: files.attachments,
+  });
   const watchers = createWatcherRoutes({ store });
   const sync = createSyncRoutes({ store });
   // The schema registry: the definitions board() holds blocks against.
@@ -158,6 +171,7 @@ export function beads(options: BeadsBackendOptions): Backend {
     store,
     poller: events.poller,
     onTaskNews: inbox.onTaskNews,
+    attachments: files.attachments,
   });
   const typing = createTypingRoutes({ store });
   // Reconcile mode: changes made around the backend, carried into the feed.
@@ -176,7 +190,10 @@ export function beads(options: BeadsBackendOptions): Backend {
   // The grants: board()'s trust, the grant routes, and a rename's grant lines.
   const grants = createGrantRoutes({ store });
   const routes = {
-    ...threadsRoutes(store, { renameGrants: grants.renameGrants }),
+    ...threadsRoutes(store, {
+      renameGrants: grants.renameGrants,
+      attachments: files.attachments,
+    }),
     events: events.events,
     ...watchers.routes,
     ...sync.routes,
@@ -185,6 +202,8 @@ export function beads(options: BeadsBackendOptions): Backend {
     ...typing.routes,
     ...inbox.routes,
     ...grants.routes,
+    ...files.routes,
+    ...schedules.routes,
   };
   const landed = new Set(Object.keys(routes));
   const backend: Backend = {
@@ -202,6 +221,9 @@ export function beads(options: BeadsBackendOptions): Backend {
       // long-poll answers `poller.status === "stopped"` as an empty feed.
       events.poller.start();
       reconciler?.start();
+      // The schedule sender: an unref'd timer whose first pass reloads the
+      // pending schedules from the tracker and sends whatever fell due.
+      schedules.start();
     },
   };
   return backend;

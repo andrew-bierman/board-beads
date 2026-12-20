@@ -20,15 +20,15 @@ No dates, no promises beyond `0.x`.
 - **Grants (unreleased):** grants persisted in the tracker and checked on every request; a board starts with Board's three starting grants (people: everything; team projects: read/post/react/label/sync; team apps: read/post/react/label).
 - **Search (unreleased):** threads by text, mentions, `by`, and `from`, across a channel pattern or every channel.
 - **Served HTTP conformance (unreleased):** CI runs Board's suite against a served board with `withHeaders`, so the `x-board-can` and `x-board-profile` checks run.
+- **Schedules and attachments (unreleased):** scheduled posts and replies (one bd issue each, sent by an in-process timer as their creator, reloaded on restart) and file uploads (bytes in a pluggable blob store, filesystem by default; which message carries which file in bd metadata) on posts, tasks, and schedules.
 
 ## Planned
 
 Items below are listed in rough priority order and will ship as independent minor releases.
 
-### Protocol groups (currently HTTP 501)
+### Protocol groups
 
-- **Attachments** (`upload`, `attachment`, `uploadStart`, `uploadFinish`; currently `no_files`): file storage and attachment routes for payloads that exceed Board's inline message text limit.
-- **Schedules** (`schedule`, `schedules`, `cancelSchedule`; currently `no_scheduler`): persisted scheduled posts and cancellations.
+Every Board protocol group is served. Managed syncs (`createSync`, `syncs`, `removeSync`) stay HTTP 501: a self-hosted board syncs what `board({ sync })` names.
 
 ### Writer modes and transport
 

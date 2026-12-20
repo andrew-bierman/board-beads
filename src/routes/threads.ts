@@ -33,6 +33,7 @@
  */
 import {
   HttpError,
+  type Attachment,
   type BoardBinding,
   type Caller,
   type ChannelsPage,
@@ -50,6 +51,7 @@ import type { Access, Permission } from "@vercel/board/access";
 import { BdTransport, type BdResult } from "../bd/transport.ts";
 import { compareBdVersions } from "../bd/version.ts";
 import type { EngineChoice } from "../bd/engine.ts";
+import type { AttachmentResolver } from "./files.ts";
 import {
   BD_MIN_VERSION,
   BD_RANGE,
@@ -563,7 +565,7 @@ function ensureTextFits(text: string): void {
   if (text.length > MESSAGE_TEXT_MAX) throw textTooLong();
 }
 
-/** Empty text is only meaningful beside attachments, which this board keeps none of. */
+/** Empty text is only meaningful beside attachments. */
 function ensureTextPresent(text: string): void {
   if (text.length === 0) throw badRequest("a message needs text");
 }
@@ -1457,8 +1459,10 @@ async function resolveFeedSeq(
   return entry.row.seq;
 }
 
-/** What the thread routes call out to beside the store: today, the grants' half of a rename. */
+/** What the thread routes call out to beside the store: the grants' half of a rename, and a post's files. */
 export interface ThreadsHooks {
+  /** Turns a post's attachment IDs into its files; without one, posts carry none. */
+  attachments?: AttachmentResolver;
   /**
    * Called once a rename has checked its channel can move, before anything moves: judges the
    * grants' change and writes what changes no access, and answers the step to run after the move.
@@ -1542,6 +1546,8 @@ export function threadsRoutes(
           client: string | null;
           noSync: boolean;
           text: string;
+          attachments?: readonly Attachment[];
+          schedule?: { id: string; n: number } | null;
         }
       | {
           kind: "reply";
@@ -1554,6 +1560,8 @@ export function threadsRoutes(
           client: string | null;
           noSync: boolean;
           text: string;
+          attachments?: readonly Attachment[];
+          schedule?: { id: string; n: number } | null;
         },
   ): Promise<MessageEntry> => {
     const seq = await store.nextSeq();
@@ -1571,6 +1579,8 @@ export function threadsRoutes(
             thread: issueId,
             client: input.client,
             noSync: input.noSync,
+            attachments: input.attachments,
+            schedule: input.schedule,
           })
         : initialMessageMeta({
             channel: input.channel,
@@ -1579,6 +1589,8 @@ export function threadsRoutes(
             after: input.after,
             client: input.client,
             noSync: input.noSync,
+            attachments: input.attachments,
+            schedule: input.schedule,
           });
     await addBdLabel(store, issueId, channelLabel(input.channel), input.actor);
     if (input.kind === "root") {
@@ -2217,10 +2229,23 @@ export function threadsRoutes(
       await store.ensureReady();
       const identity = identityOf(caller);
       ensureTextFits(input.text);
-      ensureTextPresent(input.text);
+      let files: Attachment[] = [];
       if ((input.attachments?.length ?? 0) > 0) {
-        throw noFilesHere("posts carry no files here");
+        if (hooks.attachments === undefined) {
+          throw noFilesHere("posts carry no files here");
+        }
+        files = await hooks.attachments.resolve(caller, input.attachments);
       }
+      // Empty text is a message only beside the files it carries.
+      if (files.length === 0) ensureTextPresent(input.text);
+      // A schedule's send says which schedule and which send it was.
+      const sentBy =
+        caller.origin.schedule === undefined
+          ? null
+          : {
+              id: `s${caller.origin.schedule.id}`,
+              n: caller.origin.schedule.n,
+            };
       const labelGuard = createLabels({
         namespace: store.codec.namespace,
       }).guardCallerLabels(input.labels ?? {});
@@ -2315,6 +2340,8 @@ export function threadsRoutes(
               client: input.id ?? null,
               noSync: input.noSync ?? false,
               text: input.text,
+              attachments: files,
+              schedule: sentBy,
             });
             const view = store.view(entry);
             if (!view.ok) {
@@ -2365,6 +2392,8 @@ export function threadsRoutes(
           client: input.id ?? null,
           noSync: input.noSync ?? false,
           text: input.text,
+          attachments: files,
+          schedule: sentBy,
         });
         const view = store.view(entry);
         if (!view.ok) {

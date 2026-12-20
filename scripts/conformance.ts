@@ -302,10 +302,8 @@ const run = async (): Promise<void> => {
   if (printJson) console.log(JSON.stringify(receipt, null, 2));
   console.log(`  ok: ${report.ok}`);
 
-  // Honest exit: every kept group (core, paging, watchers, sync, tasks,
-  // schemas, typing, inbox, search, grants) must have zero failed checks,
-  // and declared-501 groups (schedules, attachments) must skip cleanly with
-  // zero failures (`report.ok === true`).
+  // Honest exit: every group is kept now, so every one must have zero failed
+  // checks (`report.ok === true`); a skip is the suite's own call.
   const groups = summaryOf(report) as unknown as Record<
     string,
     { passed?: number; failed?: number; skipped?: number }
@@ -321,6 +319,8 @@ const run = async (): Promise<void> => {
     "inbox",
     "search",
     "grants",
+    "schedules",
+    "attachments",
   ];
   const failedOutsideKept = Object.entries(groups)
     .filter(([group]) => !kept.includes(group))
