@@ -206,6 +206,16 @@ function decodeShowRow(data: unknown): BdIssue | null {
     metadata: row.metadata,
   };
 }
+/** Inline labels carried directly on a `bd show` row, or null when absent. */
+function showRowLabels(data: unknown): string[] | null {
+  const rows = Array.isArray(data) ? data : [data];
+  if (rows.length !== 1) return null;
+  const row = asRecord(rows[0]);
+  if (!row || !Array.isArray(row.labels)) return null;
+  return row.labels.filter(
+    (entry): entry is string => typeof entry === "string",
+  );
+}
 /** Decode `bd label list <id> --json`: an array of bd label strings. */
 function decodeLabelList(data: unknown): string[] {
   if (!Array.isArray(data)) return [];
@@ -307,17 +317,22 @@ export function createMessageLoader(
     }
     const issue = decodeShowRow(shown.data);
     if (!issue) return null;
-    let bdLabels: string[] = [];
-    try {
-      const listed = await deps.transport.run([
-        "label",
-        "list",
-        issueId,
-        "--json",
-      ]);
-      bdLabels = decodeLabelList(listed.data);
-    } catch {
-      bdLabels = [];
+    const inlineLabels = showRowLabels(shown.data);
+    let bdLabels: string[];
+    if (inlineLabels !== null) {
+      bdLabels = inlineLabels;
+    } else {
+      try {
+        const listed = await deps.transport.run([
+          "label",
+          "list",
+          issueId,
+          "--json",
+        ]);
+        bdLabels = decodeLabelList(listed.data);
+      } catch {
+        bdLabels = [];
+      }
     }
     const view = issueToMessage(issue, {
       codec: deps.codec,
