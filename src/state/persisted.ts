@@ -23,7 +23,14 @@ import type { BoardStore } from "../routes/threads.ts";
 import type { JsonValue } from "../model/types.ts";
 
 export type StateKind =
-  "registration" | "match" | "inbox" | "map" | "target" | "schema";
+  | "registration"
+  | "match"
+  | "inbox"
+  | "map"
+  | "target"
+  | "schema"
+  | "reader_inbox"
+  | "reader_follows";
 
 /** The bd label carrying a state document's kind: `<namespace>.state=<kind>`. */
 function stateLabel(namespace: string, kind: StateKind): string {

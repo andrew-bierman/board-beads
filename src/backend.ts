@@ -20,6 +20,7 @@ import {
   type ProtocolMethods,
 } from "@vercel/board";
 import { createEventRoutes } from "./routes/events.ts";
+import { createInboxRoutes } from "./routes/inbox.ts";
 import { createSchemaRoutes } from "./routes/schemas.ts";
 import { createSyncRoutes } from "./routes/sync.ts";
 import { createTaskRoutes } from "./routes/tasks.ts";
@@ -99,21 +100,6 @@ const REFUSED: readonly {
       "this board runs no syncs of its own: Vercel's board does, and a board kept here syncs what board({ sync }) names",
     methods: ["createSync", "syncs", "removeSync"],
   },
-  {
-    code: "no_inbox",
-    message: "this board keeps no inboxes",
-    methods: [
-      "inboxItems",
-      "inboxEvents",
-      "addInboxItem",
-      "removeInboxItem",
-      "markInboxItem",
-      "snoozeInboxItem",
-      "follow",
-      "unfollow",
-      "follows",
-    ],
-  },
 ];
 
 /** 501 refusers for every method in the declared families, minus landed ones. */
@@ -160,10 +146,16 @@ export function beads(options: BeadsBackendOptions): Backend {
   const sync = createSyncRoutes({ store });
   // The schema registry: the definitions board() holds blocks against.
   const schemas = createSchemaRoutes({ store });
+  // Actor inboxes and follows: persisted in beads, fed by posts and task news.
+  const inbox = createInboxRoutes({ store });
   // The task surface: claims, leases, and the batch, with the feed's poller
   // as the waiting claim scans' wake source (any journaled write moves its
   // head; the scans' own safety re-poll bounds out-of-band writers).
-  const tasks = createTaskRoutes({ store, poller: events.poller });
+  const tasks = createTaskRoutes({
+    store,
+    poller: events.poller,
+    onTaskNews: inbox.onTaskNews,
+  });
   const typing = createTypingRoutes({ store });
   const routes = {
     ...threadsRoutes(store),
@@ -173,6 +165,7 @@ export function beads(options: BeadsBackendOptions): Backend {
     ...tasks,
     ...schemas.routes,
     ...typing.routes,
+    ...inbox.routes,
   };
   const landed = new Set(Object.keys(routes));
   const backend: Backend = {
