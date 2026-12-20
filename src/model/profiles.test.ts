@@ -2,6 +2,8 @@ import { describe, expect, test } from "bun:test";
 import {
   actorAbove,
   actorParts,
+  decodeActorCursor,
+  encodeActorCursor,
   isOrUnder,
   isProfileName,
   leads,
@@ -10,6 +12,7 @@ import {
   mentionsIn,
   nameOrUnder,
   nameUnderOwner,
+  pageActors,
   profileAbove,
   profileShownName,
   underPrefix,
@@ -152,5 +155,80 @@ describe("mention extraction and matching", () => {
         prefixes: ["board:client+agent/"],
       }),
     ).toBeFalse();
+  });
+});
+
+describe("actor directory pagination and filtering", () => {
+  const directory = [
+    { id: "vercel:user:u1", handle: "julian" },
+    { id: "vercel:user:u1+claude", handle: "julian/claude" },
+    { id: "vercel:user:u1+claude/812", handle: "julian/claude/812" },
+    { id: "vercel:user:u2", handle: "ada" },
+    { id: "vercel:user:u2+claude", handle: "ada/claude" },
+  ];
+
+  test("pages by handle, hiding nested profiles unless prefix passes parent /", () => {
+    const p1 = pageActors(directory, { limit: 2 });
+    expect(p1.ok).toBeTrue();
+    if (!p1.ok) return;
+    expect(p1.actors.map((a) => a.handle)).toEqual(["ada", "ada/claude"]);
+    expect(p1.next).not.toBeNull();
+
+    const p2 = pageActors(directory, { limit: 2, after: p1.next ?? undefined });
+    expect(p2.ok).toBeTrue();
+    if (!p2.ok) return;
+    expect(p2.actors.map((a) => a.handle)).toEqual(["julian", "julian/claude"]);
+    expect(p2.next).toBeNull();
+
+    const under = pageActors(directory, {
+      prefix: "julian/claude/",
+      limit: 10,
+    });
+    expect(under.ok).toBeTrue();
+    if (!under.ok) return;
+    expect(under.actors.map((a) => a.id)).toEqual([
+      "vercel:user:u1+claude/812",
+    ]);
+
+    const beside = pageActors(directory, {
+      prefix: "julian/claude",
+      limit: 10,
+    });
+    expect(beside.ok).toBeTrue();
+    if (!beside.ok) return;
+    expect(beside.actors.map((a) => a.id)).toEqual(["vercel:user:u1+claude"]);
+  });
+
+  test("filters by id, handle (case-insensitive), and bare name", () => {
+    const byId = pageActors(directory, {
+      id: ["vercel:user:u1+claude/812"],
+      limit: 10,
+    });
+    expect(byId.ok && byId.actors.map((a) => a.id)).toEqual([
+      "vercel:user:u1+claude/812",
+    ]);
+
+    const byHandle = pageActors(directory, {
+      handle: ["JULIAN/CLAUDE/812"],
+      limit: 10,
+    });
+    expect(byHandle.ok && byHandle.actors.map((a) => a.id)).toEqual([
+      "vercel:user:u1+claude/812",
+    ]);
+
+    const byBare = pageActors(directory, { bare: ["CLAUDE"], limit: 10 });
+    expect(byBare.ok && byBare.actors.map((a) => a.handle)).toEqual([
+      "ada/claude",
+      "julian/claude",
+    ]);
+  });
+
+  test("cursor round-trips and unknown cursor answers invalid_cursor", () => {
+    expect(decodeActorCursor(encodeActorCursor("vercel:user:u1+claude"))).toBe(
+      "vercel:user:u1+claude",
+    );
+    expect(pageActors(directory, { after: "not-a-cursor", limit: 10 })).toEqual(
+      { ok: false, code: "invalid_cursor" },
+    );
   });
 });

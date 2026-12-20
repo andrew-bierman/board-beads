@@ -191,3 +191,147 @@ export function mentionsIn(
       match.prefixes.some((prefix) => leads(prefix, term)),
   );
 }
+
+/**
+ * Encode an actor ID into an opaque base64url pagination cursor (UTF-16 code
+ * units, matching Board's `actorsPage`).
+ */
+export function encodeActorCursor(id: string): string {
+  let bytes = "";
+  for (let i = 0; i < id.length; i += 1) {
+    const code = id.charCodeAt(i);
+    bytes += String.fromCharCode(code >> 8, code & 255);
+  }
+  return btoa(bytes)
+    .replaceAll("+", "-")
+    .replaceAll("/", "_")
+    .replace(/=+$/, "");
+}
+
+/** Decode a base64url actor cursor back into its actor ID, or null if invalid. */
+export function decodeActorCursor(cursor: string): string | null {
+  if (cursor.length === 0) return null;
+  let bytes: string;
+  try {
+    bytes = atob(cursor.replaceAll("-", "+").replaceAll("_", "/"));
+  } catch {
+    return null;
+  }
+  if (bytes.length % 2 !== 0) return null;
+  let id = "";
+  for (let i = 0; i < bytes.length; i += 2) {
+    id += String.fromCharCode(
+      (bytes.charCodeAt(i) << 8) | bytes.charCodeAt(i + 1),
+    );
+  }
+  return id;
+}
+
+export interface PageableActor {
+  id: string;
+  handle: string;
+}
+
+export interface ActorsPageOptions {
+  id?: readonly string[];
+  handle?: readonly string[];
+  bare?: readonly string[];
+  prefix?: string;
+  after?: string;
+  limit: number;
+}
+
+export type PageActorsResult<T extends PageableActor> =
+  | { ok: true; actors: T[]; next: string | null }
+  | { ok: false; code: "invalid_cursor" };
+
+/**
+ * Filter, sort, and paginate a directory of visible actors per Board's
+ * `GET /actors` contract: sorted by lowercased handle then ID; profiles under
+ * another (`actorAbove(id) !== null`) are omitted unless explicitly named
+ * (`id`/`handle`/`bare`) or `prefix` runs past the parent profile's `/`.
+ */
+export function pageActors<T extends PageableActor>(
+  all: readonly T[],
+  query: ActorsPageOptions,
+): PageActorsResult<T> {
+  const hasNamed =
+    query.id !== undefined ||
+    query.handle !== undefined ||
+    query.bare !== undefined;
+
+  let pool: readonly T[] = all;
+  if (hasNamed) {
+    const wantedIds = new Set(query.id ?? []);
+    const wantedHandles = new Set(
+      (query.handle ?? []).map((h) => h.toLowerCase()),
+    );
+    const wantedBare = new Set((query.bare ?? []).map((b) => b.toLowerCase()));
+    pool = all.filter((actor) => {
+      if (wantedIds.has(actor.id)) return true;
+      const lower = actor.handle.toLowerCase();
+      if (wantedHandles.has(lower)) return true;
+      const bare = nameUnderOwner(lower);
+      if (bare !== null && wantedBare.has(bare)) return true;
+      return false;
+    });
+  }
+
+  const keyed = pool
+    .map((actor) => ({ actor, handle: actor.handle.toLowerCase() }))
+    .sort((a, b) =>
+      a.handle < b.handle
+        ? -1
+        : a.handle > b.handle
+          ? 1
+          : a.actor.id < b.actor.id
+            ? -1
+            : a.actor.id > b.actor.id
+              ? 1
+              : 0,
+    );
+
+  const prefix = query.prefix?.toLowerCase();
+  const at = new Map<string, number>();
+  for (let i = 0; i < keyed.length; i += 1) {
+    at.set(keyed[i]!.actor.id, i);
+  }
+
+  let from = 0;
+  if (prefix !== undefined) {
+    let end = keyed.length;
+    while (from < end) {
+      const mid = (from + end) >> 1;
+      if (keyed[mid]!.handle < prefix) from = mid + 1;
+      else end = mid;
+    }
+  }
+  if (query.after !== undefined) {
+    const decoded = decodeActorCursor(query.after);
+    const idx = decoded === null ? undefined : at.get(decoded);
+    if (idx === undefined) return { ok: false, code: "invalid_cursor" };
+    from = Math.max(from, idx + 1);
+  }
+
+  const page: T[] = [];
+  for (let i = from; i < keyed.length; i += 1) {
+    const entry = keyed[i]!;
+    if (prefix !== undefined && !entry.handle.startsWith(prefix)) break;
+    if (
+      !hasNamed &&
+      actorAbove(entry.actor.id) !== null &&
+      !(prefix !== undefined && prefix.length > entry.handle.lastIndexOf("/"))
+    ) {
+      continue;
+    }
+    if (page.length === query.limit) {
+      return {
+        ok: true,
+        actors: page,
+        next: encodeActorCursor(page[page.length - 1]!.id),
+      };
+    }
+    page.push(entry.actor);
+  }
+  return { ok: true, actors: page, next: null };
+}

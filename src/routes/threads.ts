@@ -75,6 +75,7 @@ import {
   actorAbove,
   actorParts,
   isProfileName,
+  pageActors,
   profileAbove,
   profileShownName,
   wroteAsAuthor,
@@ -131,6 +132,8 @@ const MESSAGE_TEXT_MAX = 10_000;
 /** Protocol page sizes: what a read answers without a limit, and at most. */
 const CHANNELS_LIMIT_DEFAULT = 100;
 const CHANNELS_LIMIT_MAX = 500;
+const ACTORS_LIMIT_DEFAULT = 100;
+const ACTORS_LIMIT_MAX = 500;
 const THREADS_LIMIT_DEFAULT = 50;
 const THREADS_LIMIT_MAX = 500;
 /** At most this many label conditions one label write may check. */
@@ -1636,21 +1639,16 @@ export function threadsRoutes(store: BoardStore): Partial<ProtocolMethods> {
       return { channel: { path: channel }, created };
     },
 
-    /** Who has written here, held to what the caller can read. */
-    async actors(caller): Promise<Protocol["actors"]["output"]> {
+    /** Who has written here, held to what the caller can read, filtered and paged. */
+    async actors(caller, query): Promise<Protocol["actors"]["output"]> {
       await store.ensureReady();
       const identity = identityOf(caller);
       const cards: ActorCard[] = [];
       if (identity.access.readsAll) {
-        for (const [key, value] of Object.entries(
-          store.state().assignments.principals,
-        )) {
-          if (!key.startsWith("card:")) continue;
-          const card = store.parseCard(value);
-          if (card !== null) cards.push(card);
-        }
+        for (const card of store.actorCards()) cards.push(card);
       } else {
-        const seen = new Set<string>([identity.actorId]);
+        const seenSlugs = new Set<string>();
+        const seenIds = new Set<string>([identity.actorId]);
         const found = await store.rows([
           "list",
           "--has-metadata-key",
@@ -1660,30 +1658,84 @@ export function threadsRoutes(store: BoardStore): Partial<ProtocolMethods> {
           const entry = await store.entryById(row.issue.id);
           if (entry === null) continue;
           if (identity.access.readable(entry.meta.channel)) {
-            seen.add(entry.row.issue.created_by ?? "");
+            const creator = entry.row.issue.created_by ?? "";
+            if (creator !== "") seenSlugs.add(creator);
           }
         }
         for (const [key, value] of Object.entries(
           store.state().assignments.principals,
         )) {
           if (!key.startsWith("card:")) continue;
+          const slug = key.slice("card:".length);
           const card = store.parseCard(value);
-          if (card !== null && seen.has(card.actor)) cards.push(card);
+          if (card === null) continue;
+          const canonicalId = card.actorId ?? card.actor;
+          if (
+            seenSlugs.has(slug) ||
+            seenIds.has(canonicalId) ||
+            seenIds.has(card.actor)
+          ) {
+            cards.push(card);
+          }
         }
-        if (!cards.some((card) => card.actor === identity.actorId)) {
+        if (
+          !cards.some(
+            (card) => (card.actorId ?? card.actor) === identity.actorId,
+          )
+        ) {
           cards.push(identity.card);
         }
       }
-      const actors = cards
-        .map((card) => ({
-          id: card.actor,
+      // Deduplicate by canonical actor ID.
+      const byId = new Map<
+        string,
+        Protocol["actors"]["output"]["actors"][number]
+      >();
+      for (const card of cards) {
+        const id = card.actorId ?? card.actor;
+        if (byId.has(id)) continue;
+        byId.set(id, {
+          id,
           kind: card.kind as Protocol["actors"]["output"]["actors"][number]["kind"],
           handle: card.handle,
           name: card.name,
           avatar: card.avatar,
-        }))
-        .sort((a, b) => a.handle.localeCompare(b.handle));
-      return { actors, cursor: "0" };
+          ...(card.via !== undefined && { via: { ...card.via } }),
+          ...(card.platform !== undefined && { platform: card.platform }),
+          ...(card.person !== undefined && { person: card.person }),
+        });
+      }
+      // Also allow matching by sanitized slug when `query.id` names one directly.
+      const normalizedIds =
+        query.id === undefined
+          ? undefined
+          : query.id.map((wanted) => {
+              if (byId.has(wanted)) return wanted;
+              const bySlug = cards.find((card) => card.actor === wanted);
+              return bySlug !== undefined
+                ? (bySlug.actorId ?? bySlug.actor)
+                : wanted;
+            });
+      const limit = clampLimit(
+        query.limit,
+        ACTORS_LIMIT_DEFAULT,
+        ACTORS_LIMIT_MAX,
+      );
+      const paged = pageActors([...byId.values()], {
+        id: normalizedIds,
+        handle: query.handle,
+        bare: query.bare,
+        prefix: query.prefix,
+        after: query.after,
+        limit,
+      });
+      if (!paged.ok) {
+        throw badRequest(
+          `after: ${query.after ?? ""} isn't where a page of actors ended: pass a page's next`,
+          "invalid_cursor",
+        );
+      }
+      return { actors: paged.actors, cursor: "0", next: paged.next };
     },
 
     /** One channel's messages across its threads, oldest first. */
