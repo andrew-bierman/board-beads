@@ -259,3 +259,56 @@ describe("per-issue write gate", () => {
     expect(order).toEqual(["quick", "slow"]);
   });
 });
+
+describe("message files and schedule sends in metadata", () => {
+  const codec = createMetadataCodec();
+  const file = {
+    id: "AAAAAAAAAAAAAAAAAAAAAA",
+    name: "a.txt",
+    type: "text/plain",
+    size: 3,
+  };
+
+  test("a message with no files writes no files key, and reads back without one", () => {
+    const encoded = codec.encodeMessage(
+      initialMessageMeta({ channel: "dev", thread: "root-1" }),
+    );
+    if (!encoded.ok) throw new Error("encode failed");
+    expect("bb.attachments" in encoded.value).toBeFalse();
+    expect("bb.schedule" in encoded.value).toBeFalse();
+    const decoded = codec.decode(encoded.value);
+    if (!decoded.ok || decoded.value.role !== "message")
+      throw new Error("decode failed");
+    expect(decoded.value.attachments).toBeUndefined();
+    expect(decoded.value.schedule).toBeUndefined();
+  });
+
+  test("files and the schedule send that posted it round-trip", () => {
+    const encoded = codec.encodeMessage(
+      initialMessageMeta({
+        channel: "dev",
+        thread: "root-1",
+        attachments: [file],
+        schedule: { id: "s3", n: 2 },
+      }),
+    );
+    if (!encoded.ok) throw new Error("encode failed");
+    const decoded = codec.decode(encoded.value);
+    if (!decoded.ok || decoded.value.role !== "message")
+      throw new Error("decode failed");
+    expect(decoded.value.attachments).toEqual([file]);
+    expect(decoded.value.schedule).toEqual({ id: "s3", n: 2 });
+  });
+
+  test("a files key that isn't a list of files is corrupt", () => {
+    const encoded = codec.encodeMessage(
+      initialMessageMeta({ channel: "dev", thread: "root-1" }),
+    );
+    if (!encoded.ok) throw new Error("encode failed");
+    const decoded = codec.decode({
+      ...encoded.value,
+      "bb.attachments": [{ id: 1 }],
+    });
+    expect(decoded).toEqual({ ok: false, reason: "corrupt" });
+  });
+});

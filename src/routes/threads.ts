@@ -33,6 +33,7 @@
  */
 import {
   HttpError,
+  type Attachment,
   type BoardBinding,
   type Caller,
   type ChannelsPage,
@@ -49,6 +50,7 @@ import { FULL_ACCESS, parseCan } from "@vercel/board/access";
 import type { Access, Permission } from "@vercel/board/access";
 import { BdTransport, type BdResult } from "../bd/transport.ts";
 import { compareBdVersions } from "../bd/version.ts";
+import type { AttachmentResolver } from "./files.ts";
 import {
   BD_MIN_VERSION,
   BD_RANGE,
@@ -552,7 +554,7 @@ function ensureTextFits(text: string): void {
   if (text.length > MESSAGE_TEXT_MAX) throw textTooLong();
 }
 
-/** Empty text is only meaningful beside attachments, which this board keeps none of. */
+/** Empty text is only meaningful beside attachments. */
 function ensureTextPresent(text: string): void {
   if (text.length === 0) throw badRequest("a message needs text");
 }
@@ -1443,7 +1445,13 @@ async function resolveFeedSeq(
  * in. Sibling groups (the event feed, tasks, watchers, sync records) land as
  * their own tables beside this one.
  */
-export function threadsRoutes(store: BoardStore): Partial<ProtocolMethods> {
+export function threadsRoutes(
+  store: BoardStore,
+  options: {
+    /** Turns a post's attachment IDs into its files; without one, posts carry none. */
+    attachments?: AttachmentResolver;
+  } = {},
+): Partial<ProtocolMethods> {
   /** The message entry an id names, held to the caller's readability. */
   const readableEntry = async (
     identity: RouteIdentity,
@@ -1508,6 +1516,8 @@ export function threadsRoutes(store: BoardStore): Partial<ProtocolMethods> {
           client: string | null;
           noSync: boolean;
           text: string;
+          attachments?: readonly Attachment[];
+          schedule?: { id: string; n: number } | null;
         }
       | {
           kind: "reply";
@@ -1520,6 +1530,8 @@ export function threadsRoutes(store: BoardStore): Partial<ProtocolMethods> {
           client: string | null;
           noSync: boolean;
           text: string;
+          attachments?: readonly Attachment[];
+          schedule?: { id: string; n: number } | null;
         },
   ): Promise<MessageEntry> => {
     const seq = await store.nextSeq();
@@ -1537,6 +1549,8 @@ export function threadsRoutes(store: BoardStore): Partial<ProtocolMethods> {
             thread: issueId,
             client: input.client,
             noSync: input.noSync,
+            attachments: input.attachments,
+            schedule: input.schedule,
           })
         : initialMessageMeta({
             channel: input.channel,
@@ -1545,6 +1559,8 @@ export function threadsRoutes(store: BoardStore): Partial<ProtocolMethods> {
             after: input.after,
             client: input.client,
             noSync: input.noSync,
+            attachments: input.attachments,
+            schedule: input.schedule,
           });
     await addBdLabel(store, issueId, channelLabel(input.channel), input.actor);
     if (input.kind === "root") {
@@ -2170,10 +2186,23 @@ export function threadsRoutes(store: BoardStore): Partial<ProtocolMethods> {
       await store.ensureReady();
       const identity = identityOf(caller);
       ensureTextFits(input.text);
-      ensureTextPresent(input.text);
+      let files: Attachment[] = [];
       if ((input.attachments?.length ?? 0) > 0) {
-        throw noFilesHere("posts carry no files here");
+        if (options.attachments === undefined) {
+          throw noFilesHere("posts carry no files here");
+        }
+        files = await options.attachments.resolve(caller, input.attachments);
       }
+      // Empty text is a message only beside the files it carries.
+      if (files.length === 0) ensureTextPresent(input.text);
+      // A schedule's send says which schedule and which send it was.
+      const sentBy =
+        caller.origin.schedule === undefined
+          ? null
+          : {
+              id: `s${caller.origin.schedule.id}`,
+              n: caller.origin.schedule.n,
+            };
       const labelGuard = createLabels({
         namespace: store.codec.namespace,
       }).guardCallerLabels(input.labels ?? {});
@@ -2268,6 +2297,8 @@ export function threadsRoutes(store: BoardStore): Partial<ProtocolMethods> {
               client: input.id ?? null,
               noSync: input.noSync ?? false,
               text: input.text,
+              attachments: files,
+              schedule: sentBy,
             });
             const view = store.view(entry);
             if (!view.ok) {
@@ -2318,6 +2349,8 @@ export function threadsRoutes(store: BoardStore): Partial<ProtocolMethods> {
           client: input.id ?? null,
           noSync: input.noSync ?? false,
           text: input.text,
+          attachments: files,
+          schedule: sentBy,
         });
         const view = store.view(entry);
         if (!view.ok) {

@@ -61,6 +61,21 @@ export interface MessageMeta {
   epoch: number;
   /** The live claim's fencing state, or null. */
   claim: { epoch: number; token: string; until: string } | null;
+  /**
+   * The files the message carries, as the board stored them. Absent on a
+   * message that carries none (every message written before files landed).
+   */
+  attachments?: MessageAttachment[];
+  /** Set when a schedule posted it: the schedule's ID and which send it was, from 0. */
+  schedule?: { id: string; n: number };
+}
+
+/** A file a message carries: the attachment as the board recorded it at upload. */
+export interface MessageAttachment {
+  id: string;
+  name: string;
+  type: string;
+  size: number;
 }
 
 /**
