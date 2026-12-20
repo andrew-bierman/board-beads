@@ -379,12 +379,15 @@ describe("sync record routes (real bd, mounted through board())", () => {
     const id = imported.message ?? "";
     const read = async () => (await team.thread(id)).message;
     const first = await read();
-    expect(first.links[0]?.snapshot?.files[0]?.attachment).toEqual({
-      id: file.id,
-      name: file.name,
-      type: file.type,
-      size: file.size,
-    });
+    // As written, key order included: bd's Dolt JSON reorders object keys.
+    expect(JSON.stringify(first.links[0]?.snapshot?.files[0]?.attachment)).toBe(
+      JSON.stringify({
+        id: file.id,
+        name: file.name,
+        type: file.type,
+        size: file.size,
+      }),
+    );
     expect(first.attachments).toHaveLength(0);
     const got = await team.download(file.id);
     expect(new TextDecoder().decode(await got.arrayBuffer())).toBe(

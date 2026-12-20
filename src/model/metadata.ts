@@ -108,9 +108,39 @@ const isLinks = (value: unknown): value is MessageLink[] => {
   return true;
 };
 
-/** A link as JSON for bd metadata: the same shape, copied. */
+/**
+ * A link rebuilt field by field, in Board's own key order: Dolt's JSON
+ * columns reorder object keys, and a link reads back exactly as written.
+ */
+const canonicalLink = (link: MessageLink): MessageLink => ({
+  url: link.url,
+  message: link.message,
+  snapshot:
+    link.snapshot === null
+      ? null
+      : {
+          author: link.snapshot.author,
+          text: link.snapshot.text,
+          createdAt: link.snapshot.createdAt,
+          files: link.snapshot.files.map((file) => ({
+            name: file.name,
+            url: file.url,
+            ...(file.attachment !== undefined && {
+              attachment: {
+                id: file.attachment.id,
+                name: file.attachment.name,
+                type: file.attachment.type,
+                size: file.attachment.size,
+              },
+            }),
+          })),
+        },
+  unavailable: link.unavailable,
+});
+
+/** A link as JSON for bd metadata. */
 const linkRecord = (link: MessageLink): JsonValue =>
-  JSON.parse(JSON.stringify(link)) as JsonValue;
+  canonicalLink(link) as unknown as JsonValue;
 
 const isAttachments = (value: unknown): value is MessageAttachment[] => {
   if (!Array.isArray(value)) return false;
@@ -197,9 +227,7 @@ export function initialMessageMeta(input: {
         schedule: { id: input.schedule.id, n: input.schedule.n },
       }),
     ...((input.links?.length ?? 0) > 0 && {
-      links: (input.links ?? []).map(
-        (link) => linkRecord(link) as unknown as MessageLink,
-      ),
+      links: (input.links ?? []).map(canonicalLink),
     }),
   };
 }
@@ -442,9 +470,7 @@ export function createMetadataCodec(options?: {
           ...(schedule !== undefined && { schedule }),
           ...(links !== undefined &&
             links.length > 0 && {
-              links: links.map(
-                (link) => linkRecord(link) as unknown as MessageLink,
-              ),
+              links: links.map(canonicalLink),
             }),
         },
       };
