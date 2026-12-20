@@ -1257,7 +1257,9 @@ export function createBoardStore(options: BoardStoreOptions): BoardStore {
       if (card === null) return null;
       return {
         by: {
-          actor: card.actor,
+          // The actor's ID, not the slug bd stores: a principal whose ID isn't
+          // a valid slug (`vercel:user:u_1`) is stored under a sanitized one.
+          actor: card.actorId ?? card.actor,
           principal: card.principal,
           profile: card.profile,
         },
