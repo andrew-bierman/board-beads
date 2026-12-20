@@ -24,6 +24,7 @@ import {
   type ProtocolMethods,
 } from "@vercel/board";
 import { mentionedActors } from "@vercel/board/schemas";
+import type { Access } from "@vercel/board/access";
 import type { JsonValue } from "../model/types.ts";
 import {
   createPersistedStore,
@@ -40,6 +41,8 @@ const INBOX_LIMIT_MAX = 500;
 const INBOX_LOOK_MAX = 500;
 const UNREAD_CAP = 1000;
 const LOG_CAP = 100;
+const MENTIONS_PER_POST_MAX = 50;
+const ACTOR_ID_SHAPE = /^[a-z][a-z0-9_-]*:[^\s]{1,200}$/i;
 const WAIT_CAP_S = 300;
 const TIMER_MAX_MS = 2 ** 31 - 1;
 
@@ -497,46 +500,56 @@ export function createInboxRoutes(deps: InboxRouteDeps): InboxRoutes {
   };
 
   const saveInbox = async (reader: string): Promise<void> => {
-    dirtyInboxes.delete(reader);
     await persisted.put(
       "reader_inbox",
       reader,
       encodeInboxState(inboxOf(reader)),
     );
+    dirtyInboxes.delete(reader);
   };
 
   const saveFollows = async (reader: string): Promise<void> => {
-    dirtyFollows.delete(reader);
     await persisted.put(
       "reader_follows",
       reader,
       encodeFollowState(followsOf(reader)),
     );
+    dirtyFollows.delete(reader);
   };
 
   const flushDirty = async (): Promise<void> => {
+    let firstError: unknown;
     if (dirtyInboxes.size > 0) {
       const readers = [...dirtyInboxes];
-      dirtyInboxes.clear();
-      await persisted.putAll(
-        "reader_inbox",
-        readers.map((reader) => ({
-          key: reader,
-          data: encodeInboxState(inboxOf(reader)),
-        })),
-      );
+      try {
+        await persisted.putAll(
+          "reader_inbox",
+          readers.map((reader) => ({
+            key: reader,
+            data: encodeInboxState(inboxOf(reader)),
+          })),
+        );
+        for (const reader of readers) dirtyInboxes.delete(reader);
+      } catch (error) {
+        firstError = error;
+      }
     }
     if (dirtyFollows.size > 0) {
       const readers = [...dirtyFollows];
-      dirtyFollows.clear();
-      await persisted.putAll(
-        "reader_follows",
-        readers.map((reader) => ({
-          key: reader,
-          data: encodeFollowState(followsOf(reader)),
-        })),
-      );
+      try {
+        await persisted.putAll(
+          "reader_follows",
+          readers.map((reader) => ({
+            key: reader,
+            data: encodeFollowState(followsOf(reader)),
+          })),
+        );
+        for (const reader of readers) dirtyFollows.delete(reader);
+      } catch (error) {
+        firstError ??= error;
+      }
     }
+    if (firstError !== undefined) throw firstError;
   };
 
   const pushLog = (state: ReaderInboxState, entry: StoredLogEntry): void => {
@@ -676,12 +689,13 @@ export function createInboxRoutes(deps: InboxRouteDeps): InboxRoutes {
     wakeReader(reader);
   };
 
-  const wakeSnoozed = async (reader: string): Promise<void> => {
+  const wakeSnoozed = async (reader: string, access: Access): Promise<void> => {
     const state = inboxOf(reader);
     const now = Date.now();
     let changed = false;
     for (const item of Object.values(state.items)) {
       if (item.snoozed === null || item.snoozed > now) continue;
+      if (!access.readable(item.channel)) continue;
       state.version += 1;
       const version = state.version;
       item.snoozed = null;
@@ -754,7 +768,9 @@ export function createInboxRoutes(deps: InboxRouteDeps): InboxRoutes {
 
     // 2. Collect every other reader reached by mention, thread follow, or channel follow.
     const mentioned = new Set(
-      mentionedActors(message.text).filter((id) => id !== actorId),
+      mentionedActors(message.text)
+        .filter((id) => id !== actorId && ACTOR_ID_SHAPE.test(id))
+        .slice(0, MENTIONS_PER_POST_MAX),
     );
     const candidates = new Set<string>([...mentioned, ...followsMap.keys()]);
     candidates.delete(actorId);
@@ -800,8 +816,8 @@ export function createInboxRoutes(deps: InboxRouteDeps): InboxRoutes {
   /** Apply task `assigned` or `ready` news synchronously to in-memory state. */
   const applyTaskNews = (event: TaskNewsEvent): void => {
     const at = Date.parse(event.at) || Date.now();
-    latestEventSeq = Math.max(latestEventSeq, store.state().seq) + 1;
-    const atSeq = latestEventSeq;
+    const atSeq = event.seq;
+    if (atSeq > latestEventSeq) latestEventSeq = atSeq;
 
     if (event.kind === "assigned") {
       if (event.for === null || event.for === event.by) return;
@@ -868,7 +884,7 @@ export function createInboxRoutes(deps: InboxRouteDeps): InboxRoutes {
    * strict arrival order, and persist any dirty reader documents in one batch.
    */
   const flushPending = async (): Promise<void> => {
-    await store.gate.run("inbox:apply", async () => {
+    await store.gate.run("inbox:state", async () => {
       await ensureLoaded();
       if (queuedEvents.length > 0) {
         const batch = queuedEvents.splice(0, queuedEvents.length);
@@ -1075,8 +1091,8 @@ export function createInboxRoutes(deps: InboxRouteDeps): InboxRoutes {
         Math.max(query.limit ?? INBOX_LIMIT_DEFAULT, 1),
         INBOX_LIMIT_MAX,
       );
-      await store.gate.run(`inbox:${who.actorId}`, () =>
-        wakeSnoozed(who.actorId),
+      await store.gate.run("inbox:state", () =>
+        wakeSnoozed(who.actorId, who.access),
       );
       const state = inboxOf(who.actorId);
       const readable = Object.values(state.items)
@@ -1107,6 +1123,7 @@ export function createInboxRoutes(deps: InboxRouteDeps): InboxRoutes {
         const shown = await projectItem(who, item);
         if (shown === null) continue;
         const matchesLabels = labels.every(([key, values]) => {
+          if (!Object.hasOwn(shown.root.labels, key)) return false;
           const have = shown.root.labels[key];
           if (have === undefined) return false;
           return values === null ? true : values.includes(have);
@@ -1134,8 +1151,8 @@ export function createInboxRoutes(deps: InboxRouteDeps): InboxRoutes {
       await ensureLoaded();
       await flushPending();
       const who = routeCallerOf(caller);
-      await store.gate.run(`inbox:${who.actorId}`, () =>
-        wakeSnoozed(who.actorId),
+      await store.gate.run("inbox:state", () =>
+        wakeSnoozed(who.actorId, who.access),
       );
       const end = inboxOf(who.actorId).version;
       const asked =
@@ -1149,8 +1166,8 @@ export function createInboxRoutes(deps: InboxRouteDeps): InboxRoutes {
 
       for (;;) {
         await flushPending();
-        await store.gate.run(`inbox:${who.actorId}`, () =>
-          wakeSnoozed(who.actorId),
+        await store.gate.run("inbox:state", () =>
+          wakeSnoozed(who.actorId, who.access),
         );
         const read = await readChanges(who, cursor);
         cursor = read.cursor;
@@ -1167,6 +1184,7 @@ export function createInboxRoutes(deps: InboxRouteDeps): InboxRoutes {
             if (untilSnooze < nextWake) nextWake = untilSnooze;
           }
         }
+        if (queuedEvents.length > 0 || state.version > cursor) continue;
         await waitForWake(who.actorId, Math.max(0, nextWake), signal);
       }
     },
@@ -1203,7 +1221,7 @@ export function createInboxRoutes(deps: InboxRouteDeps): InboxRoutes {
         }
       }
 
-      const item = await store.gate.run(`inbox:${who.actorId}`, async () => {
+      const item = await store.gate.run("inbox:state", async () => {
         const state = inboxOf(who.actorId);
         const key = keyOf(root, message);
         const existing = state.items[key];
@@ -1271,7 +1289,7 @@ export function createInboxRoutes(deps: InboxRouteDeps): InboxRoutes {
       await flushPending();
       const who = routeCallerOf(caller);
       const found = await readableEntry(who, body.id);
-      const removed = await store.gate.run(`inbox:${who.actorId}`, async () => {
+      const removed = await store.gate.run("inbox:state", async () => {
         const state = inboxOf(who.actorId);
         const existing = itemForMessage(
           who.actorId,
@@ -1304,7 +1322,11 @@ export function createInboxRoutes(deps: InboxRouteDeps): InboxRoutes {
       await flushPending();
       const who = routeCallerOf(caller);
       const found = await readableEntry(who, body.id);
-      const updated = await store.gate.run(`inbox:${who.actorId}`, async () => {
+      const unreadMembers =
+        body.unread === true
+          ? await store.channelEntries(found.meta.channel)
+          : null;
+      const updated = await store.gate.run("inbox:state", async () => {
         const state = inboxOf(who.actorId);
         const item = itemForMessage(
           who.actorId,
@@ -1319,11 +1341,7 @@ export function createInboxRoutes(deps: InboxRouteDeps): InboxRoutes {
             item.message === null && found.row.issue.id === item.thread
               ? Math.max(store.state().seq, latestEventSeq, found.row.seq)
               : found.row.seq;
-          if (
-            through > item.readSeq ||
-            item.unread.length > 0 ||
-            item.task !== null
-          ) {
+          if (through > item.readSeq) {
             state.version += 1;
             const version = state.version;
             item.readSeq = Math.max(item.readSeq, through);
@@ -1352,7 +1370,7 @@ export function createInboxRoutes(deps: InboxRouteDeps): InboxRoutes {
         if (item.message !== null) {
           since = [{ id: found.row.issue.id, seq: found.row.seq }];
         } else {
-          const members = (await store.channelEntries(found.meta.channel))
+          const members = (unreadMembers ?? [])
             .filter(
               (e) =>
                 e.meta.thread === item.thread &&
@@ -1416,7 +1434,7 @@ export function createInboxRoutes(deps: InboxRouteDeps): InboxRoutes {
       ) {
         throw badRequest("until: a snooze ends later than now");
       }
-      const updated = await store.gate.run(`inbox:${who.actorId}`, async () => {
+      const updated = await store.gate.run("inbox:state", async () => {
         const state = inboxOf(who.actorId);
         const item = itemForMessage(
           who.actorId,
@@ -1464,10 +1482,12 @@ export function createInboxRoutes(deps: InboxRouteDeps): InboxRoutes {
           throw forbidden(`this caller can't read ${target}`);
         }
         const follow: FollowView = await store.gate.run(
-          `inbox:${who.actorId}`,
+          "inbox:state",
           async () => {
             const follows = followsOf(who.actorId);
-            const existing = follows.channels[body.channel];
+            const existing = Object.hasOwn(follows.channels, body.channel)
+              ? follows.channels[body.channel]
+              : undefined;
             if (existing !== undefined) {
               return {
                 channel: body.channel,
@@ -1495,10 +1515,12 @@ export function createInboxRoutes(deps: InboxRouteDeps): InboxRoutes {
       const found = await readableEntry(who, body.thread);
       const root = found.meta.thread;
       const follow: FollowView = await store.gate.run(
-        `inbox:${who.actorId}`,
+        "inbox:state",
         async () => {
           const follows = followsOf(who.actorId);
-          const existing = follows.threads[root];
+          const existing = Object.hasOwn(follows.threads, root)
+            ? follows.threads[root]
+            : undefined;
           if (existing !== undefined) {
             return {
               thread: root,
@@ -1537,32 +1559,26 @@ export function createInboxRoutes(deps: InboxRouteDeps): InboxRoutes {
         if (!who.access.can("read", target)) {
           throw forbidden(`this caller can't read ${target}`);
         }
-        const unfollowed = await store.gate.run(
-          `inbox:${who.actorId}`,
-          async () => {
-            const follows = followsOf(who.actorId);
-            if (!Object.hasOwn(follows.channels, body.channel)) return false;
-            delete follows.channels[body.channel];
-            await saveFollows(who.actorId);
-            return true;
-          },
-        );
+        const unfollowed = await store.gate.run("inbox:state", async () => {
+          const follows = followsOf(who.actorId);
+          if (!Object.hasOwn(follows.channels, body.channel)) return false;
+          delete follows.channels[body.channel];
+          await saveFollows(who.actorId);
+          return true;
+        });
         return { unfollowed };
       }
 
       const found = await readableEntry(who, body.thread);
       const root = found.meta.thread;
-      const unfollowed = await store.gate.run(
-        `inbox:${who.actorId}`,
-        async () => {
-          const follows = followsOf(who.actorId);
-          if (Object.hasOwn(follows.left, root)) return false;
-          delete follows.threads[root];
-          follows.left[root] = true;
-          await saveFollows(who.actorId);
-          return true;
-        },
-      );
+      const unfollowed = await store.gate.run("inbox:state", async () => {
+        const follows = followsOf(who.actorId);
+        if (Object.hasOwn(follows.left, root)) return false;
+        delete follows.threads[root];
+        follows.left[root] = true;
+        await saveFollows(who.actorId);
+        return true;
+      });
       return { unfollowed };
     },
 

@@ -333,9 +333,19 @@ export function createPersistedStore(store: BoardStore): PersistedStore {
     put: async (kind, key, data) => {
       const saved: { record: StateRecord | null } = { record: null };
       await mutateDocument(kind, (records) => {
+        const next: Record<string, Record<string, JsonValue>> = Object.assign(
+          Object.create(null) as Record<string, Record<string, JsonValue>>,
+          records,
+        );
         const row: Record<string, JsonValue> = { ...data, key, gone: null };
+        Object.defineProperty(next, key, {
+          value: row,
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        });
         saved.record = asRecord(kind, row);
-        return { ...records, [key]: row };
+        return next;
       });
       return saved.record ?? { kind, key, data: { ...data, key } };
     },
@@ -344,7 +354,10 @@ export function createPersistedStore(store: BoardStore): PersistedStore {
       if (entries.length === 0) return [];
       const saved: { records: StateRecord[] } = { records: [] };
       await mutateDocument(kind, (records) => {
-        const next = { ...records };
+        const next: Record<string, Record<string, JsonValue>> = Object.assign(
+          Object.create(null) as Record<string, Record<string, JsonValue>>,
+          records,
+        );
         const out: StateRecord[] = [];
         for (const entry of entries) {
           const row: Record<string, JsonValue> = {
@@ -352,7 +365,12 @@ export function createPersistedStore(store: BoardStore): PersistedStore {
             key: entry.key,
             gone: null,
           };
-          next[entry.key] = row;
+          Object.defineProperty(next, entry.key, {
+            value: row,
+            enumerable: true,
+            writable: true,
+            configurable: true,
+          });
           out.push(asRecord(kind, row));
         }
         saved.records = out;
