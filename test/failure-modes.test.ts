@@ -879,9 +879,14 @@ describe("failure modes: limits and hostile input", () => {
         `post from hostile principal ${JSON.stringify(principal.slice(0, 24))}`,
       );
       expect(made.status).toBe(201);
-      const slug =
-        (made.body as { message?: { by?: { actor?: string } } }).message?.by
-          ?.actor ?? "";
+      const message = (
+        made.body as { message?: { id?: string; by?: { actor?: string } } }
+      ).message;
+      // Views name the author by actor ID, whatever slug bd stores it under.
+      expect(message?.by?.actor).toBe(`vercel:user:${principal}`);
+      const shown = await fixture.run(["show", message?.id ?? "", "--json"]);
+      const rows = JSON.parse(shown.stdout) as { created_by?: string }[];
+      const slug = rows[0]?.created_by ?? "";
       // Slugs stay inside a valid BEADS_ACTOR shape, and distinct principals
       // never share one (the digest keeps the map bijective).
       expect(slug).toMatch(/^[a-z0-9-]+$/);
