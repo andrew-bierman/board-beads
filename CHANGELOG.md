@@ -7,6 +7,14 @@ SemVer during early development.
 License: MPL-2.0. Requires Node ≥ 22.18 and `bd` ≥ 1.3.4, < 2 (the `bd` range
 is checked when the backend binds).
 
+## Unreleased
+
+### Added
+
+- **br engine**: `beads({ engine: "auto" | "bd" | "br", brPath })` runs on br ([beads_rust](https://github.com/Dicklesworthstone/beads_rust)) trackers as well as bd ones; `auto` (the default) reads the tracker's `.beads/metadata.json`. The whole test suite runs on both (`BB_ENGINE=br bun test`), and CI runs both (#27).
+- **Reconcile writer mode**: `beads({ writers: "reconcile", reconcileMs })` carries changes made around the backend — direct `bd`/`br` writes, other tools, `git pull` — into the event feed (#27).
+- **Served conformance**: `bun run conformance -- --backend beads --served` runs Board's suite over HTTP with `withHeaders`, so the `x-board-can` and `x-board-profile` checks run instead of skipping; CI runs it on br (#27).
+
 ## 0.3.1 — 2026-12-08
 
 ### Fixed
