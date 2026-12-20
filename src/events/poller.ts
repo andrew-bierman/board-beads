@@ -551,7 +551,11 @@ function movePayload(
         by,
       };
     case "task.ready":
-      return { id, thread };
+      return {
+        id,
+        thread,
+        for: entry.for !== undefined ? entry.for : (task?.for ?? null),
+      };
     case "task.claimed":
       return { id, thread, epoch, until: task?.claim?.until ?? "", by };
     case "task.renewed":
