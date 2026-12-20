@@ -333,7 +333,11 @@ function matchesFilters(
     );
   }
   const message = event.message;
-  if (message !== undefined && !ctx.access.readable(message.channel)) {
+  if (
+    message === undefined
+      ? !ctx.access.readsAll
+      : !ctx.access.readable(message.channel)
+  ) {
     return false;
   }
   if (input.channel !== undefined) {
@@ -396,7 +400,7 @@ function matchesFilters(
 export function createAnchorResolver(
   transport: EventRouteTransport,
   loadMessage: (issueId: string) => Promise<MessageView | null>,
-): (raw: string) => Promise<string> {
+): (raw: string, access?: Access) => Promise<string> {
   /** message id → the seq of its create row, once placed. */
   const postSeqs = new Map<string, number>();
   /** The newest journal seq the placement scan has already read. */
@@ -445,7 +449,7 @@ export function createAnchorResolver(
    * empty messages page's boundary (from the feed's start), or a message id
    * on this board (past its post). Anything else is a hostile cursor.
    */
-  return async (raw: string): Promise<string> => {
+  return async (raw: string, access?: Access): Promise<string> => {
     const asSeq = decodeEventCursor(raw);
     if (asSeq.ok) return String(asSeq.value);
     const asBoundary = decodeOlderCursor(raw);
@@ -461,7 +465,13 @@ export function createAnchorResolver(
     // before declaring the id names nothing — a cursor that names
     // nothing stays null across every attempt.
     for (let attempt = 0; ; attempt += 1) {
-      if ((await loadMessage(id)) !== null) break;
+      const loaded = await loadMessage(id);
+      if (loaded !== null) {
+        if (access !== undefined && !access.readable(loaded.channel)) {
+          throw invalidAfter(raw);
+        }
+        break;
+      }
       if (attempt >= 2) throw invalidAfter(raw);
       await new Promise((resolve) => setTimeout(resolve, 250));
     }
@@ -615,7 +625,8 @@ export function createEventRoutes(deps: EventRouteDeps): EventRoutes {
               cursor = poller.head();
             }
           } else {
-            cursor = await resolveAnchor(input.after);
+            const access = callerContextOf(caller, []).access;
+            cursor = await resolveAnchor(input.after, access);
           }
         } catch (error) {
           if (error instanceof HttpError) throw error;

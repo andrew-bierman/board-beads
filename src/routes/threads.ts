@@ -1588,6 +1588,7 @@ export function threadsRoutes(store: BoardStore): Partial<ProtocolMethods> {
       const identity = identityOf(caller);
       let avatar = identity.card.avatar;
       if (avatar === null && actorAbove(identity.actorId) !== null) {
+        await store.ensureReady();
         const byId = new Map(
           store
             .actorCards()
@@ -1747,7 +1748,10 @@ export function threadsRoutes(store: BoardStore): Partial<ProtocolMethods> {
               );
             }
             args.push("--json");
-            await store.run(args, actor);
+            await store.transport.run(args, {
+              extraEnv: { BEADS_ACTOR: actor },
+              omitEnv: ["BD_EVENTS_JOURNAL"],
+            });
           });
         }
         // Record the rename as one journaled update on the backend state issue

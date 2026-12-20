@@ -147,7 +147,7 @@ export function mentionTerm(name: string): string {
 
 const EXACT_MENTION = /@\[([^\]\s]+)\]/g;
 const HANDLE_MENTION =
-  /(?<![a-z0-9_.-])@([a-z0-9](?:[a-z0-9._-]*[a-z0-9])?(?:\/[a-z0-9](?:[a-z0-9._-]*[a-z0-9])?)*)/gi;
+  /(?<![\w@.-])@([a-z0-9](?:[a-z0-9._-]*[a-z0-9])?(?:\/[a-z0-9](?:[a-z0-9._-]*[a-z0-9])?)*)(?!:\S|[a-z0-9_/-]|\.(?=[a-z0-9]))/gi;
 
 /** Strip fenced and inline code spans so mentions inside code are ignored. */
 function proseOnly(text: string): string {

@@ -610,7 +610,9 @@ export function createWatcherRoutes(deps: WatcherRouteDeps): WatcherRoutes {
     for (let pages = 0; pages < 50; pages += 1) {
       const page = await store.transport.tailEvents(cursor);
       if (page.kind === "truncated") {
-        cursor = String(Math.max(0, page.floor - 1));
+        const next = String(Math.max(0, page.head ?? page.floor));
+        if (next === cursor) return cursor;
+        cursor = next;
         continue;
       }
       if (page.kind === "disabled") return cursor;
@@ -640,7 +642,7 @@ export function createWatcherRoutes(deps: WatcherRouteDeps): WatcherRoutes {
     }
     const page = await store.transport.tailEvents(String(checkpoint));
     if (page.kind === "truncated") {
-      checkpoint = Math.max(checkpoint, page.floor - 1);
+      checkpoint = Math.max(checkpoint, page.floor);
       return;
     }
     if (page.kind === "disabled") return;
