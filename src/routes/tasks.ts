@@ -1829,7 +1829,13 @@ export function createTaskRoutes(
                         } as TaskMoveEntry,
                       ]),
                   ...(needs.ids.length > 0
-                    ? [{ type: "task.ready", state: "ready" } as TaskMoveEntry]
+                    ? [
+                        {
+                          type: "task.ready",
+                          state: "ready",
+                          for: assigned,
+                        } as TaskMoveEntry,
+                      ]
                     : []),
                   { type: "task.claimed", state: "claimed" },
                 ],
@@ -1874,7 +1880,13 @@ export function createTaskRoutes(
                 state: needs.ids.length > 0 ? "waiting" : "ready",
               },
               ...(needs.ids.length > 0 && record.state === "ready"
-                ? [{ type: "task.ready", state: "ready" } as TaskMoveEntry]
+                ? [
+                    {
+                      type: "task.ready",
+                      state: "ready",
+                      for: assigned,
+                    } as TaskMoveEntry,
+                  ]
                 : []),
             ],
           };
@@ -2082,7 +2094,11 @@ export function createTaskRoutes(
           },
         ];
         if (needs.ids.length > 0 && record.state !== "waiting") {
-          startEvents.push({ type: "task.ready", state: "ready" });
+          startEvents.push({
+            type: "task.ready",
+            state: "ready",
+            for: assigned,
+          });
         }
         if (record.state === "claimed") {
           startEvents.push({ type: "task.claimed", state: "claimed" });
@@ -2375,7 +2391,13 @@ export function createTaskRoutes(
               state: record.state === "waiting" ? "waiting" : "ready",
             },
             ...(record.state === "ready" && record.needs.length > 0
-              ? [{ type: "task.ready", state: "ready" } as TaskMoveEntry]
+              ? [
+                  {
+                    type: "task.ready",
+                    state: "ready",
+                    for: recordFor,
+                  } as TaskMoveEntry,
+                ]
               : []),
           ],
         };
@@ -3026,7 +3048,11 @@ export function createTaskRoutes(
             },
           ];
           if (state === "ready" && entry.task.needs.length > 0) {
-            unblockEvents.push({ type: "task.ready", state: "ready" });
+            unblockEvents.push({
+              type: "task.ready",
+              state: "ready",
+              for: entry.task.for,
+            });
           }
           const move: TaskMove = {
             n: newMoveNonce(),
@@ -3049,6 +3075,16 @@ export function createTaskRoutes(
           const fresh = await taskEntryById(input.id);
           if (fresh === null)
             throw internalAt("the unblocked task doesn't read back");
+          if (state === "ready" && entry.task.needs.length > 0) {
+            onTaskNews?.({
+              kind: "ready",
+              thread: input.id,
+              channel: channelOf(fresh.row),
+              for: fresh.task.for,
+              by: identity.actorId,
+              at: new Date().toISOString(),
+            });
+          }
           return viewOf(fresh);
         },
       );
@@ -3252,7 +3288,11 @@ export function createTaskRoutes(
             },
           ];
           if (state === "ready" && needs.ids.length > 0 && !blocked) {
-            needsEvents.push({ type: "task.ready", state: "ready" });
+            needsEvents.push({
+              type: "task.ready",
+              state: "ready",
+              for: entry.task.for,
+            });
           }
           const move: TaskMove = {
             n: newMoveNonce(),
@@ -3276,6 +3316,16 @@ export function createTaskRoutes(
           const fresh = await taskEntryById(input.id);
           if (fresh === null)
             throw internalAt("the task whose needs changed doesn't read back");
+          if (state === "ready" && needs.ids.length > 0 && !blocked) {
+            onTaskNews?.({
+              kind: "ready",
+              thread: input.id,
+              channel: channelOf(fresh.row),
+              for: fresh.task.for,
+              by: identity.actorId,
+              at: new Date().toISOString(),
+            });
+          }
           return viewOf(fresh);
         },
       );
