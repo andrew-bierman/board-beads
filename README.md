@@ -73,6 +73,12 @@ Routes speak one protocol either way. br has no metadata field, events journal, 
 
 br calls take milliseconds where bd calls take seconds, so a br tracker serves noticeably faster.
 
+## Files and schedules
+
+Attachments' bytes live in a blob store; the tracker records only which message carries which file. By default the store is the filesystem under `<dir>/.board-beads/attachments`, which git-ignores itself. Pass `beads({ blob })` to keep bytes elsewhere: any store with Board's blob shape (`put`, `get`, and optionally `uploadUrl` for direct uploads). Without `uploadUrl`, as on the filesystem store, `uploadStart` answers 501, as Board's own local backend does.
+
+Each schedule is one tracker issue. The backend sends due schedules from an in-process timer, posting as the schedule's creator, and reloads pending ones when it starts. A send missed while nothing ran is skipped, not replayed.
+
 ## Single-writer contract
 
 While a board runs, all mutations to the tracker must flow through board-beads. Direct `bd` writes, `coord`/`beadle` activity, and git-pulled changes are **out of band**: invisible to the event feed and unsupported for fencing, because the backend cannot detect or arbitrate races it did not broker. Read-only `bd` use (queries, dashboards) is unaffected.
