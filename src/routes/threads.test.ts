@@ -273,6 +273,9 @@ describe("threads and messages routes (real bd, mounted through board())", () =>
       if: { priority: "high" },
     });
     expect(landed.ok).toBeTrue();
+    // A set replaces the key's value: the one it held before is gone.
+    const replaced = await team.thread(made.id);
+    expect(replaced.message.labels).toEqual({ priority: "low" });
   }, 180_000);
 
   test("a client id posts once; posted finds it; a stolen id is duplicate_id", async () => {

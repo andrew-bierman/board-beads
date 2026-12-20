@@ -2635,7 +2635,18 @@ async function applyBdLabels(
   stored: readonly string[],
 ): Promise<void> {
   for (const [name, value] of set) {
-    await store.run(["label", "add", id, bdLabelOf(name, value)], actor);
+    const wanted = bdLabelOf(name, value);
+    await store.run(["label", "add", id, wanted], actor);
+    // bd keeps every `name=value` it was given: a set replaces the key's
+    // value, so the ones it held before go.
+    for (const label of stored) {
+      if (
+        label !== wanted &&
+        (label === name || label.startsWith(`${name}=`))
+      ) {
+        await store.run(["label", "remove", id, label], actor);
+      }
+    }
   }
   // bd removes a label only by its exact stored string (`name=value`, or a
   // bare `name`): removing by the caller's bare name is a silent no-op.
