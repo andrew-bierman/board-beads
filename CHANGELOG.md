@@ -7,6 +7,12 @@ SemVer during early development.
 License: MPL-2.0. Requires Node ≥ 22.18 and `bd` ≥ 1.3.4, < 2 (the `bd` range
 is checked when the backend binds).
 
+## Unreleased
+
+### Added
+
+- **Search**: `threads` reads by `text` (case-insensitive, literal, against the current text), `mentions` (a name alone or with a trailing `/` what is under it, handles and actor IDs), `by`, and `from`, across a channel pattern (`team/`) or every channel at once. Each read is one bulk `bd list` filtered in memory; threads order by the backend sequence of their newest live message.
+
 ## 0.3.1 — 2026-12-08
 
 ### Fixed

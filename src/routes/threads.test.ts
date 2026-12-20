@@ -607,16 +607,6 @@ describe("threads and messages routes (real bd, mounted through board())", () =>
         code: "invalid_request",
       },
       {
-        call: async () => team.threads({ channel: "dev", text: "find me" }),
-        status: 501,
-        code: "not_supported",
-      },
-      {
-        call: async () => team.threads({}),
-        status: 501,
-        code: "not_supported",
-      },
-      {
         call: async () => team.schedule("hostile", { text: "later", in: "1h" }),
         status: 501,
         code: "no_scheduler",

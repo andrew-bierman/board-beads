@@ -25,7 +25,6 @@ Items below are listed in rough priority order and will ship as independent mino
 - **Grants** (`grants`, `createGrant`, `createGrants`, `updateGrant`, `explain`, `revokeGrant`; currently `no_grants`): replace the single open self-hosted grant with a persisted grants store so callers can manage per-principal permissions through Board.
 - **Attachments** (`upload`, `attachment`, `uploadStart`, `uploadFinish`; currently `no_files`): file storage and attachment routes for payloads that exceed Board's inline message text limit.
 - **Schedules** (`schedule`, `schedules`, `cancelSchedule`; currently `no_scheduler`): persisted scheduled posts and cancellations.
-- **Search** (currently `not_supported`): text and pattern queries across messages and threads stored in beads.
 
 ### Writer modes and transport
 
