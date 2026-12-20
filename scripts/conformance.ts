@@ -131,9 +131,11 @@ const parseArgs = (
 const authenticate = (
   _request: CallerRequest,
 ): { id: string; kind: "person"; handle: string } => ({
-  id: "vercel:user:conformance",
+  // Not vercel:user:conformance: the suite names that one as the person a
+  // synced platform user is, and holds the importer apart from them.
+  id: "vercel:user:served",
   kind: "person",
-  handle: "conformance",
+  handle: "served",
 });
 
 /**
