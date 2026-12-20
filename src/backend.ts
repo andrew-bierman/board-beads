@@ -23,6 +23,7 @@ import { createEventRoutes } from "./routes/events.ts";
 import { createSchemaRoutes } from "./routes/schemas.ts";
 import { createSyncRoutes } from "./routes/sync.ts";
 import { createTaskRoutes } from "./routes/tasks.ts";
+import { createTypingRoutes } from "./routes/typing.ts";
 import { createWatcherRoutes } from "./routes/watchers.ts";
 import {
   createBoardStore,
@@ -113,11 +114,6 @@ const REFUSED: readonly {
       "follows",
     ],
   },
-  {
-    code: "not_supported",
-    message: "this board does not support this method yet",
-    methods: ["listTyping"],
-  },
 ];
 
 /** 501 refusers for every method in the declared families, minus landed ones. */
@@ -168,6 +164,7 @@ export function beads(options: BeadsBackendOptions): Backend {
   // as the waiting claim scans' wake source (any journaled write moves its
   // head; the scans' own safety re-poll bounds out-of-band writers).
   const tasks = createTaskRoutes({ store, poller: events.poller });
+  const typing = createTypingRoutes({ store });
   const routes = {
     ...threadsRoutes(store),
     events: events.events,
@@ -175,6 +172,7 @@ export function beads(options: BeadsBackendOptions): Backend {
     ...sync.routes,
     ...tasks,
     ...schemas.routes,
+    ...typing.routes,
   };
   const landed = new Set(Object.keys(routes));
   const backend: Backend = {
