@@ -108,6 +108,7 @@ interface PlatformUser {
   name: string;
   avatar: string | null;
   isBot: boolean;
+  person?: string;
 }
 
 // ---------------------------------------------------------------------------
@@ -360,23 +361,25 @@ export function createSyncRoutes(deps: SyncRouteDeps): SyncRoutes {
     who: RouteCaller,
     user: PlatformUser,
     from: string | null,
+    onlyIfUnknown = false,
   ): Promise<string> => {
     const actorId = `${who.principalId}${authorActorId(user, from)}`;
+    if (onlyIfUnknown) {
+      const existing = store.state().assignments.principals[actorId];
+      if (existing !== undefined) return existing;
+    }
     const card = {
       actor: actorId,
+      actorId,
       principal: who.principalId,
       profile: user.id,
       kind: "external",
       handle: user.handle,
       name: user.name,
       avatar: user.avatar,
-    };
-    // The card persists whole, via record included: the importer's word for
-    // this platform user, and the platform it speaks for.
-    const withVia = {
-      ...card,
       via: { name: who.card.handle, environment: null },
-      platform: from,
+      ...(from !== null && from !== "" && { platform: from }),
+      ...(user.person !== undefined && { person: user.person }),
     };
     return store.mapIdentity({
       actorId,
@@ -384,7 +387,7 @@ export function createSyncRoutes(deps: SyncRouteDeps): SyncRoutes {
       profile: user.id,
       access: who.access,
       expiresAt: null,
-      card: withVia as typeof card,
+      card,
     });
   };
 
@@ -473,6 +476,9 @@ export function createSyncRoutes(deps: SyncRouteDeps): SyncRoutes {
         name: body.author.name,
         avatar: body.author.avatar ?? null,
         isBot: body.author.isBot,
+        ...(body.author.person !== undefined && {
+          person: body.author.person,
+        }),
       };
       const from = body.from ?? null;
 
@@ -560,7 +566,8 @@ export function createSyncRoutes(deps: SyncRouteDeps): SyncRoutes {
             );
           }
           const authorSlug = await mapPlatformUser(who, author, from);
-          for (const user of mentioned) await mapPlatformUser(who, user, from);
+          for (const user of mentioned)
+            await mapPlatformUser(who, user, from, true);
           const id = await store.gate.run(
             `sync:${from}:${origin.thread}`,
             async () => {
@@ -611,6 +618,17 @@ export function createSyncRoutes(deps: SyncRouteDeps): SyncRoutes {
               return issueId;
             },
           );
+          const importedEntry = await entryOf(id);
+          if (importedEntry !== null) {
+            const importedView = store.view(importedEntry);
+            if (importedView.ok) {
+              store.notifyMessagePosted({
+                message: importedView.value,
+                actorId: `${who.principalId}${authorActorId(author, from)}`,
+                seq: importedEntry.row.seq,
+              });
+            }
+          }
           return { message: id };
         }
 
@@ -629,7 +647,8 @@ export function createSyncRoutes(deps: SyncRouteDeps): SyncRoutes {
           );
         }
         const authorSlug = await mapPlatformUser(who, author, from);
-        for (const user of mentioned) await mapPlatformUser(who, user, from);
+        for (const user of mentioned)
+          await mapPlatformUser(who, user, from, true);
         const id = await store.gate.run(
           `sync:${from}:${origin.thread}`,
           async () => {
@@ -696,17 +715,21 @@ export function createSyncRoutes(deps: SyncRouteDeps): SyncRoutes {
             return issueId;
           },
         );
+        const importedEntry = await entryOf(id);
+        if (importedEntry !== null) {
+          const importedView = store.view(importedEntry);
+          if (importedView.ok) {
+            store.notifyMessagePosted({
+              message: importedView.value,
+              actorId: `${who.principalId}${authorActorId(author, from)}`,
+              seq: importedEntry.row.seq,
+            });
+          }
+        }
         return { message: id };
       }
 
       // edit / delete / react / labels / links: find the message from its origin.
-      if (body.op === "links") {
-        throw new HttpError(
-          501,
-          "not_supported",
-          "this board keeps no link snapshots",
-        );
-      }
       const targetId = await resolveChanged(who, body, from);
       const entry = await entryOf(targetId);
       if (entry === null) {
@@ -719,8 +742,26 @@ export function createSyncRoutes(deps: SyncRouteDeps): SyncRoutes {
       if (!who.access.can("post", entry.meta.channel)) {
         throw forbidden(`this token can't post in ${entry.meta.channel}`);
       }
-      // The change is the import author's own write, so it lands as theirs.
-      const authorSlug = entry.row.issue.created_by ?? store.systemActor;
+      // Update the platform user's persisted actor card on every op so
+      // `person` stays current (and clears when omitted).
+      const authorSlug = await mapPlatformUser(who, author, from);
+
+      if (body.op === "links") {
+        // This board keeps no file attachments, so a link carrying a copied
+        // file attachment is refused as `no_files`; otherwise record the
+        // author update and answer cleanly.
+        const hasAttachment = body.links.some((link) =>
+          link.snapshot?.files.some((file) => file.attachment !== undefined),
+        );
+        if (hasAttachment) {
+          throw new HttpError(
+            501,
+            "no_files",
+            "this board keeps no files for link snapshots",
+          );
+        }
+        return { message: targetId };
+      }
 
       if (body.op === "edit") {
         const fence = checkRevisionFence(entry.meta, body.revision);
@@ -732,7 +773,7 @@ export function createSyncRoutes(deps: SyncRouteDeps): SyncRoutes {
         );
         if (text.length > MESSAGE_TEXT_MAX) throw textTooLong();
         for (const user of body.mentioned ?? [])
-          await mapPlatformUser(who, user, from);
+          await mapPlatformUser(who, user, from, true);
         await store.gate.run(`issue:${targetId}`, async () => {
           await writeIssue(
             targetId,
