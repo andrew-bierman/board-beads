@@ -13,7 +13,7 @@ board-beads is an npm package that exports `beads()`, a Board `Backend` that kee
 
 On npm as [`board-beads`](https://www.npmjs.com/package/board-beads) `0.3.1`. That release covers messages, threads, the event feed, watchers, sync records, tasks with fenced claims and leases, and schemas (definitions, immutable versions, and value validation). Conformance receipts are in `evidence/`.
 
-Search, grants, schedules, and attachments are on `main`, for `bd` and `br` trackers, and are not in the `0.3.1` package. See the [changelog](CHANGELOG.md).
+Search, grants, schedules, and attachments are on `main`, for `bd` and `br` trackers, and are not in the `0.3.1` package. Notes for each tag are in the [changelog](CHANGELOG.md) and on [GitHub Releases](https://github.com/andrew-bierman/board-beads/releases).
 
 ## Why
 
