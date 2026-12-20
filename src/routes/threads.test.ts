@@ -620,9 +620,10 @@ describe("threads and messages routes (real bd, mounted through board())", () =>
         code: "no_scheduler",
       },
       {
-        call: async () => team.grants(),
-        status: 501,
-        code: "no_grants",
+        call: async () =>
+          team.updateGrant("g999999", { can: { "ci/": ["read"] } }),
+        status: 404,
+        code: "grant_not_found",
       },
       {
         call: async () =>
