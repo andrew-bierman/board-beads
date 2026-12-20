@@ -196,7 +196,9 @@ export function projectTaskView(
     owner: record.owner,
     by: record.by,
     for: record.for,
+    assignedBy: null,
     needs: [...record.needs],
+    needsBy: null,
     epoch: claim?.epoch ?? meta.epoch,
     claim:
       claim === null ? null : { actor: claimActor ?? "", until: claim.until },

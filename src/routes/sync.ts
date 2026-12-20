@@ -38,9 +38,9 @@ import { randomUUID } from "node:crypto";
 import {
   HttpError,
   type Caller,
-  type InboxEntry,
   type Protocol,
   type ProtocolMethods,
+  type SourceEvent,
 } from "@vercel/board";
 import {
   createPersistedStore,
@@ -1225,7 +1225,7 @@ export function createSyncRoutes(deps: SyncRouteDeps): SyncRoutes {
           channel: typeof row.data.thread === "string" ? row.data.thread : "",
           createdAt: "",
           sync: typeof row.data.inbox === "string" ? row.data.inbox : "",
-          event: row.data.event as InboxEntry["event"],
+          event: row.data.event as SourceEvent["event"],
           raw:
             typeof row.data.rawText === "string"
               ? (JSON.parse(row.data.rawText) as JsonValue)

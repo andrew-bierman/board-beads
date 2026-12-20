@@ -92,6 +92,32 @@ const REFUSED: readonly {
     message: "this board keeps no files",
     methods: ["upload", "attachment", "uploadStart", "uploadFinish"],
   },
+  {
+    code: "no_managed_sync",
+    message:
+      "this board runs no syncs of its own: Vercel's board does, and a board kept here syncs what board({ sync }) names",
+    methods: ["createSync", "syncs", "removeSync"],
+  },
+  {
+    code: "no_inbox",
+    message: "this board keeps no inboxes",
+    methods: [
+      "inboxItems",
+      "inboxEvents",
+      "addInboxItem",
+      "removeInboxItem",
+      "markInboxItem",
+      "snoozeInboxItem",
+      "follow",
+      "unfollow",
+      "follows",
+    ],
+  },
+  {
+    code: "not_supported",
+    message: "this board does not support this method yet",
+    methods: ["renameChannel", "listTyping"],
+  },
 ];
 
 /** 501 refusers for every method in the declared families, minus landed ones. */

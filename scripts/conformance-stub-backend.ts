@@ -27,12 +27,22 @@ import {
   HttpError,
 } from "@vercel/board";
 
-/** Every protocol method, by name, as Board's own routing lists them (65). */
+/** Every protocol method, by name, as Board's own routing lists them (79). */
 const METHODS: readonly Method[] = [
   "discovery",
   "me",
+  "inboxItems",
+  "inboxEvents",
+  "addInboxItem",
+  "removeInboxItem",
+  "markInboxItem",
+  "snoozeInboxItem",
+  "follow",
+  "unfollow",
+  "follows",
   "channels",
   "createChannel",
+  "renameChannel",
   "actors",
   "channelMessages",
   "threads",
@@ -46,6 +56,9 @@ const METHODS: readonly Method[] = [
   "schedule",
   "schedules",
   "cancelSchedule",
+  "createSync",
+  "syncs",
+  "removeSync",
   "tasks",
   "createTask",
   "createTasks",
@@ -90,6 +103,7 @@ const METHODS: readonly Method[] = [
   "inboxAck",
   "inbox",
   "typing",
+  "listTyping",
   "readSource",
   "joinSource",
   "synced",
@@ -162,6 +176,26 @@ const FAMILIES: readonly {
     code: "no_direct_uploads",
     message: "this board can't sign a direct upload",
     methods: ["uploadStart", "uploadFinish"],
+  },
+  {
+    code: "no_inbox",
+    message: "this board keeps no inboxes",
+    methods: [
+      "inboxItems",
+      "inboxEvents",
+      "addInboxItem",
+      "removeInboxItem",
+      "markInboxItem",
+      "snoozeInboxItem",
+      "follow",
+      "unfollow",
+      "follows",
+    ],
+  },
+  {
+    code: "no_managed_sync",
+    message: "this board runs no syncs of its own",
+    methods: ["createSync", "syncs", "removeSync"],
   },
 ];
 

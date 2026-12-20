@@ -1820,9 +1820,6 @@ export function threadsRoutes(store: BoardStore): Partial<ProtocolMethods> {
       if ((input.attachments?.length ?? 0) > 0) {
         throw noFilesHere("posts carry no files here");
       }
-      if (input.sync !== undefined && input.sync.length > 0) {
-        throw notSupportedHere("a post's sync targets");
-      }
       const labelGuard = createLabels({
         namespace: store.codec.namespace,
       }).guardCallerLabels(input.labels ?? {});

@@ -361,7 +361,7 @@ describe("sync record routes (real bd, mounted through board())", () => {
     const actor = `${principal}+${cc.id}`;
     const message = await team.thread(id);
     expect(message.message.text).toBe(`conformance: cc @[${actor}]`);
-    const actors = await team.actors();
+    const { actors } = await team.actors();
     const met = actors.find((known) => known.id === actor);
     expect(met?.name).toBe(cc.name);
   }, 60_000);
