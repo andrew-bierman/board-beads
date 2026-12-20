@@ -513,3 +513,18 @@ describe("bridge to a board over HTTP", () => {
     }
   }, 600_000);
 });
+
+describe("file state", () => {
+  test("two overlapping cursor writes both stay in the file", async () => {
+    const dir = scratchDir("board-beads-state-");
+    try {
+      const path = join(dir, "cursors.json");
+      const state = fileState(path);
+      await Promise.all([state.set("local", "1"), state.set("remote", "2")]);
+      const saved: unknown = JSON.parse(readFileSync(path, "utf8"));
+      expect(saved).toEqual({ local: "1", remote: "2" });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
