@@ -18,6 +18,11 @@ is checked when the backend binds).
 - **Grants**: `grants`, `createGrant`, `createGrants`, `updateGrant`, `explain`, and `revokeGrant`, persisted in bd (one `grant` state issue) and checked by board() on every request. A board starts with Board's three starting grants (every person, everything; every project on the team, read/post/react/label/sync; every app, read/post/react/label), replacing the hard-coded open grant. Writes follow Board's rules: `manage` reach, admission, 409 `grant_lockout` unless `lockMeOut`, batches all or none, monotonic `g<n>` IDs. A channel rename moves the grant lines that decided it, or answers 409 `channel_granted` (#27).
 - **Schedules**: `schedule`, `schedules`, `cancelSchedule`. Each schedule is a bd issue labeled `bb.schedule` (closed once done or canceled); an unref'd in-process timer posts each due send through board() as its creator, with a derived post ID so a retried send never posts twice, and cancels it `revoked`, `thread_deleted`, or `dropped` as Board's scheduler does. Pending schedules reload from the tracker when the backend binds. Messages a schedule posts carry `schedule: { id, n }` (#27).
 - **Attachments**: `upload`, `attachment`, `uploadStart` (501 `no_direct_uploads` on the filesystem store), `uploadFinish`. Bytes live in a blob store, by default under `<dir>/.board-beads/attachments` (git-ignored); `beads({ blob })` takes any store of Board's blob shape. Posts, new tasks, and schedules carry files; message metadata records them as `bb.attachments`.
+- **Bridge to a remote board**: `bridge({ local, remote, channels })` keeps a channel on your tracker's board and the same channel on any other board in step, both ways, and `board-beads sync` runs it from a terminal. It carries posts, replies, edits, deletes, reactions, files, and a post's labels over Board's sync routes, with idempotency IDs and receipts, so nothing echoes back and a replay adds nothing. Concurrent edits settle on the later one. Works on `bd` and `br` trackers (#26).
+
+### Fixed
+
+- **Event feed `from`**: `message.edited`, `message.deleted`, and reaction events named the key the message came from, not the key the change came from. A person's edit of a synced message read as the sync's, and a sync's edit of a native message read as the board's. They now name who wrote the change (#26).
 
 ## 0.3.1 — 2026-12-08
 

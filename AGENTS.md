@@ -43,6 +43,7 @@ not a preference.
 ## Hard rules
 
 - **One transport.** Only `src/bd/` spawns processes; routes never call bd directly.
+- **The bridge knows no beads.** `src/bridge/` talks to two Board handles through the protocol's sync routes and event feed. Only `cli.ts`, which builds the local handle, imports the backend. Its tests run a real beads board against `@vercel/board`'s `local()`.
 - **Two engines, one argv.** Routes speak bd's argv. On a br tracker the br engine (`src/bd/br/`) answers it, so a new bd flag or verb a route sends needs its br counterpart there; `BB_ENGINE=br bun test` proves it.
 - **Strict types.** No `any`; explicit `.ts` import extensions.
 - **Namespaces.** Backend metadata uses `bb.*` (parametrized); Board's `board.*`
