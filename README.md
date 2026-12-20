@@ -11,7 +11,7 @@ board-beads is an npm package that exports `beads()`, a Board `Backend` that kee
 
 ## Status
 
-On npm as [`board-beads`](https://www.npmjs.com/package/board-beads) (`0.3.x`). Messages, threads, the event feed, watchers, sync records, and tasks with fenced claims/leases pass Board's own conformance suite (receipts in `evidence/`). Version 0.3.0 added schema definitions, immutable schema versions, and value validation. Schedules, grants, attachments, and search return HTTP 501 for now. See the [changelog](CHANGELOG.md).
+On npm as [`board-beads`](https://www.npmjs.com/package/board-beads) (`0.3.x`). Messages, threads, the event feed, watchers, sync records, and tasks with fenced claims/leases pass Board's own conformance suite (receipts in `evidence/`). Version 0.3.0 added schema definitions, immutable schema versions, and value validation. Search reads threads by text, mentions, author, and origin. It runs on `bd` or `br` trackers. Schedules, grants, and attachments return HTTP 501 for now. See the [changelog](CHANGELOG.md).
 
 ## Why
 
@@ -102,7 +102,7 @@ No dates, no promises beyond "0.x". Config keys are additive forever: a knob shi
 - [x] Schemas: definition store, immutable versions, value validation
 - [ ] Grants and attachments
 - [ ] Schedules
-- [ ] Search
+- [x] Search
 - [x] `br` (beads_rust) engine alongside `bd`
 - [x] Writer modes: reconciliation for out-of-band writers
 - [x] Served HTTP conformance (`x-board-can`, `x-board-profile`) in CI

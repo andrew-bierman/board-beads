@@ -124,6 +124,7 @@ import {
   type TaskMoveEntry,
   type TaskRecord,
 } from "../tasks/record.ts";
+import { isSearchRead, searchThreads } from "./search.ts";
 
 /**
  * A message's text bound, as Board holds it. Long text belongs in a file with
@@ -198,7 +199,7 @@ export interface ActorCard {
 }
 
 /** One bd issue row, as `bd list --json` carries it, read tolerantly. */
-interface IssueRow {
+export interface IssueRow {
   issue: BdIssue;
   labels: string[];
   /** The backend-assigned sequence from the metadata blob, 0 when absent. */
@@ -208,7 +209,7 @@ interface IssueRow {
 }
 
 /** A row that decodes as a readable message: the issue, its labels, its metadata. */
-interface MessageEntry {
+export interface MessageEntry {
   row: IssueRow;
   meta: MessageMeta;
 }
@@ -1954,20 +1955,6 @@ export function threadsRoutes(store: BoardStore): Partial<ProtocolMethods> {
     async threads(caller, query): Promise<ThreadsPage> {
       await store.ensureReady();
       const identity = identityOf(caller);
-      if (
-        query.by !== undefined ||
-        query.mentions !== undefined ||
-        query.text !== undefined ||
-        query.from !== undefined
-      ) {
-        throw notSupportedHere("threads by by, mentions, text, or from");
-      }
-      if (query.channel === undefined && query.re === undefined) {
-        throw notSupportedHere("threads across every channel at once");
-      }
-      if (query.channel !== undefined && query.channel.endsWith("/")) {
-        throw notSupportedHere("threads across a channel pattern");
-      }
       if (query.after !== undefined && query.before !== undefined) {
         throw badRequest(
           "before pages backward: a read takes no after with it",
@@ -1978,6 +1965,31 @@ export function threadsRoutes(store: BoardStore): Partial<ProtocolMethods> {
         THREADS_LIMIT_DEFAULT,
         THREADS_LIMIT_MAX,
       );
+      // Text, mentions, author, origin, a pattern, or every channel: the
+      // search path reads its whole scope in one bd list.
+      if (isSearchRead(query)) {
+        if (query.channel !== undefined) {
+          ensureChannel(
+            query.channel.endsWith("/")
+              ? query.channel.slice(0, -1)
+              : query.channel,
+          );
+        }
+        const target =
+          query.re === undefined
+            ? null
+            : await readableEntry(identity, query.re);
+        return searchThreads(
+          store,
+          {
+            actorId: identity.actorId,
+            handle: identity.card.handle,
+            access: identity.access,
+          },
+          query,
+          { limit, target },
+        );
+      }
 
       // The channel the read answers, and the one thread a `re` read is held to.
       let channel: string;
@@ -2615,10 +2627,6 @@ function revisionConflictAt(revision: number): HttpError {
     "revision_conflict",
     `the message moved past revision ${revision}`,
   );
-}
-
-function notSupportedHere(what: string): HttpError {
-  return new HttpError(501, "not_supported", `${what} isn't kept here`);
 }
 
 function noFilesHere(what: string): HttpError {

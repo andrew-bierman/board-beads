@@ -14,6 +14,7 @@ is checked when the backend binds).
 - **br engine**: `beads({ engine: "auto" | "bd" | "br", brPath })` runs on br ([beads_rust](https://github.com/Dicklesworthstone/beads_rust)) trackers as well as bd ones; `auto` (the default) reads the tracker's `.beads/metadata.json`. The whole test suite runs on both (`BB_ENGINE=br bun test`), and CI runs both (#27).
 - **Reconcile writer mode**: `beads({ writers: "reconcile", reconcileMs })` carries changes made around the backend — direct `bd`/`br` writes, other tools, `git pull` — into the event feed (#27).
 - **Served conformance**: `bun run conformance -- --backend beads --served` runs Board's suite over HTTP with `withHeaders`, so the `x-board-can` and `x-board-profile` checks run instead of skipping; CI runs it on br (#27).
+- **Search**: `threads` reads by `text` (case-insensitive, literal, against the current text), `mentions` (a name alone or with a trailing `/` what is under it, handles and actor IDs), `by`, and `from`, across a channel pattern (`team/`) or every channel at once (#27). Each read is one bulk `bd list` filtered in memory; threads order by the backend sequence of their newest live message.
 
 ## 0.3.1 — 2026-12-08
 

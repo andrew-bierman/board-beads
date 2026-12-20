@@ -173,7 +173,7 @@ function payloadBy(event: BoardEventView): MessageView["by"] | null {
   return null;
 }
 
-interface CallerFilterContext {
+export interface CallerFilterContext {
   actorId: string;
   handle: string;
   access: Access;
@@ -218,7 +218,7 @@ function resolveActorsByName(
   return cards.filter((card) => card.handle.toLowerCase() === lower);
 }
 
-function matchesByFilter(
+export function matchesByFilter(
   raw: string,
   by: MessageView["by"] | null,
   handle: string | undefined,
@@ -274,7 +274,7 @@ function matchesByFilter(
   return false;
 }
 
-function matchesMentionsFilter(
+export function matchesMentionsFilter(
   raw: string,
   text: string,
   ctx: CallerFilterContext,
