@@ -39,7 +39,7 @@ const INBOX_LIMIT_DEFAULT = 50;
 const INBOX_LIMIT_MAX = 500;
 const INBOX_LOOK_MAX = 500;
 const UNREAD_CAP = 1000;
-const LOG_CAP = 200;
+const LOG_CAP = 100;
 const WAIT_CAP_S = 300;
 const TIMER_MAX_MS = 2 ** 31 - 1;
 
@@ -406,23 +406,35 @@ export function createInboxRoutes(deps: InboxRouteDeps): InboxRoutes {
   const { store } = deps;
   const persisted: PersistedStore = createPersistedStore(store);
 
+  type QueuedEvent =
+    | {
+        kind: "post";
+        message: MessageView;
+        actorId: string;
+        seq: number;
+      }
+    | { kind: "task"; event: TaskNewsEvent }
+    | { kind: "rename"; from: string; to: string };
+
   const inboxes = new Map<string, ReaderInboxState>();
   const followsMap = new Map<string, ReaderFollowState>();
   const waiters = new Map<string, Set<() => void>>();
+  const queuedEvents: QueuedEvent[] = [];
+  const dirtyInboxes = new Set<string>();
+  const dirtyFollows = new Set<string>();
+  let latestEventSeq = 0;
   let loaded = false;
   let loadPromise: Promise<void> | null = null;
-  const pending = new Set<Promise<void>>();
 
-  const track = (work: Promise<void>): void => {
-    pending.add(work);
-    void work.finally(() => {
-      pending.delete(work);
-    });
+  const wakeReader = (reader: string): void => {
+    const set = waiters.get(reader);
+    if (set === undefined) return;
+    for (const done of [...set]) done();
   };
 
-  const flushPending = async (): Promise<void> => {
-    while (pending.size > 0) {
-      await Promise.all([...pending]);
+  const wakeAllWaiters = (): void => {
+    for (const set of waiters.values()) {
+      for (const done of [...set]) done();
     }
   };
 
@@ -435,9 +447,20 @@ export function createInboxRoutes(deps: InboxRouteDeps): InboxRoutes {
           persisted.list("reader_inbox"),
           persisted.list("reader_follows"),
         ]);
+        let maxSeq = store.state().seq;
         for (const row of inboxRows) {
           if (!inboxes.has(row.key)) {
-            inboxes.set(row.key, decodeInboxState(row.data));
+            const decoded = decodeInboxState(row.data);
+            inboxes.set(row.key, decoded);
+            for (const item of Object.values(decoded.items)) {
+              if (item.readSeq > maxSeq) maxSeq = item.readSeq;
+              if (item.task !== null && item.task.atSeq > maxSeq) {
+                maxSeq = item.task.atSeq;
+              }
+              for (const u of item.unread) {
+                if (u.seq > maxSeq) maxSeq = u.seq;
+              }
+            }
           }
         }
         for (const row of followRows) {
@@ -445,6 +468,7 @@ export function createInboxRoutes(deps: InboxRouteDeps): InboxRoutes {
             followsMap.set(row.key, decodeFollowState(row.data));
           }
         }
+        latestEventSeq = Math.max(latestEventSeq, maxSeq);
         loaded = true;
       })();
       loadPromise.catch(() => {
@@ -472,13 +496,8 @@ export function createInboxRoutes(deps: InboxRouteDeps): InboxRoutes {
     return state;
   };
 
-  const wakeReader = (reader: string): void => {
-    const set = waiters.get(reader);
-    if (set === undefined) return;
-    for (const done of [...set]) done();
-  };
-
   const saveInbox = async (reader: string): Promise<void> => {
+    dirtyInboxes.delete(reader);
     await persisted.put(
       "reader_inbox",
       reader,
@@ -487,11 +506,37 @@ export function createInboxRoutes(deps: InboxRouteDeps): InboxRoutes {
   };
 
   const saveFollows = async (reader: string): Promise<void> => {
+    dirtyFollows.delete(reader);
     await persisted.put(
       "reader_follows",
       reader,
       encodeFollowState(followsOf(reader)),
     );
+  };
+
+  const flushDirty = async (): Promise<void> => {
+    if (dirtyInboxes.size > 0) {
+      const readers = [...dirtyInboxes];
+      dirtyInboxes.clear();
+      await persisted.putAll(
+        "reader_inbox",
+        readers.map((reader) => ({
+          key: reader,
+          data: encodeInboxState(inboxOf(reader)),
+        })),
+      );
+    }
+    if (dirtyFollows.size > 0) {
+      const readers = [...dirtyFollows];
+      dirtyFollows.clear();
+      await persisted.putAll(
+        "reader_follows",
+        readers.map((reader) => ({
+          key: reader,
+          data: encodeFollowState(followsOf(reader)),
+        })),
+      );
+    }
   };
 
   const pushLog = (state: ReaderInboxState, entry: StoredLogEntry): void => {
@@ -661,51 +706,51 @@ export function createInboxRoutes(deps: InboxRouteDeps): InboxRoutes {
     }
   };
 
-  /** Handle a newly posted message across poster and recipient inboxes. */
-  const handleMessagePosted = async (event: {
+  /** Apply one posted message synchronously to in-memory state (in strict FIFO order). */
+  const applyMessagePosted = (event: {
     message: MessageView;
     actorId: string;
     seq: number;
-  }): Promise<void> => {
-    await ensureLoaded();
+  }): void => {
     const { message, actorId, seq } = event;
+    if (seq > latestEventSeq) latestEventSeq = seq;
     const at = Date.parse(message.createdAt) || Date.now();
     const root = message.thread;
 
     // 1. Poster auto-follows the thread and marks any existing item read up to their post.
-    await store.gate.run(`inbox:${actorId}`, async () => {
-      const follows = followsOf(actorId);
-      follows.orderSeq += 1;
-      follows.threads[root] = {
-        by: "posted",
-        at,
-        order: follows.orderSeq,
-      };
-      delete follows.left[root];
-      await saveFollows(actorId);
+    const posterFollows = followsOf(actorId);
+    posterFollows.orderSeq += 1;
+    posterFollows.threads[root] = {
+      by: "posted",
+      at,
+      order: posterFollows.orderSeq,
+    };
+    delete posterFollows.left[root];
+    dirtyFollows.add(actorId);
 
-      const inbox = inboxOf(actorId);
-      const item = inbox.items[keyOf(root, null)];
-      if (item !== undefined && seq > item.readSeq) {
-        inbox.version += 1;
-        const version = inbox.version;
-        item.readSeq = seq;
-        item.unread = item.unread.filter((u) => u.seq > seq);
-        if (item.task !== null && item.task.atSeq <= seq) item.task = null;
-        item.version = version;
-        item.change = "read";
-        pushLog(inbox, {
-          version,
-          type: "item",
-          thread: root,
-          message: null,
-          channel: item.channel,
-          change: "read",
-        });
-        wakeReader(actorId);
-        await saveInbox(actorId);
+    const posterInbox = inboxOf(actorId);
+    const posterItem = posterInbox.items[keyOf(root, null)];
+    if (posterItem !== undefined && seq > posterItem.readSeq) {
+      posterInbox.version += 1;
+      const version = posterInbox.version;
+      posterItem.readSeq = seq;
+      posterItem.unread = posterItem.unread.filter((u) => u.seq > seq);
+      if (posterItem.task !== null && posterItem.task.atSeq <= seq) {
+        posterItem.task = null;
       }
-    });
+      posterItem.version = version;
+      posterItem.change = "read";
+      pushLog(posterInbox, {
+        version,
+        type: "item",
+        thread: root,
+        message: null,
+        channel: posterItem.channel,
+        change: "read",
+      });
+      dirtyInboxes.add(actorId);
+      wakeReader(actorId);
+    }
 
     // 2. Collect every other reader reached by mention, thread follow, or channel follow.
     const mentioned = new Set(
@@ -715,65 +760,61 @@ export function createInboxRoutes(deps: InboxRouteDeps): InboxRoutes {
     candidates.delete(actorId);
 
     for (const reader of candidates) {
-      await store.gate.run(`inbox:${reader}`, async () => {
-        const follows = followsOf(reader);
-        const isMentioned = mentioned.has(reader);
-        const followsThread = Object.hasOwn(follows.threads, root);
-        const fromChannel = channelBrings(follows, root, message.channel);
-        const reasons = withReasons(
-          [],
-          [
-            ...(isMentioned ? (["mention"] as const) : []),
-            ...(followsThread ? (["thread"] as const) : []),
-            ...(fromChannel ? (["channel"] as const) : []),
-          ],
-        );
-        if (reasons.length === 0) return;
+      const follows = followsOf(reader);
+      const isMentioned = mentioned.has(reader);
+      const followsThread = Object.hasOwn(follows.threads, root);
+      const fromChannel = channelBrings(follows, root, message.channel);
+      const reasons = withReasons(
+        [],
+        [
+          ...(isMentioned ? (["mention"] as const) : []),
+          ...(followsThread ? (["thread"] as const) : []),
+          ...(fromChannel ? (["channel"] as const) : []),
+        ],
+      );
+      if (reasons.length === 0) continue;
 
-        arriveMessage(reader, {
-          thread: root,
-          channel: message.channel,
-          messageId: message.id,
-          seq,
-          reasons,
-          at,
-        });
-        await saveInbox(reader);
-
-        if (isMentioned && !followsThread) {
-          follows.orderSeq += 1;
-          follows.threads[root] = {
-            by: "mentioned",
-            at,
-            order: follows.orderSeq,
-          };
-          delete follows.left[root];
-          await saveFollows(reader);
-        }
+      arriveMessage(reader, {
+        thread: root,
+        channel: message.channel,
+        messageId: message.id,
+        seq,
+        reasons,
+        at,
       });
+      dirtyInboxes.add(reader);
+
+      if (isMentioned && !followsThread) {
+        follows.orderSeq += 1;
+        follows.threads[root] = {
+          by: "mentioned",
+          at,
+          order: follows.orderSeq,
+        };
+        delete follows.left[root];
+        dirtyFollows.add(reader);
+      }
     }
   };
 
-  /** Handle task `assigned` or `ready` news across affected inboxes. */
-  const handleTaskNews = async (event: TaskNewsEvent): Promise<void> => {
-    await ensureLoaded();
+  /** Apply task `assigned` or `ready` news synchronously to in-memory state. */
+  const applyTaskNews = (event: TaskNewsEvent): void => {
     const at = Date.parse(event.at) || Date.now();
-    const atSeq = await store.nextSeq();
+    latestEventSeq = Math.max(latestEventSeq, store.state().seq) + 1;
+    const atSeq = latestEventSeq;
 
     if (event.kind === "assigned") {
       if (event.for === null || event.for === event.by) return;
       const reader = event.for;
-      await store.gate.run(`inbox:${reader}`, async () => {
-        arriveTaskNews(reader, {
-          thread: event.thread,
-          channel: event.channel,
-          news: "assigned",
-          atSeq,
-          reasons: ["task"],
-          at,
-        });
-        await saveInbox(reader);
+      arriveTaskNews(reader, {
+        thread: event.thread,
+        channel: event.channel,
+        news: "assigned",
+        atSeq,
+        reasons: ["task"],
+        at,
       });
+      dirtyInboxes.add(reader);
       return;
     }
 
@@ -783,59 +824,71 @@ export function createInboxRoutes(deps: InboxRouteDeps): InboxRoutes {
     if (event.by !== "") candidates.delete(event.by);
 
     for (const reader of candidates) {
-      await store.gate.run(`inbox:${reader}`, async () => {
-        const follows = followsOf(reader);
-        const isAssignee = event.for === reader;
-        const followsThread = Object.hasOwn(follows.threads, event.thread);
-        const fromChannel = channelBrings(follows, event.thread, event.channel);
-        const reasons = withReasons(
-          [],
-          [
-            ...(isAssignee ? (["task"] as const) : []),
-            ...(followsThread ? (["thread"] as const) : []),
-            ...(fromChannel ? (["channel"] as const) : []),
-          ],
-        );
-        if (reasons.length === 0) return;
-        arriveTaskNews(reader, {
-          thread: event.thread,
-          channel: event.channel,
-          news: "ready",
-          atSeq,
-          reasons,
-          at,
-        });
-        await saveInbox(reader);
+      const follows = followsOf(reader);
+      const isAssignee = event.for === reader;
+      const followsThread = Object.hasOwn(follows.threads, event.thread);
+      const fromChannel = channelBrings(follows, event.thread, event.channel);
+      const reasons = withReasons(
+        [],
+        [
+          ...(isAssignee ? (["task"] as const) : []),
+          ...(followsThread ? (["thread"] as const) : []),
+          ...(fromChannel ? (["channel"] as const) : []),
+        ],
+      );
+      if (reasons.length === 0) continue;
+      arriveTaskNews(reader, {
+        thread: event.thread,
+        channel: event.channel,
+        news: "ready",
+        atSeq,
+        reasons,
+        at,
       });
+      dirtyInboxes.add(reader);
     }
   };
 
-  const handleChannelRenamed = async (event: {
-    from: string;
-    to: string;
-  }): Promise<void> => {
-    await ensureLoaded();
+  const applyChannelRenamed = (event: { from: string; to: string }): void => {
     for (const reader of [...inboxes.keys()]) {
-      await store.gate.run(`inbox:${reader}`, async () => {
-        const state = inboxOf(reader);
-        let moved = false;
-        for (const item of Object.values(state.items)) {
-          if (item.channel === event.from) {
-            item.channel = event.to;
-            moved = true;
-          }
+      const state = inboxOf(reader);
+      let moved = false;
+      for (const item of Object.values(state.items)) {
+        if (item.channel === event.from) {
+          item.channel = event.to;
+          moved = true;
         }
-        if (moved) await saveInbox(reader);
-      });
+      }
+      if (moved) dirtyInboxes.add(reader);
     }
+  };
+
+  /**
+   * Load persisted state (once), drain all buffered posts/task-news/renames in
+   * strict arrival order, and persist any dirty reader documents in one batch.
+   */
+  const flushPending = async (): Promise<void> => {
+    await store.gate.run("inbox:apply", async () => {
+      await ensureLoaded();
+      if (queuedEvents.length > 0) {
+        const batch = queuedEvents.splice(0, queuedEvents.length);
+        for (const item of batch) {
+          if (item.kind === "post") applyMessagePosted(item);
+          else if (item.kind === "task") applyTaskNews(item.event);
+          else applyChannelRenamed(item);
+        }
+      }
+      await flushDirty();
+    });
   };
 
   const stopOnPost = store.onMessagePosted((event) => {
-    track(handleMessagePosted(event).catch(() => undefined));
+    queuedEvents.push({ kind: "post", ...event });
+    wakeAllWaiters();
   });
 
   const stopOnRename = store.onChannelRenamed((event) => {
-    track(handleChannelRenamed(event).catch(() => undefined));
+    queuedEvents.push({ kind: "rename", ...event });
   });
 
   /** Look up a message readable by `who`, or throw 404 `message_not_found`. */
@@ -1264,7 +1317,7 @@ export function createInboxRoutes(deps: InboxRouteDeps): InboxRoutes {
         if (body.unread !== true) {
           const through =
             item.message === null && found.row.issue.id === item.thread
-              ? Math.max(store.state().seq, found.row.seq)
+              ? Math.max(store.state().seq, latestEventSeq, found.row.seq)
               : found.row.seq;
           if (
             through > item.readSeq ||
@@ -1574,7 +1627,8 @@ export function createInboxRoutes(deps: InboxRouteDeps): InboxRoutes {
   return {
     routes: guardBdRoutes(routes),
     onTaskNews: (event) => {
-      track(handleTaskNews(event).catch(() => undefined));
+      queuedEvents.push({ kind: "task", event });
+      wakeAllWaiters();
     },
     stop: () => {
       stopOnPost();
