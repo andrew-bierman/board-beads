@@ -6,6 +6,8 @@ import {
   type MessageView,
   type RegisterInput,
 } from "@vercel/board";
+import { RESERVED_LABEL_PREFIX } from "../model/labels.ts";
+import { ATTACHMENTS_PER_MESSAGE_MAX } from "../routes/files.ts";
 import { memoryState, type BridgeState } from "./state.ts";
 
 /**
@@ -83,7 +85,6 @@ export interface Bridge {
 }
 
 const PLATFORM = "board";
-const FILES_MAX = 10;
 
 type Delivery = "delivered" | "duplicate" | "superseded";
 
@@ -97,8 +98,6 @@ interface Lane {
   to: Side;
   /** The channel on the sending board. */
   channel: string;
-  /** Its counterpart on the receiving board. */
-  peer: string;
   cursorKey: string;
 }
 
@@ -155,14 +154,12 @@ export function bridge(options: BridgeOptions): Bridge {
       from: local,
       to: remote,
       channel: pair.local,
-      peer: pair.remote,
       cursorKey: `${key}|local>remote|${pair.local}`,
     },
     {
       from: remote,
       to: local,
       channel: pair.remote,
-      peer: pair.local,
       cursorKey: `${key}|remote>local|${pair.remote}`,
     },
   ]);
@@ -238,25 +235,24 @@ export function bridge(options: BridgeOptions): Bridge {
       return;
     }
     // A registration replaces the caller's whole one, so what it already has stays.
-    const wake =
-      mine === undefined
-        ? {}
-        : mine.path !== undefined
-          ? {
-              path: mine.path,
-              ...(mine.branch !== undefined ? { branch: mine.branch } : {}),
-            }
-          : mine.url !== null
-            ? { url: mine.url }
-            : {};
-    const input = {
-      watch: mine?.watch ?? {},
-      sync: [
-        ...(mine?.sync.filter((one) => one.key !== key) ?? []),
-        { key, platform: PLATFORM },
-      ],
-      ...wake,
-    } as RegisterInput;
+    const watch = mine?.watch ?? {};
+    const sync = [
+      ...(mine?.sync.filter((one) => one.key !== key) ?? []),
+      { key, platform: PLATFORM },
+    ];
+    let input: RegisterInput;
+    if (mine?.path !== undefined) {
+      input = {
+        watch,
+        sync,
+        path: mine.path,
+        ...(mine.branch !== undefined ? { branch: mine.branch } : {}),
+      };
+    } else if (mine !== undefined && mine.url !== null) {
+      input = { watch, sync, url: mine.url };
+    } else {
+      input = { watch, sync };
+    }
     try {
       await side.board.register(input);
     } catch (error) {
@@ -292,7 +288,10 @@ export function bridge(options: BridgeOptions): Bridge {
   ): Promise<{ ids: string[]; notes: string[] }> {
     const ids: string[] = [];
     const notes: string[] = [];
-    for (const file of message.attachments.slice(0, FILES_MAX)) {
+    for (const file of message.attachments.slice(
+      0,
+      ATTACHMENTS_PER_MESSAGE_MAX,
+    )) {
       try {
         const response = await from.board.download(file.id);
         const data = new Uint8Array(await response.arrayBuffer());
@@ -306,7 +305,7 @@ export function bridge(options: BridgeOptions): Bridge {
         notes.push(`[file: ${file.name}]`);
       }
     }
-    for (const file of message.attachments.slice(FILES_MAX)) {
+    for (const file of message.attachments.slice(ATTACHMENTS_PER_MESSAGE_MAX)) {
       notes.push(`[file: ${file.name}]`);
     }
     return { ids, notes };
@@ -381,7 +380,7 @@ export function bridge(options: BridgeOptions): Bridge {
     const text = [message.text, ...notes].filter(Boolean).join("\n");
     const labels = Object.fromEntries(
       Object.entries(message.labels).filter(
-        ([name]) => !name.startsWith("board."),
+        ([name]) => !name.startsWith(RESERVED_LABEL_PREFIX),
       ),
     );
     const imported = await to.board.syncImport({
@@ -411,6 +410,21 @@ export function bridge(options: BridgeOptions): Bridge {
     return "delivered";
   }
 
+  function carried(
+    from: Side,
+    message: MessageView,
+    actor: BoardEventView["actor"],
+  ) {
+    return {
+      from: key,
+      author: authorOf(actor?.id, actor),
+      origin: {
+        thread: threadId(from, message.re ?? message.id),
+        message: message.id,
+      },
+    };
+  }
+
   async function deliverEdit(
     from: Side,
     to: Side,
@@ -433,12 +447,7 @@ export function bridge(options: BridgeOptions): Bridge {
     }
     await to.board.syncImport({
       op: "edit",
-      from: key,
-      author: authorOf(actor?.id, actor),
-      origin: {
-        thread: threadId(from, message.re ?? message.id),
-        message: message.id,
-      },
+      ...carried(from, message, actor),
       text: message.text,
     });
     return "delivered";
@@ -456,12 +465,7 @@ export function bridge(options: BridgeOptions): Bridge {
     if (current === null || current.deleted) return "duplicate";
     await to.board.syncImport({
       op: "delete",
-      from: key,
-      author: authorOf(actor?.id, actor),
-      origin: {
-        thread: threadId(from, message.re ?? message.id),
-        message: message.id,
-      },
+      ...carried(from, message, actor),
     });
     return "delivered";
   }
@@ -478,12 +482,7 @@ export function bridge(options: BridgeOptions): Bridge {
     if (twin === null) return null;
     await to.board.syncImport({
       op: "react",
-      from: key,
-      author: authorOf(actor?.id, actor),
-      origin: {
-        thread: threadId(from, message.re ?? message.id),
-        message: message.id,
-      },
+      ...carried(from, message, actor),
       emoji,
       ...(removed ? { remove: true } : {}),
     });
@@ -629,15 +628,16 @@ export function bridge(options: BridgeOptions): Bridge {
             `${lane.from.name}>${lane.to.name} ${lane.channel}: ${describe(error)}; retrying in ${backoff / 1000}s`,
           );
           await new Promise<void>((resolve) => {
-            const timer = setTimeout(resolve, backoff);
-            signal.addEventListener(
-              "abort",
-              () => {
-                clearTimeout(timer);
-                resolve();
-              },
-              { once: true },
-            );
+            let timer: ReturnType<typeof setTimeout>;
+            const onAbort = (): void => {
+              clearTimeout(timer);
+              resolve();
+            };
+            timer = setTimeout(() => {
+              signal.removeEventListener("abort", onAbort);
+              resolve();
+            }, backoff);
+            signal.addEventListener("abort", onAbort, { once: true });
           });
           backoff = Math.min(backoff * 2, 30_000);
         }

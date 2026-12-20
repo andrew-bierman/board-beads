@@ -41,6 +41,18 @@ function fail(message: string): never {
   process.exit(2);
 }
 
+function engineOf(value: string | undefined): EngineChoice {
+  const engine = value ?? "auto";
+  if (engine === "auto" || engine === "bd" || engine === "br") return engine;
+  return fail(`--engine is auto, bd or br, not "${engine}"`);
+}
+
+function sinceOf(value: string | undefined): "start" | "now" {
+  const since = value ?? "start";
+  if (since === "start" || since === "now") return since;
+  return fail("--since is start or now");
+}
+
 async function sync(argv: string[]): Promise<void> {
   const { values } = parseArgs({
     args: argv,
@@ -74,12 +86,8 @@ async function sync(argv: string[]): Promise<void> {
 
   const remoteUrl = values.remote ?? process.env.BOARD_URL;
   if (!remoteUrl) fail("name the remote board with --remote or $BOARD_URL");
-  const engine = values.engine ?? "auto";
-  if (engine !== "auto" && engine !== "bd" && engine !== "br") {
-    fail(`--engine is auto, bd or br, not "${engine}"`);
-  }
-  const since = values.since ?? "start";
-  if (since !== "start" && since !== "now") fail("--since is start or now");
+  const engine = engineOf(values.engine);
+  const since = sinceOf(values.since);
   const wait = values.wait === undefined ? 20 : Number(values.wait);
   if (!Number.isFinite(wait) || wait < 0 || wait > 300) {
     fail("--wait is 0 to 300 seconds");
@@ -89,7 +97,7 @@ async function sync(argv: string[]): Promise<void> {
   const localBoard: Board =
     values.local !== undefined
       ? boardAt(values.local)
-      : board({ backend: beads({ dir, engine: engine as EngineChoice }) });
+      : board({ backend: beads({ dir, engine }) });
   // The remote is made last: boardAt reads $BOARD_URL only while it builds.
   const remoteBoard = boardAt(remoteUrl);
 
