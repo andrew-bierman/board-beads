@@ -11,7 +11,7 @@ describe("bd-fixture", () => {
   // bd init (Dolt-backed) cold start routinely exceeds bun's 5s default timeout.
   test("boots a real tracker inside the supported bd range", async () => {
     fixture = await createBdFixture();
-    expect(fixture.version.major).toBe(1);
+    expect(fixture.version.major).toBe(fixture.engine === "br" ? 0 : 1);
     expect(fixture.run).toBeFunction();
   }, 120_000);
 

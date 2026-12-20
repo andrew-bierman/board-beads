@@ -2,6 +2,8 @@ import type {
   BackendMeta,
   EncodeResult,
   JsonValue,
+  MessageAttachment,
+  MessageLink,
   MessageMeta,
   MetadataCodec,
   MetadataDecodeResult,
@@ -70,6 +72,93 @@ const isClaim = (
   );
 };
 
+const isLinks = (value: unknown): value is MessageLink[] => {
+  if (!Array.isArray(value)) return false;
+  for (const link of value) {
+    if (!isPlainObject(link)) return false;
+    const fields = link as Record<string, unknown>;
+    if (
+      typeof fields.url !== "string" ||
+      !isStringOrNull(fields.message) ||
+      !isStringOrNull(fields.unavailable)
+    ) {
+      return false;
+    }
+    const snapshot = fields.snapshot;
+    if (snapshot === null) continue;
+    if (!isPlainObject(snapshot)) return false;
+    const shot = snapshot as Record<string, unknown>;
+    if (
+      typeof shot.author !== "string" ||
+      typeof shot.text !== "string" ||
+      !isStringOrNull(shot.createdAt) ||
+      !Array.isArray(shot.files)
+    ) {
+      return false;
+    }
+    for (const file of shot.files) {
+      if (!isPlainObject(file)) return false;
+      const f = file as Record<string, unknown>;
+      if (typeof f.name !== "string" || !isStringOrNull(f.url)) return false;
+      if (f.attachment !== undefined && !isAttachments([f.attachment])) {
+        return false;
+      }
+    }
+  }
+  return true;
+};
+
+/**
+ * A link rebuilt field by field, in Board's own key order: Dolt's JSON
+ * columns reorder object keys, and a link reads back exactly as written.
+ */
+const canonicalLink = (link: MessageLink): MessageLink => ({
+  url: link.url,
+  message: link.message,
+  snapshot:
+    link.snapshot === null
+      ? null
+      : {
+          author: link.snapshot.author,
+          text: link.snapshot.text,
+          createdAt: link.snapshot.createdAt,
+          files: link.snapshot.files.map((file) => ({
+            name: file.name,
+            url: file.url,
+            ...(file.attachment !== undefined && {
+              attachment: {
+                id: file.attachment.id,
+                name: file.attachment.name,
+                type: file.attachment.type,
+                size: file.attachment.size,
+              },
+            }),
+          })),
+        },
+  unavailable: link.unavailable,
+});
+
+/** A link as JSON for bd metadata. */
+const linkRecord = (link: MessageLink): JsonValue =>
+  canonicalLink(link) as unknown as JsonValue;
+
+const isAttachments = (value: unknown): value is MessageAttachment[] => {
+  if (!Array.isArray(value)) return false;
+  for (const file of value) {
+    if (!isPlainObject(file)) return false;
+    const fields = file as Record<string, unknown>;
+    if (
+      typeof fields.id !== "string" ||
+      typeof fields.name !== "string" ||
+      typeof fields.type !== "string" ||
+      !isFiniteInt(fields.size)
+    ) {
+      return false;
+    }
+  }
+  return true;
+};
+
 const isJsonValue = (value: unknown): value is JsonValue => {
   if (
     value === null ||
@@ -100,6 +189,12 @@ export function initialMessageMeta(input: {
   /** Platform origin, stored as Board shows it. */
   origin?: unknown;
   noSync?: boolean;
+  /** The files it carries, as the board stored them. */
+  attachments?: readonly MessageAttachment[];
+  /** The schedule send that posted it. */
+  schedule?: { id: string; n: number } | null;
+  /** The platform messages it links to, as a sync import said. */
+  links?: readonly MessageLink[];
 }): MessageMeta {
   return {
     role: "message",
@@ -119,6 +214,21 @@ export function initialMessageMeta(input: {
     external: {},
     epoch: 0,
     claim: null,
+    ...((input.attachments?.length ?? 0) > 0 && {
+      attachments: (input.attachments ?? []).map((file) => ({
+        id: file.id,
+        name: file.name,
+        type: file.type,
+        size: file.size,
+      })),
+    }),
+    ...(input.schedule !== undefined &&
+      input.schedule !== null && {
+        schedule: { id: input.schedule.id, n: input.schedule.n },
+      }),
+    ...((input.links?.length ?? 0) > 0 && {
+      links: (input.links ?? []).map(canonicalLink),
+    }),
   };
 }
 
@@ -230,6 +340,23 @@ export function createMetadataCodec(options?: {
       [key("epoch")]: meta.epoch,
       [key("claim")]: meta.claim,
     };
+    // Only a message with files carries the key, so every blob written
+    // before files landed reads back the same.
+    if (meta.attachments !== undefined && meta.attachments.length > 0) {
+      record[key("attachments")] = meta.attachments.map((file) => ({
+        id: file.id,
+        name: file.name,
+        type: file.type,
+        size: file.size,
+      }));
+    }
+    if (meta.schedule !== undefined) {
+      record[key("schedule")] = { id: meta.schedule.id, n: meta.schedule.n };
+    }
+    // Like files: only a message that links somewhere carries the key.
+    if (meta.links !== undefined && meta.links.length > 0) {
+      record[key("links")] = meta.links.map(linkRecord);
+    }
     const limit = tooLarge(record);
     return limit ? { ok: false, error: limit } : { ok: true, value: record };
   };
@@ -288,10 +415,22 @@ export function createMetadataCodec(options?: {
         !isReactions(m[key("reactions")]) ||
         !isExternal(m[key("external")]) ||
         !isFiniteInt(m[key("epoch")]) ||
-        !isClaim(m[key("claim")])
+        !isClaim(m[key("claim")]) ||
+        (m[key("attachments")] !== undefined &&
+          !isAttachments(m[key("attachments")])) ||
+        (m[key("links")] !== undefined && !isLinks(m[key("links")]))
       ) {
         return { ok: false, reason: "corrupt" };
       }
+      const files = m[key("attachments")] as MessageAttachment[] | undefined;
+      const links = m[key("links")] as MessageLink[] | undefined;
+      const sent = m[key("schedule")];
+      const schedule =
+        isPlainObject(sent) &&
+        typeof sent.id === "string" &&
+        isFiniteInt(sent.n)
+          ? { id: sent.id, n: sent.n }
+          : undefined;
       return {
         ok: true,
         value: {
@@ -319,6 +458,20 @@ export function createMetadataCodec(options?: {
             token: string;
             until: string;
           } | null,
+          ...(files !== undefined &&
+            files.length > 0 && {
+              attachments: files.map((file) => ({
+                id: file.id,
+                name: file.name,
+                type: file.type,
+                size: file.size,
+              })),
+            }),
+          ...(schedule !== undefined && { schedule }),
+          ...(links !== undefined &&
+            links.length > 0 && {
+              links: links.map(canonicalLink),
+            }),
         },
       };
     }

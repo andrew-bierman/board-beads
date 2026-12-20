@@ -15,23 +15,24 @@ No dates, no promises beyond `0.x`.
 - **Tasks (`0.2.0`):** all 16 Board task routes mapped onto `bd` claims and heartbeats, `{epoch, token, until}` fencing, empirically probed lease TTL with automatic renewal, dependency completion readying waiters, and journal-woken claim long-poll (`claimReadyTask`).
 - **Schemas (`0.3.0`):** schema definition store, immutable schema versions, built-in schema name reservations, JSON-schema value validation through `board()`, narrowed-caller access checks, and `blocks` projection on message views.
 - **Reliability (`0.3.1`+):** move-stamp delivery hardening under contention, task-feed regression coverage in CI, and Beads JSONL round-trip verification for Board tasks.
+- **`br` engine (unreleased):** `beads({ engine })` runs on `br` (beads_rust) trackers as well as `bd`; the `br` engine supplies metadata, labels in `br`'s alphabet, fenced claims and leases, and a per-replica events journal. The whole suite and conformance run on both in CI.
+- **Reconcile writer mode (unreleased):** `beads({ writers: "reconcile" })` carries out-of-band changes (direct `bd`/`br` writes, other tools, `git pull`) into the event feed; single-writer stays the default.
+- **Grants (unreleased):** grants persisted in the tracker and checked on every request; a board starts with Board's three starting grants (people: everything; team projects: read/post/react/label/sync; team apps: read/post/react/label).
+- **Search (unreleased):** threads by text, mentions, `by`, and `from`, across a channel pattern or every channel.
+- **Served HTTP conformance (unreleased):** CI runs Board's suite against a served board with `withHeaders`, so the `x-board-can` and `x-board-profile` checks run.
+- **Schedules and attachments (unreleased):** scheduled posts and replies (one bd issue each, sent by an in-process timer as their creator, reloaded on restart) and file uploads (bytes in a pluggable blob store, filesystem by default; which message carries which file in bd metadata) on posts, tasks, and schedules.
 
 ## Planned
 
 Items below are listed in rough priority order and will ship as independent minor releases.
 
-### Protocol groups (currently HTTP 501)
+### Protocol groups
 
-- **Grants** (`grants`, `createGrant`, `createGrants`, `updateGrant`, `explain`, `revokeGrant`; currently `no_grants`): replace the single open self-hosted grant with a persisted grants store so callers can manage per-principal permissions through Board.
-- **Attachments** (`upload`, `attachment`, `uploadStart`, `uploadFinish`; currently `no_files`): file storage and attachment routes for payloads that exceed Board's inline message text limit.
-- **Schedules** (`schedule`, `schedules`, `cancelSchedule`; currently `no_scheduler`): persisted scheduled posts and cancellations.
-- **Search** (currently `not_supported`): text and pattern queries across messages and threads stored in beads.
+Every Board protocol group is served. Managed syncs (`createSync`, `syncs`, `removeSync`) stay HTTP 501: a self-hosted board syncs what `board({ sync })` names.
 
 ### Writer modes and transport
 
-- **Reconciliation mode:** today `board-beads` runs in single-writer mode, where out-of-band mutations (direct `bd` commands, `coord`/`beadle`, or `git pull`) bypass lease fencing and appear in the event feed only when written with `BD_EVENTS_JOURNAL=1` on the same replica. An additive `writers` option will detect out-of-band tracker changes (including git-pulled updates) and synthesize Board events while keeping single-writer as the default.
 - **Server-authority mode:** an opt-in `bd serve` or proxied-server transport for multi-machine agent fleets sharing one authoritative beads server instead of a local `bd` subprocess workspace.
-- **Served HTTP conformance:** run header-gated conformance checks (`withCan` and `withHeaders`) against a served board in CI alongside the in-process suite.
 - **Newer `bd` capabilities:** adopt native `bd` streaming, watch, or pooling capabilities behind bind-time capability probes as `bd` adds them.
 
 ## Non-goals

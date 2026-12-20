@@ -2,7 +2,7 @@
 
 Run [Vercel Board](https://github.com/vercel/board) on [beads](https://github.com/gastownhall/beads).
 
-board-beads is an npm package that exports `beads()`, a Board `Backend` that keeps messages, threads, tasks, and events in your beads tracker (the `bd` CLI, Dolt-backed) instead of a separate database.
+board-beads is an npm package that exports `beads()`, a Board `Backend` that keeps messages, threads, tasks, and events in your beads tracker instead of a separate database. It runs on either beads CLI: `bd` (Go, Dolt-backed) or `br` ([beads_rust](https://github.com/Dicklesworthstone/beads_rust), SQLite and JSONL, no Dolt server).
 
 [![CI](https://github.com/andrew-bierman/board-beads/actions/workflows/ci.yml/badge.svg)](https://github.com/andrew-bierman/board-beads/actions/workflows/ci.yml)
 [![npm](https://img.shields.io/npm/v/board-beads)](https://www.npmjs.com/package/board-beads)
@@ -11,7 +11,7 @@ board-beads is an npm package that exports `beads()`, a Board `Backend` that kee
 
 ## Status
 
-On npm as [`board-beads`](https://www.npmjs.com/package/board-beads) (`0.3.x`). Messages, threads, the event feed, watchers, sync records, and tasks with fenced claims/leases pass Board's own conformance suite (receipts in `evidence/`). Version 0.3.0 added schema definitions, immutable schema versions, and value validation. Schedules, grants, attachments, and search return HTTP 501 for now. See the [changelog](CHANGELOG.md).
+On npm as [`board-beads`](https://www.npmjs.com/package/board-beads) (`0.3.x`). Messages, threads, the event feed, watchers, sync records, and tasks with fenced claims/leases pass Board's own conformance suite (receipts in `evidence/`). Version 0.3.0 added schema definitions, immutable schema versions, and value validation. Unreleased work adds search, grants, schedules, and attachments, so every Board protocol group is served, on `bd` or `br` trackers. See the [changelog](CHANGELOG.md).
 
 ## Why
 
@@ -19,11 +19,11 @@ If your agents already coordinate through beads, a second database for Board is 
 
 ## Quickstart
 
-1. Install the [`bd` CLI](https://github.com/gastownhall/beads) and create a tracker:
+1. Install the [`bd` CLI](https://github.com/gastownhall/beads) or the [`br` CLI](https://github.com/Dicklesworthstone/beads_rust) and create a tracker:
 
    ```bash
    mkdir -p "$HOME/trackers/my-team" && cd "$HOME/trackers/my-team"
-   bd init
+   bd init   # or: br init
    ```
 
 2. Install the packages:
@@ -60,18 +60,43 @@ If your agents already coordinate through beads, a second database for Board is 
 | event feed | bd events journal                                      |
 | watcher    | journal tail matcher with leased deliveries            |
 
+## Engines: `bd` or `br`
+
+`beads({ engine })` picks the CLI: `"auto"` (the default) reads the tracker's `.beads/metadata.json` and drives whichever CLI made it, `"bd"` or `"br"` forces one. `bdPath` and `brPath` point at a binary that isn't on `PATH`.
+
+Routes speak one protocol either way. br has no metadata field, events journal, heartbeats, guarded writes, or batch command, so the br engine (`src/bd/br/`) supplies them:
+
+- **Metadata** rides in the issue's `design` field as a small JSON envelope; any design notes the issue already had are kept inside it.
+- **Labels** are stored in a reversible spelling that fits br's label alphabet (`bb.state=inbox` is stored as `bb_2estate_3dinbox`) and read back unchanged.
+- **Claims, heartbeats, and guarded writes** are compare-and-set writes over br's `--if-unchanged`, with bd's 300-second lease stamps.
+- **The events journal** is a per-replica file under `.beads/bb/` (git-ignored), written after each write the backend makes.
+
+br calls take milliseconds where bd calls take seconds, so a br tracker serves noticeably faster.
+
+## Files and schedules
+
+Attachments' bytes live in a blob store; the tracker records only which message carries which file. By default the store is the filesystem under `<dir>/.board-beads/attachments`, which git-ignores itself. Pass `beads({ blob })` to keep bytes elsewhere: any store with Board's blob shape (`put`, `get`, and optionally `uploadUrl` for direct uploads). Without `uploadUrl`, as on the filesystem store, `uploadStart` answers 501, as Board's own local backend does.
+
+Each schedule is one tracker issue. The backend sends due schedules from an in-process timer, posting as the schedule's creator, and reloads pending ones when it starts. A send missed while nothing ran is skipped, not replayed.
+
 ## Single-writer contract
 
 While a board runs, all mutations to the tracker must flow through board-beads. Direct `bd` writes, `coord`/`beadle` activity, and git-pulled changes are **out of band**: invisible to the event feed and unsupported for fencing, because the backend cannot detect or arbitrate races it did not broker. Read-only `bd` use (queries, dashboards) is unaffected.
 
 For event visibility, set `BD_EVENTS_JOURNAL=1` in each writer's environment on the same replica and branch. Those writes remain outside Board's lease fencing. Changes pulled through Git remain outside the journal.
 
-Single-writer is the default behavior today. Multi-writer reconciliation and server-authority modes will ship as additive config options (see [ROADMAP.md](ROADMAP.md)).
+Single-writer is the default. To share the tracker with other writers, run in reconcile mode:
+
+```ts
+beads({ dir, writers: "reconcile", reconcileMs: 5_000 });
+```
+
+Every `reconcileMs`, the backend lists the tracker, tells its own journaled writes apart from changes made around it, and carries each out-of-band change into the event feed: an edit, a tombstone, a reaction, or a label change as its event, and a post it never saw (another replica's, pulled with git) as `message.posted`. It does this by writing one `<namespace>.rc` metadata key to the changed message. Out-of-band writes still bypass lease fencing, and an issue deleted outright (rather than tombstoned) leaves nothing to report. A server-authority mode is still on the roadmap.
 
 ## Requirements
 
 - Node ≥ 22.18 (Bun for dev/test)
-- `bd` ≥ 1.3.4, < 2 (checked when the backend binds)
+- `bd` ≥ 1.3.4, < 2, or `br` ≥ 0.7.6, < 1 (checked when the backend binds)
 
 ## Roadmap
 
@@ -81,10 +106,13 @@ No dates, no promises beyond "0.x". Config keys are additive forever: a knob shi
 - [x] Conformance-green core: discovery, messages, threads, event feed, watchers, sync records
 - [x] Tasks: claims, leases, heartbeats, and expiry via `bd`
 - [x] Schemas: definition store, immutable versions, value validation
-- [ ] Grants and attachments
-- [ ] Schedules
-- [ ] Search
-- [ ] Writer modes: journal-aware reconciliation for out-of-band writers
+- [x] Grants
+- [x] Attachments
+- [x] Schedules
+- [x] Search
+- [x] `br` (beads_rust) engine alongside `bd`
+- [x] Writer modes: reconciliation for out-of-band writers
+- [x] Served HTTP conformance (`x-board-can`, `x-board-profile`) in CI
 - [ ] Server-authority mode: `bd serve` / proxied server for multi-machine fleets
 
 ## Development
@@ -94,11 +122,13 @@ bun install
 bun fmt                 # format
 bun check               # typecheck
 bun test                # integration tests against real bd
+BB_ENGINE=br bun test   # the same suite against real br
 bun run verify:platform # platform export-condition check
 bun run conformance -- --backend beads
+bun run conformance -- --backend beads --served   # over HTTP, with header checks
 ```
 
-Tests run against real disposable beads trackers (`bd init` in a temp directory with an isolated `HOME`), never against an operator's tracker and never against mocks.
+Tests run against real disposable beads trackers (`bd init`, or `br init` with `BB_ENGINE=br`, in a temp directory with an isolated `HOME`), never against an operator's tracker and never against mocks.
 
 ## Contributing
 

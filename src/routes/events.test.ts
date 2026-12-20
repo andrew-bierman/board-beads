@@ -19,8 +19,12 @@ import {
 } from "./events.ts";
 import {
   createBdFixture,
+  fixtureEngine,
   type BdFixture,
 } from "../../test/helpers/bd-fixture.ts";
+
+/** bd's journal retention and pruning: br's engine journal keeps every record. */
+const bdOnly = fixtureEngine() === "bd" ? test : test.skip;
 
 /**
  * Events long-poll against a real bd tracker: every scenario writes through
@@ -380,89 +384,97 @@ describe("events long-poll", () => {
     }
   }, 120_000);
 
-  test("a pruned journal answers invalid_cursor with a re-baseline hint", async () => {
-    const r = await rig();
-    await post(r, "dev", "will be pruned");
-    const sane = await events(r, { after: "0" });
-    expect(sane.events).toHaveLength(1);
+  bdOnly(
+    "a pruned journal answers invalid_cursor with a re-baseline hint",
+    async () => {
+      const r = await rig();
+      await post(r, "dev", "will be pruned");
+      const sane = await events(r, { after: "0" });
+      expect(sane.events).toHaveLength(1);
 
-    await runOk(r.fixture, [
-      "config",
-      "set",
-      "events-journal-retain-days",
-      "0",
-    ]);
-    await runOk(r.fixture, [
-      "config",
-      "set",
-      "events-journal-retain-rows",
-      "0",
-    ]);
-    await runOk(r.fixture, ["events", "prune", "--before", "2"]);
+      await runOk(r.fixture, [
+        "config",
+        "set",
+        "events-journal-retain-days",
+        "0",
+      ]);
+      await runOk(r.fixture, [
+        "config",
+        "set",
+        "events-journal-retain-rows",
+        "0",
+      ]);
+      await runOk(r.fixture, ["events", "prune", "--before", "2"]);
 
-    const error = httpErrorOf(
-      await events(r, { after: "0", wait: 0 }).catch(
-        (caught: unknown): unknown => caught,
-      ),
-    );
-    expect(error.status).toBe(400);
-    expect(error.code).toBe("invalid_cursor");
-    expect(`${error.message} ${error.hint ?? ""}`).toContain("re-baseline");
-  }, 120_000);
+      const error = httpErrorOf(
+        await events(r, { after: "0", wait: 0 }).catch(
+          (caught: unknown): unknown => caught,
+        ),
+      );
+      expect(error.status).toBe(400);
+      expect(error.code).toBe("invalid_cursor");
+      expect(`${error.message} ${error.hint ?? ""}`).toContain("re-baseline");
+    },
+    120_000,
+  );
 
-  test("truncation mid-poll answers invalid_cursor instead of hanging", async () => {
-    // The hold spans the whole test on purpose. Probed bd behavior
-    // (bd 1.3.4): `events tail --since 0` answers the truncation envelope
-    // once records below the retained floor are pruned, but `--since N ≥ 1`
-    // answers the records above the floor normally — a cursor that has
-    // already risen past the held row can never see the truncation. Under
-    // load the prune (three bd invocations) lands long after a short hold
-    // releases, so the anchor must outlive the prune for the mid-poll
-    // truncation to be observable at all: the waiter stays anchored below
-    // the head, the prune lands whenever it lands, and the next read
-    // answers typed.
-    const r = await rig({ holdMs: 300_000 });
-    // A bare create keeps the poll's cursor anchored below the journal head.
-    await runOk(r.fixture, [
-      "create",
-      "--title",
-      "plain issue",
-      "--description",
-      "not a message",
-      "--json",
-    ]);
-    const pending = events(r, { after: "0", wait: 90 });
-    await sleep(500);
-    await runOk(r.fixture, [
-      "config",
-      "set",
-      "events-journal-retain-days",
-      "0",
-    ]);
-    await runOk(r.fixture, [
-      "config",
-      "set",
-      "events-journal-retain-rows",
-      "0",
-    ]);
-    await runOk(r.fixture, ["events", "prune", "--before", "2"]);
+  bdOnly(
+    "truncation mid-poll answers invalid_cursor instead of hanging",
+    async () => {
+      // The hold spans the whole test on purpose. Probed bd behavior
+      // (bd 1.3.4): `events tail --since 0` answers the truncation envelope
+      // once records below the retained floor are pruned, but `--since N ≥ 1`
+      // answers the records above the floor normally — a cursor that has
+      // already risen past the held row can never see the truncation. Under
+      // load the prune (three bd invocations) lands long after a short hold
+      // releases, so the anchor must outlive the prune for the mid-poll
+      // truncation to be observable at all: the waiter stays anchored below
+      // the head, the prune lands whenever it lands, and the next read
+      // answers typed.
+      const r = await rig({ holdMs: 300_000 });
+      // A bare create keeps the poll's cursor anchored below the journal head.
+      await runOk(r.fixture, [
+        "create",
+        "--title",
+        "plain issue",
+        "--description",
+        "not a message",
+        "--json",
+      ]);
+      const pending = events(r, { after: "0", wait: 90 });
+      await sleep(500);
+      await runOk(r.fixture, [
+        "config",
+        "set",
+        "events-journal-retain-days",
+        "0",
+      ]);
+      await runOk(r.fixture, [
+        "config",
+        "set",
+        "events-journal-retain-rows",
+        "0",
+      ]);
+      await runOk(r.fixture, ["events", "prune", "--before", "2"]);
 
-    const started = Date.now();
-    const error = httpErrorOf(
-      await pending.catch((caught: unknown): unknown => caught),
-    );
-    // The contract: a mid-poll truncation answers invalid_cursor instead of
-    // hanging, within the wait the caller asked for. The answer fires on
-    // the first completed bd read after the prune, so the bound has to
-    // absorb the prune's own bd invocations plus one read on a loaded box
-    // (the full suite runs fixture sets concurrently; at load ~25 each bd
-    // call can take tens of seconds). The semantics are unchanged: it must
-    // be the typed 400, never the empty cap page — that assertion is what
-    // proves the mechanism, the bound only refuses to hang.
-    expect(Date.now() - started).toBeLessThan(90_000);
-    expect(error.status).toBe(400);
-    expect(error.code).toBe("invalid_cursor");
-  }, 120_000);
+      const started = Date.now();
+      const error = httpErrorOf(
+        await pending.catch((caught: unknown): unknown => caught),
+      );
+      // The contract: a mid-poll truncation answers invalid_cursor instead of
+      // hanging, within the wait the caller asked for. The answer fires on
+      // the first completed bd read after the prune, so the bound has to
+      // absorb the prune's own bd invocations plus one read on a loaded box
+      // (the full suite runs fixture sets concurrently; at load ~25 each bd
+      // call can take tens of seconds). The semantics are unchanged: it must
+      // be the typed 400, never the empty cap page — that assertion is what
+      // proves the mechanism, the bound only refuses to hang.
+      expect(Date.now() - started).toBeLessThan(90_000);
+      expect(error.status).toBe(400);
+      expect(error.code).toBe("invalid_cursor");
+    },
+    120_000,
+  );
 
   test("a never-enabled journal feeds empty and warns, naming the fix", async () => {
     const r = await rig({ journalWrites: false });

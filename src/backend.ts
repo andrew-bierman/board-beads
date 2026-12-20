@@ -6,11 +6,12 @@
  * completes, its factory spreads into the registry and its family leaves
  * the table.
  *
- * Access: a self-hosted, single-operator board is open to whoever board()
- * authenticates — one grant, everyone, everything (the grants group itself
- * is 501 until a grants store lands). Per-channel narrowing still applies:
- * the routes honor each caller's access, and `as(profile, { can })` narrows
- * agents on top of this grant.
+ * Access: the board's grants live in bd (`src/routes/grants.ts`), starting
+ * with the three every Board board starts with — every person, everything;
+ * every project on the team and every app, the everyday permissions — and
+ * board() checks each request against them. Per-channel narrowing still
+ * applies: the routes honor each caller's access, and `as(profile, { can })`
+ * narrows agents on top of it.
  */
 import {
   HttpError,
@@ -19,8 +20,17 @@ import {
   type Method,
   type ProtocolMethods,
 } from "@vercel/board";
+import { createReconciler } from "./events/reconciler.ts";
 import { createEventRoutes } from "./routes/events.ts";
+import { createGrantRoutes } from "./routes/grants.ts";
+import {
+  createFileRoutes,
+  defaultAttachmentsDir,
+  fsBlobStore,
+  type BlobStore,
+} from "./routes/files.ts";
 import { createInboxRoutes } from "./routes/inbox.ts";
+import { createScheduleRoutes } from "./routes/schedules.ts";
 import { createSchemaRoutes } from "./routes/schemas.ts";
 import { createSyncRoutes } from "./routes/sync.ts";
 import { createTaskRoutes } from "./routes/tasks.ts";
@@ -35,6 +45,22 @@ import {
 export interface BeadsBackendOptions extends BoardStoreOptions {
   /** Label and metadata namespace override, for several boards over one tracker. */
   labels?: { namespace?: string };
+  /**
+   * Who writes the tracker while the board runs. `"single"` (the default):
+   * this backend alone, so the event feed is the events journal. `"reconcile"`:
+   * others may too — direct `bd`/`br` commands, other tools, `git pull` — and
+   * the backend looks for their changes every `reconcileMs` (default 5s) and
+   * carries them into the feed (see src/events/reconciler.ts).
+   */
+  writers?: "single" | "reconcile";
+  /** How often reconcile mode looks for changes made around the backend, in ms. */
+  reconcileMs?: number;
+  /**
+   * Where attachments' bytes live: Board's blob-store shape. Defaults to the
+   * filesystem under `<dir>/.board-beads/attachments`, which ignores itself
+   * for git.
+   */
+  blob?: BlobStore;
 }
 
 /**
@@ -50,11 +76,6 @@ const REFUSED: readonly {
   message: string;
   methods: readonly Method[];
 }[] = [
-  {
-    code: "no_scheduler",
-    message: "this board keeps no schedules",
-    methods: ["schedule", "schedules", "cancelSchedule"],
-  },
   {
     code: "no_tasks",
     message: "this board keeps no tasks",
@@ -76,23 +97,6 @@ const REFUSED: readonly {
       "setTaskNeeds",
       "cancelTask",
     ],
-  },
-  {
-    code: "no_grants",
-    message: "this board keeps no grants",
-    methods: [
-      "grants",
-      "createGrant",
-      "createGrants",
-      "updateGrant",
-      "explain",
-      "revokeGrant",
-    ],
-  },
-  {
-    code: "no_files",
-    message: "this board keeps no files",
-    methods: ["upload", "attachment", "uploadStart", "uploadFinish"],
   },
   {
     code: "no_managed_sync",
@@ -122,6 +126,8 @@ export function beads(options: BeadsBackendOptions): Backend {
   const store = createBoardStore({
     dir: options.dir,
     bdPath: options.bdPath,
+    brPath: options.brPath,
+    engine: options.engine,
     systemActor: options.systemActor,
     namespace: options.labels?.namespace,
     timeoutMs: options.timeoutMs,
@@ -142,8 +148,18 @@ export function beads(options: BeadsBackendOptions): Backend {
     actorCards: () => store.actorCards(),
     holdMs: 10_000,
   });
+  // Files: bytes in the blob store, which message carries which in bd.
+  const files = createFileRoutes({
+    store,
+    blob: options.blob ?? fsBlobStore(defaultAttachmentsDir(options.dir)),
+  });
+  // Schedules: one bd issue each, sent by an in-process timer as their creator.
+  const schedules = createScheduleRoutes({
+    store,
+    attachments: files.attachments,
+  });
   const watchers = createWatcherRoutes({ store });
-  const sync = createSyncRoutes({ store });
+  const sync = createSyncRoutes({ store, attachments: files.attachments });
   // The schema registry: the definitions board() holds blocks against.
   const schemas = createSchemaRoutes({ store });
   // Actor inboxes and follows: persisted in beads, fed by posts and task news.
@@ -155,10 +171,29 @@ export function beads(options: BeadsBackendOptions): Backend {
     store,
     poller: events.poller,
     onTaskNews: inbox.onTaskNews,
+    attachments: files.attachments,
   });
   const typing = createTypingRoutes({ store });
+  // Reconcile mode: changes made around the backend, carried into the feed.
+  const reconciler =
+    options.writers === "reconcile"
+      ? createReconciler({
+          run: (args, actor) => store.run(args, actor),
+          read: (args) =>
+            store.transport.run(args, { omitEnv: ["BD_EVENTS_JOURNAL"] }),
+          codec: store.codec,
+          poller: events.poller,
+          systemActor: store.systemActor,
+          intervalMs: options.reconcileMs,
+        })
+      : null;
+  // The grants: board()'s trust, the grant routes, and a rename's grant lines.
+  const grants = createGrantRoutes({ store });
   const routes = {
-    ...threadsRoutes(store),
+    ...threadsRoutes(store, {
+      renameGrants: grants.renameGrants,
+      attachments: files.attachments,
+    }),
     events: events.events,
     ...watchers.routes,
     ...sync.routes,
@@ -166,6 +201,9 @@ export function beads(options: BeadsBackendOptions): Backend {
     ...schemas.routes,
     ...typing.routes,
     ...inbox.routes,
+    ...grants.routes,
+    ...files.routes,
+    ...schedules.routes,
   };
   const landed = new Set(Object.keys(routes));
   const backend: Backend = {
@@ -173,17 +211,8 @@ export function beads(options: BeadsBackendOptions): Backend {
     routes: [],
     ...notKept(landed),
     ...routes,
-    // A self-hosted, single-operator board: open to whoever board() authenticates.
-    // The routes still honor per-caller, per-channel narrowing on top of this.
-    trust: {
-      grants: async () => [
-        {
-          id: "bb-open",
-          principals: [{ kind: "everyone" }],
-          can: { "*": "all" },
-        },
-      ],
-    },
+    // The grants as stored: board() checks every request against them.
+    trust: grants.trust,
     bind(binding: BoardBinding) {
       // No I/O here per the Backend contract — the first route call initializes.
       store.bind(binding);
@@ -191,6 +220,10 @@ export function beads(options: BeadsBackendOptions): Backend {
       // Its timer is unref'd, so it never holds the process open; the
       // long-poll answers `poller.status === "stopped"` as an empty feed.
       events.poller.start();
+      reconciler?.start();
+      // The schedule sender: an unref'd timer whose first pass reloads the
+      // pending schedules from the tracker and sends whatever fell due.
+      schedules.start();
     },
   };
   return backend;

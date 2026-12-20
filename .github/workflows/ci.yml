@@ -68,3 +68,45 @@ jobs:
           done
           echo "conformance failed 3x — see receipts above" >&2
           exit 1
+
+  # The same suite on a br (beads_rust) tracker: BB_ENGINE=br boots every
+  # fixture with br, and the backend's br engine answers it. br runs in
+  # milliseconds where bd runs in seconds, so this job also carries the
+  # served-HTTP conformance run (x-board-can and x-board-profile checks).
+  test-br:
+    runs-on: ubuntu-latest
+    env:
+      BB_ENGINE: br
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install br
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd "$RUNNER_TEMP"
+          archive=br-0.7.6-linux_amd64.tar.gz
+          gh release download v0.7.6 --repo Dicklesworthstone/beads_rust --pattern "$archive" --pattern "$archive.sha256"
+          sha256sum --check --strict "$archive.sha256"
+          tar -xzf "$archive" br
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Tests on br (real br, no mocks)
+        run: bun test
+
+      - name: Conformance suite on br, in process
+        run: bun run conformance -- --backend beads --json out=conformance-br-receipt.json
+
+      - name: Conformance suite on br, served over HTTP
+        run: bun run conformance -- --backend beads --served --json out=conformance-br-served-receipt.json

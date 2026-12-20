@@ -10,6 +10,7 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import {
   createBdFixture,
+  fixtureEngine,
   type BdFixture,
   type BdRun,
 } from "../../test/helpers/bd-fixture.ts";
@@ -24,6 +25,13 @@ import {
   BdTransportError,
 } from "./errors.ts";
 import { BdTransport, truncationFromGap } from "./transport.ts";
+
+/**
+ * Checks of bd's own behavior that br has no counterpart for (Dolt's
+ * migration freeze, bd's journal retention and pruning, bd's version line):
+ * run on a bd fixture only.
+ */
+const bdOnly = fixtureEngine() === "bd" ? test : test.skip;
 
 /** Collect a rejection instead of crashing the test on expected failures. */
 async function rejectionOf(promise: Promise<unknown>): Promise<unknown> {
@@ -63,9 +71,15 @@ describe("bd transport (real bd)", () => {
     expect(version.major).toBe(fixture.version.major);
     expect(version.minor).toBe(fixture.version.minor);
     expect(version.patch).toBe(fixture.version.patch);
-    expect(version.major).toBe(1);
-    expect(version.minor).toBe(3);
-    expect(version.patch).toBeGreaterThanOrEqual(4);
+    // The documented floors: bd 1.3.4 (< 2), br 0.7.6 (< 1).
+    if (fixture.engine === "br") {
+      expect(version.major).toBe(0);
+      expect(version.minor).toBeGreaterThanOrEqual(7);
+    } else {
+      expect(version.major).toBe(1);
+      expect(version.minor).toBe(3);
+      expect(version.patch).toBeGreaterThanOrEqual(4);
+    }
   }, 60_000);
 
   test("create/show/claim/comment/close round-trip with the envelope unwrapped", async () => {
@@ -145,22 +159,26 @@ describe("bd transport (real bd)", () => {
     await alice.heartbeat(created.id); // the holder's heartbeat succeeds
   }, 30_000);
 
-  test("a frozen workspace exits 14 as retry-later, and unfreezes cleanly", async () => {
-    const marker = join(fixture.dir, ".beads", "MIGRATION-FREEZE");
-    writeFileSync(marker, "freeze for test\n");
-    try {
-      const error = await rejectionOf(alice.create({ title: "frozen" }));
-      expect(error).toBeInstanceOf(BdFrozenError);
-      expect((error as BdFrozenError).exitCode).toBe(14);
-      // Retry-later is a typed, retryable outcome; the backoff cadence is
-      // the caller's decision.
-      expect((error as BdFrozenError).retryable).toBeTrue();
-    } finally {
-      rmSync(marker);
-    }
-    const thawed = await alice.create({ title: "thawed" });
-    expect(thawed.status).toBe("open");
-  }, 30_000);
+  bdOnly(
+    "a frozen workspace exits 14 as retry-later, and unfreezes cleanly",
+    async () => {
+      const marker = join(fixture.dir, ".beads", "MIGRATION-FREEZE");
+      writeFileSync(marker, "freeze for test\n");
+      try {
+        const error = await rejectionOf(alice.create({ title: "frozen" }));
+        expect(error).toBeInstanceOf(BdFrozenError);
+        expect((error as BdFrozenError).exitCode).toBe(14);
+        // Retry-later is a typed, retryable outcome; the backoff cadence is
+        // the caller's decision.
+        expect((error as BdFrozenError).retryable).toBeTrue();
+      } finally {
+        rmSync(marker);
+      }
+      const thawed = await alice.create({ title: "thawed" });
+      expect(thawed.status).toBe("open");
+    },
+    30_000,
+  );
 
   test("arguments travel as argv: shell metacharacters in titles and reasons stay literal", async () => {
     const nasty = `'; rm -rf /$(echo pwned) | cat "quoted" \\ back`;
@@ -392,36 +410,40 @@ describe("bd events journal (real bd)", () => {
     expect(page.cursor).toBe("2");
   }, 30_000);
 
-  test("a checkpoint below the retained floor reports truncation with floor and head", async () => {
-    const days = await fixture.run([
-      "config",
-      "set",
-      "events-journal-retain-days",
-      "0",
-    ]);
-    const rows = await fixture.run([
-      "config",
-      "set",
-      "events-journal-retain-rows",
-      "0",
-    ]);
-    const autoPrune = await fixture.run([
-      "config",
-      "set",
-      "events-journal-auto-prune",
-      "false",
-    ]);
-    expect(days.code).toBe(0);
-    expect(rows.code).toBe(0);
-    expect(autoPrune.code).toBe(0);
-    const pruned = await fixture.run(["events", "prune", "--before", "2"]);
-    expect(pruned.code).toBe(0);
-    const page = await journaled.tailEvents("0");
-    expect(page.kind).toBe("truncated");
-    if (page.kind !== "truncated") return;
-    expect(page.floor).toBe(2);
-    expect(page.head).toBe(2);
-  }, 30_000);
+  bdOnly(
+    "a checkpoint below the retained floor reports truncation with floor and head",
+    async () => {
+      const days = await fixture.run([
+        "config",
+        "set",
+        "events-journal-retain-days",
+        "0",
+      ]);
+      const rows = await fixture.run([
+        "config",
+        "set",
+        "events-journal-retain-rows",
+        "0",
+      ]);
+      const autoPrune = await fixture.run([
+        "config",
+        "set",
+        "events-journal-auto-prune",
+        "false",
+      ]);
+      expect(days.code).toBe(0);
+      expect(rows.code).toBe(0);
+      expect(autoPrune.code).toBe(0);
+      const pruned = await fixture.run(["events", "prune", "--before", "2"]);
+      expect(pruned.code).toBe(0);
+      const page = await journaled.tailEvents("0");
+      expect(page.kind).toBe("truncated");
+      if (page.kind !== "truncated") return;
+      expect(page.floor).toBe(2);
+      expect(page.head).toBe(2);
+    },
+    30_000,
+  );
 
   test("the gapless-sequence contract flags a hole below the window", () => {
     const hole = truncationFromGap(5, [{ seq: 7 }, { seq: 8 }]);

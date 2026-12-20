@@ -268,7 +268,9 @@ describe("watchers routes (real bd, mounted through board())", () => {
       labels: { watch: "yes" },
     });
     let match: Awaited<ReturnType<Board["matches"]>>[number] | undefined;
-    const deadline = Date.now() + 25_000;
+    // The mount is fresh from the restart above: its tail catches up on bd
+    // first, which a loaded runner has taken past 25s.
+    const deadline = Date.now() + 60_000;
     while (!match && Date.now() < deadline) {
       match = (await team.matches({ wait: 2 })).find(
         (one) => one.event.message?.id === posted.id,

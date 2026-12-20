@@ -82,6 +82,8 @@ export interface JournalSignal {
   op: string;
   issueId: string;
   actor: string;
+  /** The issue as the row's write left it (bd's own snapshot), when it carries one. */
+  issue?: unknown;
 }
 /** What one journal row classifies as. */
 export interface TranslatedEvent {
@@ -809,6 +811,14 @@ export function createEventTranslator(deps: TranslatorDeps): EventTranslator {
     deps.authorFor ?? ((): MessageAuthorIdentity | null => null);
   /** issueId → the message as the consumer last classified it. */
   const seen = new Map<string, MessageView>();
+  /** Whether a row is the reconciler's stamp of a message created out of band. */
+  const reconciledCreate = (row: BdJournalRecord): boolean => {
+    const ns = deps.codec?.namespace;
+    if (ns === undefined) return false;
+    const metadata = asRecord(asRecord(row.issue)?.metadata);
+    const stamp = asRecord(metadata?.[`${ns}.rc`]);
+    return stamp?.op === "created";
+  };
   /** issueId → epoch ms of the first unclassifiable read of a bare create. */
   const holds = new Map<string, number>();
   const ledger = deps.ledger;
@@ -1000,6 +1010,11 @@ export function createEventTranslator(deps: TranslatorDeps): EventTranslator {
             view,
           ),
         };
+      }
+      // A post that landed out of band (another replica's, pulled with
+      // git): the reconciler's stamp row says so, and it reads as posted.
+      if (reconciledCreate(row)) {
+        return { kind: "event", view: postedEvent(row, view, authorFor) };
       }
       if (view.revision > 1 || view.editedAt !== null) {
         return { kind: "event", view: editedEvent(row, view, authorFor) };
@@ -1288,6 +1303,7 @@ export function createEventPoller(deps: EventPollerDeps): EventPoller {
                 op: row.op,
                 issueId: row.issueId,
                 actor: row.actor,
+                issue: row.issue,
               });
             }
             if (!classify) {
@@ -1395,12 +1411,14 @@ export function createEventPoller(deps: EventPollerDeps): EventPoller {
         signal,
         onAbort: () => release(waiter, false),
       };
-      waiter.timer.unref?.();
+      // A caller waits on this: it holds the process open until it settles,
+      // which its wait bounds. Only the poll loop's own timer is unref'd.
       signal?.addEventListener("abort", waiter.onAbort, { once: true });
-      // The head may have moved while the waiter was being built.
+      // The head may have moved while the waiter was being built. It joins
+      // the set first: release settles only the waiters it holds.
+      waiters.add(waiter);
       if (rawHeadNumber() > from || stopped)
         release(waiter, rawHeadNumber() > from);
-      else waiters.add(waiter);
     });
   }
   function onRecord(fn: (signal: JournalSignal) => void): () => void {

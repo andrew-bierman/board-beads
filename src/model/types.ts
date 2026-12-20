@@ -61,6 +61,43 @@ export interface MessageMeta {
   epoch: number;
   /** The live claim's fencing state, or null. */
   claim: { epoch: number; token: string; until: string } | null;
+  /**
+   * The files the message carries, as the board stored them. Absent on a
+   * message that carries none (every message written before files landed).
+   */
+  attachments?: MessageAttachment[];
+  /** Set when a schedule posted it: the schedule's ID and which send it was, from 0. */
+  schedule?: { id: string; n: number };
+  /**
+   * The platform messages it links to, as a sync import said they read, with any
+   * file an import copied for one. Absent on a message that links to none.
+   */
+  links?: MessageLink[];
+}
+
+/** A link in a message, as Board shows it: a board message it names is a ref. */
+export interface MessageLink {
+  url: string;
+  message: string | null;
+  snapshot: {
+    author: string;
+    text: string;
+    createdAt: string | null;
+    files: {
+      name: string;
+      url: string | null;
+      attachment?: MessageAttachment;
+    }[];
+  } | null;
+  unavailable: string | null;
+}
+
+/** A file a message carries: the attachment as the board recorded it at upload. */
+export interface MessageAttachment {
+  id: string;
+  name: string;
+  type: string;
+  size: number;
 }
 
 /**

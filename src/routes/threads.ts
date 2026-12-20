@@ -33,6 +33,7 @@
  */
 import {
   HttpError,
+  type Attachment,
   type BoardBinding,
   type Caller,
   type ChannelsPage,
@@ -49,9 +50,13 @@ import { FULL_ACCESS, parseCan } from "@vercel/board/access";
 import type { Access, Permission } from "@vercel/board/access";
 import { BdTransport, type BdResult } from "../bd/transport.ts";
 import { compareBdVersions } from "../bd/version.ts";
+import type { EngineChoice } from "../bd/engine.ts";
+import type { AttachmentResolver } from "./files.ts";
 import {
   BD_MIN_VERSION,
   BD_RANGE,
+  BR_MIN_VERSION,
+  BR_RANGE,
   bdUnavailable,
   guardBdRoutes,
   unavailable,
@@ -121,6 +126,7 @@ import {
   type TaskMoveEntry,
   type TaskRecord,
 } from "../tasks/record.ts";
+import { isSearchRead, searchThreads } from "./search.ts";
 
 /**
  * A message's text bound, as Board holds it. Long text belongs in a file with
@@ -195,7 +201,7 @@ export interface ActorCard {
 }
 
 /** One bd issue row, as `bd list --json` carries it, read tolerantly. */
-interface IssueRow {
+export interface IssueRow {
   issue: BdIssue;
   labels: string[];
   /** The backend-assigned sequence from the metadata blob, 0 when absent. */
@@ -205,7 +211,7 @@ interface IssueRow {
 }
 
 /** A row that decodes as a readable message: the issue, its labels, its metadata. */
-interface MessageEntry {
+export interface MessageEntry {
   row: IssueRow;
   meta: MessageMeta;
 }
@@ -216,6 +222,13 @@ export interface BoardStoreOptions {
   dir: string;
   /** Explicit bd binary path. Defaults to `bd` on PATH. */
   bdPath?: string;
+  /** Explicit br (beads_rust) binary path, for a br tracker. Defaults to `br` on PATH. */
+  brPath?: string;
+  /**
+   * Which CLI keeps the tracker: `bd`, `br`, or `auto` (the default), which
+   * reads it off the tracker's `.beads/metadata.json`.
+   */
+  engine?: EngineChoice;
   /** Actor slug for writes made outside any caller's identity (probes, markers). */
   systemActor?: string;
   /** Label and metadata namespace override (several boards over one tracker). */
@@ -552,7 +565,7 @@ function ensureTextFits(text: string): void {
   if (text.length > MESSAGE_TEXT_MAX) throw textTooLong();
 }
 
-/** Empty text is only meaningful beside attachments, which this board keeps none of. */
+/** Empty text is only meaningful beside attachments. */
 function ensureTextPresent(text: string): void {
   if (text.length === 0) throw badRequest("a message needs text");
 }
@@ -570,6 +583,8 @@ export function createBoardStore(options: BoardStoreOptions): BoardStore {
   const transport = new BdTransport({
     dir: options.dir,
     bin: options.bdPath,
+    brBin: options.brPath,
+    engine: options.engine,
     actor: systemActor,
     journal: true,
     timeoutMs: options.timeoutMs,
@@ -1017,16 +1032,20 @@ export function createBoardStore(options: BoardStoreOptions): BoardStore {
       if (ready === null) {
         ready = (async () => {
           const version = await transport.version();
-          // The README's bind gate: `bd >= 1.3.4, < 2`. Older bd predates
-          // the journal and metadata shapes this backend reads; a major
-          // ahead is unexplored churn. Either answers typed, naming the
-          // range — bind never half-serves a tracker it can't decode.
+          // The README's bind gate: `bd >= 1.3.4, < 2` (or, on a br
+          // tracker, `br >= 0.7.6, < 1`). Older bd predates the journal and
+          // metadata shapes this backend reads; a major ahead is unexplored
+          // churn. Either answers typed, naming the range — bind never
+          // half-serves a tracker it can't decode.
+          const br = transport.engine === "br";
+          const floor = br ? BR_MIN_VERSION : BD_MIN_VERSION;
+          const ceiling = br ? 1 : 2;
           if (
-            compareBdVersions(version, BD_MIN_VERSION) < 0 ||
-            version.major >= 2
+            compareBdVersions(version, floor) < 0 ||
+            version.major >= ceiling
           ) {
             throw unavailable(
-              `bd ${version.major}.${version.minor}.${version.patch} is outside the documented range (${BD_RANGE}): upgrade bd, then rebind`,
+              `${transport.engine} ${version.major}.${version.minor}.${version.patch} is outside the documented range (${br ? BR_RANGE : BD_RANGE}): upgrade ${transport.engine}, then rebind`,
             );
           }
           state.repliesTo = (await probeRepliesTo(probeRun)).repliesTo;
@@ -1241,7 +1260,9 @@ export function createBoardStore(options: BoardStoreOptions): BoardStore {
       if (card === null) return null;
       return {
         by: {
-          actor: card.actor,
+          // The actor's ID, not the slug bd stores: a principal whose ID isn't
+          // a valid slug (`vercel:user:u_1`) is stored under a sanitized one.
+          actor: card.actorId ?? card.actor,
           principal: card.principal,
           profile: card.profile,
         },
@@ -1438,12 +1459,29 @@ async function resolveFeedSeq(
   return entry.row.seq;
 }
 
+/** What the thread routes call out to beside the store: the grants' half of a rename, and a post's files. */
+export interface ThreadsHooks {
+  /** Turns a post's attachment IDs into its files; without one, posts carry none. */
+  attachments?: AttachmentResolver;
+  /**
+   * Called once a rename has checked its channel can move, before anything moves: judges the
+   * grants' change and writes what changes no access, and answers the step to run after the move.
+   */
+  renameGrants?: (
+    caller: Caller,
+    rename: { from: string; to: string },
+  ) => Promise<() => Promise<void>>;
+}
+
 /**
  * The threads and messages routes, as one table the backend registry spreads
  * in. Sibling groups (the event feed, tasks, watchers, sync records) land as
  * their own tables beside this one.
  */
-export function threadsRoutes(store: BoardStore): Partial<ProtocolMethods> {
+export function threadsRoutes(
+  store: BoardStore,
+  hooks: ThreadsHooks = {},
+): Partial<ProtocolMethods> {
   /** The message entry an id names, held to the caller's readability. */
   const readableEntry = async (
     identity: RouteIdentity,
@@ -1508,6 +1546,8 @@ export function threadsRoutes(store: BoardStore): Partial<ProtocolMethods> {
           client: string | null;
           noSync: boolean;
           text: string;
+          attachments?: readonly Attachment[];
+          schedule?: { id: string; n: number } | null;
         }
       | {
           kind: "reply";
@@ -1520,6 +1560,8 @@ export function threadsRoutes(store: BoardStore): Partial<ProtocolMethods> {
           client: string | null;
           noSync: boolean;
           text: string;
+          attachments?: readonly Attachment[];
+          schedule?: { id: string; n: number } | null;
         },
   ): Promise<MessageEntry> => {
     const seq = await store.nextSeq();
@@ -1537,6 +1579,8 @@ export function threadsRoutes(store: BoardStore): Partial<ProtocolMethods> {
             thread: issueId,
             client: input.client,
             noSync: input.noSync,
+            attachments: input.attachments,
+            schedule: input.schedule,
           })
         : initialMessageMeta({
             channel: input.channel,
@@ -1545,6 +1589,8 @@ export function threadsRoutes(store: BoardStore): Partial<ProtocolMethods> {
             after: input.after,
             client: input.client,
             noSync: input.noSync,
+            attachments: input.attachments,
+            schedule: input.schedule,
           });
     await addBdLabel(store, issueId, channelLabel(input.channel), input.actor);
     if (input.kind === "root") {
@@ -1729,6 +1775,7 @@ export function threadsRoutes(store: BoardStore): Partial<ProtocolMethods> {
             `${to} is a channel already`,
           );
         }
+        const finishGrants = await hooks.renameGrants?.(caller, { from, to });
         for (const row of fromRows) {
           await store.gate.run(`issue:${row.issue.id}`, async () => {
             const current = await store.rowById(row.issue.id);
@@ -1779,6 +1826,7 @@ export function threadsRoutes(store: BoardStore): Partial<ProtocolMethods> {
             actor,
           );
         }
+        await finishGrants?.();
       });
       const notify = (
         store as BoardStore & {
@@ -1936,20 +1984,6 @@ export function threadsRoutes(store: BoardStore): Partial<ProtocolMethods> {
     async threads(caller, query): Promise<ThreadsPage> {
       await store.ensureReady();
       const identity = identityOf(caller);
-      if (
-        query.by !== undefined ||
-        query.mentions !== undefined ||
-        query.text !== undefined ||
-        query.from !== undefined
-      ) {
-        throw notSupportedHere("threads by by, mentions, text, or from");
-      }
-      if (query.channel === undefined && query.re === undefined) {
-        throw notSupportedHere("threads across every channel at once");
-      }
-      if (query.channel !== undefined && query.channel.endsWith("/")) {
-        throw notSupportedHere("threads across a channel pattern");
-      }
       if (query.after !== undefined && query.before !== undefined) {
         throw badRequest(
           "before pages backward: a read takes no after with it",
@@ -1960,6 +1994,31 @@ export function threadsRoutes(store: BoardStore): Partial<ProtocolMethods> {
         THREADS_LIMIT_DEFAULT,
         THREADS_LIMIT_MAX,
       );
+      // Text, mentions, author, origin, a pattern, or every channel: the
+      // search path reads its whole scope in one bd list.
+      if (isSearchRead(query)) {
+        if (query.channel !== undefined) {
+          ensureChannel(
+            query.channel.endsWith("/")
+              ? query.channel.slice(0, -1)
+              : query.channel,
+          );
+        }
+        const target =
+          query.re === undefined
+            ? null
+            : await readableEntry(identity, query.re);
+        return searchThreads(
+          store,
+          {
+            actorId: identity.actorId,
+            handle: identity.card.handle,
+            access: identity.access,
+          },
+          query,
+          { limit, target },
+        );
+      }
 
       // The channel the read answers, and the one thread a `re` read is held to.
       let channel: string;
@@ -2170,10 +2229,23 @@ export function threadsRoutes(store: BoardStore): Partial<ProtocolMethods> {
       await store.ensureReady();
       const identity = identityOf(caller);
       ensureTextFits(input.text);
-      ensureTextPresent(input.text);
+      let files: Attachment[] = [];
       if ((input.attachments?.length ?? 0) > 0) {
-        throw noFilesHere("posts carry no files here");
+        if (hooks.attachments === undefined) {
+          throw noFilesHere("posts carry no files here");
+        }
+        files = await hooks.attachments.resolve(caller, input.attachments);
       }
+      // Empty text is a message only beside the files it carries.
+      if (files.length === 0) ensureTextPresent(input.text);
+      // A schedule's send says which schedule and which send it was.
+      const sentBy =
+        caller.origin.schedule === undefined
+          ? null
+          : {
+              id: `s${caller.origin.schedule.id}`,
+              n: caller.origin.schedule.n,
+            };
       const labelGuard = createLabels({
         namespace: store.codec.namespace,
       }).guardCallerLabels(input.labels ?? {});
@@ -2268,6 +2340,8 @@ export function threadsRoutes(store: BoardStore): Partial<ProtocolMethods> {
               client: input.id ?? null,
               noSync: input.noSync ?? false,
               text: input.text,
+              attachments: files,
+              schedule: sentBy,
             });
             const view = store.view(entry);
             if (!view.ok) {
@@ -2318,6 +2392,8 @@ export function threadsRoutes(store: BoardStore): Partial<ProtocolMethods> {
           client: input.id ?? null,
           noSync: input.noSync ?? false,
           text: input.text,
+          attachments: files,
+          schedule: sentBy,
         });
         const view = store.view(entry);
         if (!view.ok) {
@@ -2599,10 +2675,6 @@ function revisionConflictAt(revision: number): HttpError {
   );
 }
 
-function notSupportedHere(what: string): HttpError {
-  return new HttpError(501, "not_supported", `${what} isn't kept here`);
-}
-
 function noFilesHere(what: string): HttpError {
   return new HttpError(501, "no_files", `this board keeps no files: ${what}`);
 }
@@ -2617,7 +2689,18 @@ async function applyBdLabels(
   stored: readonly string[],
 ): Promise<void> {
   for (const [name, value] of set) {
-    await store.run(["label", "add", id, bdLabelOf(name, value)], actor);
+    const wanted = bdLabelOf(name, value);
+    await store.run(["label", "add", id, wanted], actor);
+    // bd keeps every `name=value` it was given: a set replaces the key's
+    // value, so the ones it held before go.
+    for (const label of stored) {
+      if (
+        label !== wanted &&
+        (label === name || label.startsWith(`${name}=`))
+      ) {
+        await store.run(["label", "remove", id, label], actor);
+      }
+    }
   }
   // bd removes a label only by its exact stored string (`name=value`, or a
   // bare `name`): removing by the caller's bare name is a silent no-op.

@@ -989,8 +989,8 @@ export function createWatcherRoutes(deps: WatcherRouteDeps): WatcherRoutes {
             wakers.delete(release);
             resolve();
           };
+          // A caller waits on this, bounded: it holds the process open.
           const timer = setTimeout(release, Math.min(cadenceMs, remaining));
-          timer.unref?.();
           wakers.add(release);
         });
       }

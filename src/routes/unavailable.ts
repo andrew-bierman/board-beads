@@ -26,6 +26,15 @@ export const BD_MIN_VERSION: BdVersion = {
 };
 export const BD_RANGE = "bd >= 1.3.4, < 2";
 
+/** The documented br (beads_rust) this backend binds on a br tracker. */
+export const BR_MIN_VERSION: BdVersion = {
+  major: 0,
+  minor: 7,
+  patch: 6,
+  raw: "",
+};
+export const BR_RANGE = "br >= 0.7.6, < 1";
+
 /** The typed 503 the protocol answers a bd environment failure with. */
 export function unavailable(message: string): HttpError {
   return new HttpError(503, "unavailable", message);

@@ -14,6 +14,7 @@ import { createEventRoutes } from "./events.ts";
 import { createBoardStore, threadsRoutes } from "./threads.ts";
 import { createWatcherRoutes } from "./watchers.ts";
 import { createSyncRoutes } from "./sync.ts";
+import { createFileRoutes, memoryBlobStore } from "./files.ts";
 import { createLabels } from "../model/labels.ts";
 import { createPersistedStore } from "../state/persisted.ts";
 
@@ -44,7 +45,7 @@ interface Mount {
   stop: () => void;
 }
 
-/** One backend process over the fixture: threads + events + watchers + sync. */
+/** One backend process over the fixture: threads + events + watchers + sync + files. */
 function mount(dir: string): Mount {
   const store = createBoardStore({ dir });
   const events = createEventRoutes({
@@ -55,7 +56,8 @@ function mount(dir: string): Mount {
   });
   events.poller.start();
   const watchers = createWatcherRoutes({ store });
-  const sync = createSyncRoutes({ store });
+  const files = createFileRoutes({ store, blob: memoryBlobStore() });
+  const sync = createSyncRoutes({ store, attachments: files.attachments });
   const backend = {
     keeps: true,
     routes: [],
@@ -63,6 +65,7 @@ function mount(dir: string): Mount {
     events: events.events,
     ...watchers.routes,
     ...sync.routes,
+    ...files.routes,
     trust: {
       grants: async () => [
         {
@@ -277,6 +280,131 @@ describe("sync record routes (real bd, mounted through board())", () => {
       ),
     ).toBeTrue();
   }, 60_000);
+
+  test("a thread receipt claims its platform thread: replies import into it, and no other thread takes it", async () => {
+    await registerSync();
+    const root = await team.post("dev", {
+      text: "conformance: written on the board",
+      noSync: true,
+    });
+    const target = "conformance:syncrun:board-root";
+    await team.syncReceipt({
+      kind: "thread",
+      message: root.id,
+      target,
+      targetKind: "thread",
+      cause: "request",
+    });
+    const reply = await team.syncImport({
+      op: "post",
+      author,
+      from: "conformance",
+      re: root.id,
+      text: "conformance: a reply from the platform",
+      noSync: true,
+      origin: {
+        channel: "conformance:syncrun",
+        thread: target,
+        subthread: null,
+        message: "r1",
+        context: null,
+      },
+    });
+    expect(reply.message).not.toBeNull();
+    const read = await team.thread(root.id);
+    expect(read.replies.map((m) => m.id)).toContain(reply.message ?? "");
+
+    const other = await team.post("dev", {
+      text: "conformance: another board thread",
+      noSync: true,
+    });
+    const taken = await errorOf(
+      team.syncReceipt({
+        kind: "thread",
+        message: other.id,
+        target,
+        targetKind: "thread",
+        cause: "request",
+      }),
+    );
+    expect(taken.status).toBe(409);
+    expect(taken.code).toBe("already_synced");
+  }, 120_000);
+
+  test("an import's link keeps the file it copied, and a links write without it lets it go", async () => {
+    await registerSync();
+    const bytes = new TextEncoder().encode("a linked message's file\n");
+    const file = await team.upload({
+      data: bytes,
+      name: "linked.txt",
+      type: "text/plain",
+    });
+    const url = "https://conformance.invalid/syncrun/linked";
+    const links = (copied: boolean) => [
+      {
+        url,
+        message: null,
+        unavailable: null,
+        snapshot: {
+          author: "Conformance",
+          text: "what it links to",
+          createdAt: null,
+          files: [
+            {
+              name: "linked.txt",
+              url: null,
+              ...(copied ? { attachment: file.id } : {}),
+            },
+          ],
+        },
+      },
+    ];
+    const origin = { thread: "conformance:syncrun:linked", message: "1" };
+    const imported = await team.syncImport({
+      op: "post",
+      author,
+      from: "conformance",
+      channel: "dev",
+      text: `see ${url}`,
+      noSync: true,
+      links: links(true),
+      origin: {
+        channel: "conformance:syncrun",
+        ...origin,
+        subthread: null,
+        context: null,
+      },
+      id: "conformance-sync-linked",
+    });
+    const id = imported.message ?? "";
+    const read = async () => (await team.thread(id)).message;
+    const first = await read();
+    // As written, key order included: bd's Dolt JSON reorders object keys.
+    expect(JSON.stringify(first.links[0]?.snapshot?.files[0]?.attachment)).toBe(
+      JSON.stringify({
+        id: file.id,
+        name: file.name,
+        type: file.type,
+        size: file.size,
+      }),
+    );
+    expect(first.attachments).toHaveLength(0);
+    const got = await team.download(file.id);
+    expect(new TextDecoder().decode(await got.arrayBuffer())).toBe(
+      new TextDecoder().decode(bytes),
+    );
+
+    await team.syncImport({
+      op: "links",
+      author,
+      from: "conformance",
+      origin,
+      links: links(false),
+    });
+    const after = await read();
+    expect(after.links[0]?.url).toBe(url);
+    expect(after.links[0]?.snapshot?.files[0]?.attachment).toBeUndefined();
+  }, 120_000);
 
   test("a link no sync here knows answers 404 message_not_found", async () => {
     const error = await errorOf(
