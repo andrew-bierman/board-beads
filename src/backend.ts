@@ -19,6 +19,7 @@ import {
   type Method,
   type ProtocolMethods,
 } from "@vercel/board";
+import { createReconciler } from "./events/reconciler.ts";
 import { createEventRoutes } from "./routes/events.ts";
 import { createInboxRoutes } from "./routes/inbox.ts";
 import { createSchemaRoutes } from "./routes/schemas.ts";
@@ -35,6 +36,16 @@ import {
 export interface BeadsBackendOptions extends BoardStoreOptions {
   /** Label and metadata namespace override, for several boards over one tracker. */
   labels?: { namespace?: string };
+  /**
+   * Who writes the tracker while the board runs. `"single"` (the default):
+   * this backend alone, so the event feed is the events journal. `"reconcile"`:
+   * others may too — direct `bd`/`br` commands, other tools, `git pull` — and
+   * the backend looks for their changes every `reconcileMs` (default 5s) and
+   * carries them into the feed (see src/events/reconciler.ts).
+   */
+  writers?: "single" | "reconcile";
+  /** How often reconcile mode looks for changes made around the backend, in ms. */
+  reconcileMs?: number;
 }
 
 /**
@@ -159,6 +170,19 @@ export function beads(options: BeadsBackendOptions): Backend {
     onTaskNews: inbox.onTaskNews,
   });
   const typing = createTypingRoutes({ store });
+  // Reconcile mode: changes made around the backend, carried into the feed.
+  const reconciler =
+    options.writers === "reconcile"
+      ? createReconciler({
+          run: (args, actor) => store.run(args, actor),
+          read: (args) =>
+            store.transport.run(args, { omitEnv: ["BD_EVENTS_JOURNAL"] }),
+          codec: store.codec,
+          poller: events.poller,
+          systemActor: store.systemActor,
+          intervalMs: options.reconcileMs,
+        })
+      : null;
   const routes = {
     ...threadsRoutes(store),
     events: events.events,
@@ -193,6 +217,7 @@ export function beads(options: BeadsBackendOptions): Backend {
       // Its timer is unref'd, so it never holds the process open; the
       // long-poll answers `poller.status === "stopped"` as an empty feed.
       events.poller.start();
+      reconciler?.start();
     },
   };
   return backend;
