@@ -884,6 +884,27 @@ export function createSyncRoutes(deps: SyncRouteDeps): SyncRoutes {
         const attached = await store.gate.run(
           `target:${boardThread}|${body.target}`,
           async () => {
+            // A platform thread is one board thread's: a target that is a
+            // thread claims it, so imports into it land here, and one
+            // another thread holds is refused rather than taken over.
+            if (body.targetKind === "thread") {
+              const owner = await threadOfExternal(body.target);
+              if (owner !== null && owner !== boardThread) {
+                throw new HttpError(
+                  409,
+                  "already_synced",
+                  `${body.target} is already synced with another thread`,
+                );
+              }
+              if (owner === null) {
+                await state.put("map", `thread:${body.target}`, {
+                  sub: "thread",
+                  externalThread: body.target,
+                  boardThread,
+                  owner: who.principalId,
+                });
+              }
+            }
             const existing = (await targetsOf(boardThread)).some(
               (row) => row.target === body.target,
             );

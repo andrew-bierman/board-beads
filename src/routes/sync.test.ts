@@ -278,6 +278,56 @@ describe("sync record routes (real bd, mounted through board())", () => {
     ).toBeTrue();
   }, 60_000);
 
+  test("a thread receipt claims its platform thread: replies import into it, and no other thread takes it", async () => {
+    await registerSync();
+    const root = await team.post("dev", {
+      text: "conformance: written on the board",
+      noSync: true,
+    });
+    const target = "conformance:syncrun:board-root";
+    await team.syncReceipt({
+      kind: "thread",
+      message: root.id,
+      target,
+      targetKind: "thread",
+      cause: "request",
+    });
+    const reply = await team.syncImport({
+      op: "post",
+      author,
+      from: "conformance",
+      re: root.id,
+      text: "conformance: a reply from the platform",
+      noSync: true,
+      origin: {
+        channel: "conformance:syncrun",
+        thread: target,
+        subthread: null,
+        message: "r1",
+        context: null,
+      },
+    });
+    expect(reply.message).not.toBeNull();
+    const read = await team.thread(root.id);
+    expect(read.replies.map((m) => m.id)).toContain(reply.message ?? "");
+
+    const other = await team.post("dev", {
+      text: "conformance: another board thread",
+      noSync: true,
+    });
+    const taken = await errorOf(
+      team.syncReceipt({
+        kind: "thread",
+        message: other.id,
+        target,
+        targetKind: "thread",
+        cause: "request",
+      }),
+    );
+    expect(taken.status).toBe(409);
+    expect(taken.code).toBe("already_synced");
+  }, 120_000);
+
   test("a link no sync here knows answers 404 message_not_found", async () => {
     const error = await errorOf(
       team.linked("https://conformance.invalid/syncrun"),
