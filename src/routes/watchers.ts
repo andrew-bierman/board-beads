@@ -606,10 +606,20 @@ export function createWatcherRoutes(deps: WatcherRouteDeps): WatcherRoutes {
    * backlog this process hasn't caught up with.
    */
   const trueHead = async (): Promise<string> => {
-    const page = await store.transport.tailEvents("0");
-    if (page.kind === "records") return page.cursor;
-    if (page.kind === "truncated") return String(Math.max(0, page.floor - 1));
-    return "0"; // a journal that has never recorded
+    let cursor = String(checkpoint ?? 0);
+    for (let pages = 0; pages < 50; pages += 1) {
+      const page = await store.transport.tailEvents(cursor);
+      if (page.kind === "truncated") {
+        cursor = String(Math.max(0, page.floor - 1));
+        continue;
+      }
+      if (page.kind === "disabled") return cursor;
+      if (page.events.length === 0 || page.cursor === cursor) {
+        return page.cursor;
+      }
+      cursor = page.cursor;
+    }
+    return cursor;
   };
 
   /** One matcher cycle, serialized: a call while one is in flight rides it. */
@@ -961,14 +971,11 @@ export function createWatcherRoutes(deps: WatcherRouteDeps): WatcherRoutes {
           .filter((one): one is MatchView => one !== null);
       };
 
-      let first = true;
       for (;;) {
         if (signal?.aborted) return { matches: [] };
-        // After the first (instant) pull, every empty pull drives one
-        // matcher cycle before it waits: a match lands when its write
-        // lands, not when the cadence next ticks.
-        if (!first) await runCycle().catch(() => undefined);
-        first = false;
+        // Drive a matcher cycle before pulling so a post that just landed
+        // matches immediately without waiting for a cadence sleep.
+        await runCycle().catch(() => undefined);
         const picked = await pull();
         if (picked.length > 0) return { matches: picked };
         const remaining = deadline - Date.now();
