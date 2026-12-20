@@ -206,6 +206,16 @@ function decodeShowRow(data: unknown): BdIssue | null {
     metadata: row.metadata,
   };
 }
+/** Inline labels carried directly on a `bd show` row, or null when absent. */
+function showRowLabels(data: unknown): string[] | null {
+  const rows = Array.isArray(data) ? data : [data];
+  if (rows.length !== 1) return null;
+  const row = asRecord(rows[0]);
+  if (!row || !Array.isArray(row.labels)) return null;
+  return row.labels.filter(
+    (entry): entry is string => typeof entry === "string",
+  );
+}
 /** Decode `bd label list <id> --json`: an array of bd label strings. */
 function decodeLabelList(data: unknown): string[] {
   if (!Array.isArray(data)) return [];
@@ -307,17 +317,22 @@ export function createMessageLoader(
     }
     const issue = decodeShowRow(shown.data);
     if (!issue) return null;
-    let bdLabels: string[] = [];
-    try {
-      const listed = await deps.transport.run([
-        "label",
-        "list",
-        issueId,
-        "--json",
-      ]);
-      bdLabels = decodeLabelList(listed.data);
-    } catch {
-      bdLabels = [];
+    const inlineLabels = showRowLabels(shown.data);
+    let bdLabels: string[];
+    if (inlineLabels !== null) {
+      bdLabels = inlineLabels;
+    } else {
+      try {
+        const listed = await deps.transport.run([
+          "label",
+          "list",
+          issueId,
+          "--json",
+        ]);
+        bdLabels = decodeLabelList(listed.data);
+      } catch {
+        bdLabels = [];
+      }
     }
     const view = issueToMessage(issue, {
       codec: deps.codec,
@@ -551,7 +566,11 @@ function movePayload(
         by,
       };
     case "task.ready":
-      return { id, thread };
+      return {
+        id,
+        thread,
+        for: entry.for !== undefined ? entry.for : (task?.for ?? null),
+      };
     case "task.claimed":
       return { id, thread, epoch, until: task?.claim?.until ?? "", by };
     case "task.renewed":
@@ -647,11 +666,59 @@ export function createMoveLedger(codec: MetadataCodec): MoveLedger {
   return {
     claim,
     observe(row: BdJournalRecord): void {
-      const move = readMove(codec, metadataAtRow(row));
+      const metadata = metadataAtRow(row);
+      const move = readMove(codec, metadata);
       if (move !== null) claim(row.issueId, move.n, row.seq);
+      const rename = readChannelRename(codec, metadata);
+      if (rename !== null) claim(row.issueId, `rename:${rename.n}`, row.seq);
     },
   };
 }
+/** A channel rename record stamped onto the backend state issue's metadata. */
+interface ChannelRenameRecord {
+  n: string;
+  from: string;
+  to: string;
+  by: MessageView["by"];
+}
+
+function readChannelRename(
+  codec: MetadataCodec,
+  metadata: unknown,
+): ChannelRenameRecord | null {
+  const blob = asRecord(metadata);
+  if (blob === null) return null;
+  const raw = asRecord(blob[`${codec.namespace}.channel_rename`]);
+  if (raw === null) return null;
+  if (
+    typeof raw.n !== "string" ||
+    raw.n === "" ||
+    typeof raw.from !== "string" ||
+    typeof raw.to !== "string"
+  ) {
+    return null;
+  }
+  const by = asRecord(raw.by);
+  if (
+    by === null ||
+    typeof by.actor !== "string" ||
+    typeof by.principal !== "string" ||
+    (by.profile !== null && typeof by.profile !== "string")
+  ) {
+    return null;
+  }
+  return {
+    n: raw.n,
+    from: raw.from,
+    to: raw.to,
+    by: {
+      actor: by.actor,
+      principal: by.principal,
+      profile: by.profile,
+    },
+  };
+}
+
 /**
  * The task events one row carries, from the write's own stamped move: each
  * event with the message as that event leaves it, and the labels before it
@@ -768,6 +835,30 @@ export function createEventTranslator(deps: TranslatorDeps): EventTranslator {
       // task events again on top of it.
       return { kind: "event", view: postedEvent(row, prior, authorFor) };
     }
+    if (row.op === "update" && deps.codec !== undefined) {
+      const rename = readChannelRename(deps.codec, metadataAtRow(row));
+      if (
+        rename !== null &&
+        (ledger === undefined ||
+          ledger.claim(row.issueId, `rename:${rename.n}`, row.seq))
+      ) {
+        const { actor } = writerOf(row, authorFor);
+        return {
+          kind: "event",
+          view: {
+            cursor: String(row.seq),
+            type: "channel.renamed",
+            createdAt: row.ts,
+            payload: {
+              from: rename.from,
+              to: rename.to,
+              by: rename.by,
+            },
+            actor,
+          } as BoardEventView,
+        };
+      }
+    }
     const view = await deps.loadMessage(row.issueId, row);
     if (view === null) {
       if (row.op === "delete" && prior !== null) {
@@ -799,6 +890,25 @@ export function createEventTranslator(deps: TranslatorDeps): EventTranslator {
       return { kind: "skip" };
     }
     holds.delete(row.issueId);
+    if (row.op === "create") {
+      // Cache the post's complete initial view (labels included) so the
+      // trailing label/metadata setup rows of the same create never synthesize
+      // a spurious `labels.changed` event after `message.posted`.
+      seen.set(row.issueId, view);
+      return { kind: "event", view: postedEvent(row, view, authorFor) };
+    }
+    if (row.op === "update" && deps.codec !== undefined) {
+      // A pre-metadata update row (the initial `addBdLabel` rows of a post or
+      // reply before its metadata blob has landed) carries no `<ns>.v` in its
+      // snapshot; its labels were already delivered on `message.posted`.
+      const rowMeta = asRecord(metadataAtRow(row));
+      if (
+        rowMeta === null ||
+        rowMeta[`${deps.codec.namespace}.v`] === undefined
+      ) {
+        return { kind: "noop" };
+      }
+    }
     // What this row says the labels were: the snapshot's own, decoded, when
     // it names them; the row before it's, when the write moved no label; the
     // issue's present, when there is nothing else to go on. A replayed walk
@@ -813,11 +923,6 @@ export function createEventTranslator(deps: TranslatorDeps): EventTranslator {
           ? view
           : { ...view, labels: deps.labels.fromBdLabels(atRow) };
     seen.set(row.issueId, labeled);
-    if (row.op === "create") {
-      // A thread that is a task posts; its task events ride the metadata
-      // write's own move, which lands in the rows right after its create.
-      return { kind: "event", view: postedEvent(row, view, authorFor) };
-    }
     if (row.op === "update") {
       const base = classifyUpdate(row, prior ?? null, labeled);
       // A task's state can move with no message-visible delta (a renewal is

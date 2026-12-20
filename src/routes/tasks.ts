@@ -64,6 +64,15 @@ import {
 import { FULL_ACCESS, parseCan } from "@vercel/board/access";
 import type { Access, Permission } from "@vercel/board/access";
 import { deriveActorSlug } from "../model/actors.ts";
+import {
+  actorParts,
+  isOrUnder,
+  isProfileName,
+  leads,
+  nameOrUnder,
+  underPrefix,
+  wroteAsAuthor,
+} from "../model/profiles.ts";
 import type { BdResult } from "../bd/transport.ts";
 import { createLabels } from "../model/labels.ts";
 import { deriveTitle } from "../model/message.ts";
@@ -97,6 +106,7 @@ import {
   readMove,
   readMv,
   TASK_LABEL,
+  type TaskAuthor,
   type TaskMove,
   type TaskMoveEntry,
   type TaskRecord,
@@ -132,8 +142,6 @@ const TASK_TEXT_MAX = 10_000;
 
 /** An actor id is `<where it's from>:<who>`; a handle is anything else. */
 const ACTOR_ID_PATTERN = /^[^\s:]+:\S+$/;
-/** The profile part of an owner's actor id: one of its own word for an agent. */
-const PROFILE_PATTERN = /^[a-z][a-z0-9-]{0,31}$/;
 
 /** The open states a plain list answers; a lapsed claim reads as ready. */
 const OPEN_STATES: readonly TaskState[] = [
@@ -183,12 +191,16 @@ interface RouteIdentity {
   expiresAt: string | null;
   card: {
     actor: string;
+    actorId?: string;
     principal: string;
     profile: string | null;
     kind: string;
     handle: string;
     name: string;
     avatar: string | null;
+    via?: { name: string; environment: string | null };
+    platform?: string;
+    person?: string;
   };
 }
 
@@ -197,6 +209,20 @@ interface TaskClaim {
   epoch: number;
   token: string;
   until: string;
+}
+
+/** A task event that can reach actor inboxes (`assigned` or `ready`). */
+export interface TaskNewsEvent {
+  kind: "assigned" | "ready";
+  thread: string;
+  channel: string;
+  /** Who the task was assigned to at the moment of the event, or null. */
+  for: string | null;
+  /** The actor whose write triggered the news. */
+  by: string;
+  at: string;
+  /** Strictly monotonic board sequence allocated via `store.nextSeq()`. */
+  seq: number;
 }
 
 export interface TaskRoutesDeps {
@@ -208,6 +234,8 @@ export interface TaskRoutesDeps {
    * the safety re-poll still bounds the wait.
    */
   poller?: Pick<EventPoller, "waitBeyond" | "head">;
+  /** Optional listener for task inbox news (`assigned` / `ready`). */
+  onTaskNews?: (event: TaskNewsEvent) => void;
 }
 
 /** The wake surface a waiting claim scan uses. */
@@ -292,12 +320,16 @@ function identityOf(caller: Caller): RouteIdentity {
         // derivation), never the raw principal id: authorship reads back
         // through this card, so `by.actor` stays a valid BEADS_ACTOR shape.
         actor: deriveActorSlug(author.actor),
+        actorId: author.actor,
         principal: author.principal,
         profile: author.profile,
         kind: actor.kind,
         handle: actor.handle,
         name: actor.name,
         avatar: actor.avatar ?? null,
+        ...(actor.via !== undefined && { via: { ...actor.via } }),
+        ...(actor.platform !== undefined && { platform: actor.platform }),
+        ...(actor.person !== undefined && { person: actor.person }),
       },
     };
   }
@@ -317,6 +349,7 @@ function identityOf(caller: Caller): RouteIdentity {
     expiresAt: null,
     card: {
       actor: actorId,
+      actorId,
       principal: actorId,
       profile: null,
       kind: "deployment",
@@ -415,8 +448,31 @@ function toIssueRow(row: TaskRow): IssueRow {
 export function createTaskRoutes(
   deps: TaskRoutesDeps,
 ): Partial<ProtocolMethods> {
-  const { store } = deps;
+  const { store, onTaskNews } = deps;
   const wake: Wake | null = deps.poller ?? null;
+
+  /** The `Author` shape for `assignedBy` / `needsBy` on task records. */
+  function authorRecordOf(identity: RouteIdentity): TaskAuthor {
+    return {
+      actor: identity.actorId,
+      principal: identity.principalId,
+      profile: identity.profile,
+    };
+  }
+
+  /**
+   * Whether `identity` may claim a task assigned to `task.for`: its owner's
+   * principal writing as that profile or a profile above it (`claude` may
+   * claim what's for `claude/812`), never the principal itself.
+   */
+  function assignedTo(task: TaskRecord, identity: RouteIdentity): boolean {
+    return (
+      task.for !== null &&
+      task.owner === identity.principalId &&
+      identity.actorId !== identity.principalId &&
+      isOrUnder(identity.actorId, task.for)
+    );
+  }
   const codec = store.codec;
   const ns = codec.namespace;
   const labels: LabelsApi = createLabels({ namespace: ns });
@@ -956,9 +1012,15 @@ export function createTaskRoutes(
     ) {
       return;
     }
-    const madeIt =
-      entry.task.owner === identity.principalId &&
-      (identity.profile === null || entry.task.by === identity.actorId);
+    const taskParts = actorParts(entry.task.by);
+    const madeIt = wroteAsAuthor(
+      {
+        actor: entry.task.by,
+        principal: entry.task.owner,
+        profile: taskParts.profile,
+      },
+      identity,
+    );
     const mayWrite =
       identity.access.can("post", channel) ||
       identity.access.can("label", channel);
@@ -992,15 +1054,8 @@ export function createTaskRoutes(
     ) {
       throw taskFinished(id, entry.task.state);
     }
-    if (entry.task.for !== null) {
-      const mine =
-        entry.task.for === identity.actorId &&
-        entry.task.owner === identity.principalId;
-      if (!mine)
-        throw conflict(
-          "task_assigned",
-          `${id} is assigned to ${entry.task.for}`,
-        );
+    if (entry.task.for !== null && !assignedTo(entry.task, identity)) {
+      throw conflict("task_assigned", `${id} is assigned to ${entry.task.for}`);
     }
     if (entry.task.state === "claimed" && !lapsed(entry, now)) {
       throw taskClaimed(id, entry.meta.claim?.until ?? null);
@@ -1253,16 +1308,21 @@ export function createTaskRoutes(
     return null;
   }
 
-  /** An assignee a task's owner may name: one of its own actor ids. */
+  /** An assignee a task's owner may name: one of its own actor ids (including nested profile paths). */
   function ownActor(
     owner: string,
     actor: string | null | undefined,
   ): string | null {
     if (actor === undefined || actor === null) return null;
+    const prefix = `${owner}+`;
+    const profile = actor.startsWith(prefix)
+      ? actor.slice(prefix.length)
+      : null;
     if (
-      actor.length > 200 ||
-      !actor.startsWith(`${owner}+`) ||
-      !PROFILE_PATTERN.test(actor.slice(owner.length + 1))
+      actor.length > 256 ||
+      profile === null ||
+      !isProfileName(profile) ||
+      profile !== profile.toLowerCase()
     ) {
       throw badRequest(
         `for: a task is assigned to one of its owner's profiles, ${JSON.stringify(owner)}+<profile>, got ${JSON.stringify(actor)}`,
@@ -1448,10 +1508,7 @@ export function createTaskRoutes(
       if (!identity.access.can("label", channel)) continue;
       if (!labelsMatch(entry.row, conditions)) continue;
       if (stateNow(entry, now) !== "ready") continue;
-      const assignedToMe =
-        entry.task.for !== null &&
-        entry.task.for === identity.actorId &&
-        entry.task.owner === identity.principalId;
+      const assignedToMe = assignedTo(entry.task, identity);
       const inPool =
         entry.task.for === null &&
         entry.task.state !== "completed" &&
@@ -1520,34 +1577,41 @@ export function createTaskRoutes(
 
       const entries = await scanTaskEntries();
       const now = Date.now();
-      const owner = query.owner;
-      const owners =
-        owner === undefined
+      const cards = identity.access.readsAll ? store.actorCards() : [];
+      const namedMatcher = (value: string): ((id: string) => boolean) => {
+        const { name, under } = nameOrUnder(value);
+        const ids = new Set<string>([name]);
+        const lower = name.toLowerCase();
+        for (const card of cards) {
+          const canonical = card.actorId ?? card.actor;
+          if (
+            canonical === name ||
+            card.actor === name ||
+            card.handle.toLowerCase() === lower
+          ) {
+            ids.add(canonical);
+            ids.add(card.actor);
+          }
+        }
+        const prefixes = under
+          ? [...ids].flatMap((id) => {
+              if (!ACTOR_ID_PATTERN.test(id)) return [];
+              const pref = underPrefix(id);
+              return pref !== null ? [pref] : [];
+            })
+          : [];
+        return (id: string) =>
+          ids.has(id) || prefixes.some((prefix) => leads(prefix, id));
+      };
+      const matchOwner =
+        query.owner === undefined ? null : namedMatcher(query.owner);
+      const matchFor = query.for === undefined ? null : namedMatcher(query.for);
+      const matchBy =
+        query.by === undefined
           ? null
-          : new Set<string>(
-              Object.values(store.state().assignments.principals).flatMap(
-                (slug) => {
-                  const card = store.authorForSlug(slug);
-                  return card !== null && card.by.actor === owner
-                    ? [card.by.principal, owner]
-                    : [owner];
-                },
-              ),
-            );
-      const forName = query.for;
-      const forActors =
-        forName === undefined
-          ? null
-          : new Set<string>(
-              Object.values(store.state().assignments.principals).flatMap(
-                (slug) => {
-                  const card = store.authorForSlug(slug);
-                  return card !== null && card.by.actor === forName
-                    ? [card.by.actor, forName]
-                    : [forName];
-                },
-              ),
-            );
+          : query.by === "me"
+            ? (id: string) => id === identity.actorId
+            : namedMatcher(query.by);
       const matched = entries
         .filter((entry) => {
           const channel = channelOf(entry.row);
@@ -1564,16 +1628,12 @@ export function createTaskRoutes(
             return false;
           }
           if (!labelsMatch(entry.row, conditions)) return false;
-          if (query.by !== undefined) {
-            const author = store.authorForSlug(entry.row.createdBy);
-            const handle = author?.view.handle ?? "";
-            if (author?.by.actor !== query.by && handle !== query.by)
-              return false;
-          }
-          if (owners !== null && !owners.has(entry.task.owner)) return false;
+          if (matchBy !== null && !matchBy(entry.task.by)) return false;
+          if (matchOwner !== null && !matchOwner(entry.task.owner))
+            return false;
           if (
-            forActors !== null &&
-            (entry.task.for === null || !forActors.has(entry.task.for))
+            matchFor !== null &&
+            (entry.task.for === null || !matchFor(entry.task.for))
           )
             return false;
           if (
@@ -1692,19 +1752,29 @@ export function createTaskRoutes(
             `${adoptId} would wait for ${needs.ids.map((id) => JSON.stringify(id)).join(", ")}: it wasn't made a task`,
           );
         }
-        if (claims && assigned !== null && assigned !== identity.actorId) {
+        if (
+          claims &&
+          assigned !== null &&
+          !(
+            identity.actorId !== identity.principalId &&
+            isOrUnder(identity.actorId, assigned)
+          )
+        ) {
           throw conflict(
             "task_assigned",
             `${adoptId} would be assigned to ${assigned}: it wasn't made a task`,
           );
         }
         const seq = await store.nextSeq();
+        const maker = authorRecordOf(identity);
         const record: TaskRecord = {
           state: "ready",
           owner: identity.principalId,
           by: identity.actorId,
           for: assigned,
+          assignedBy: maker,
           needs: needs.ids,
+          needsBy: needs.ids.length > 0 ? maker : null,
           blocked: null,
           result: null,
           reason: null,
@@ -1770,7 +1840,13 @@ export function createTaskRoutes(
                         } as TaskMoveEntry,
                       ]),
                   ...(needs.ids.length > 0
-                    ? [{ type: "task.ready", state: "ready" } as TaskMoveEntry]
+                    ? [
+                        {
+                          type: "task.ready",
+                          state: "ready",
+                          for: assigned,
+                        } as TaskMoveEntry,
+                      ]
                     : []),
                   { type: "task.claimed", state: "claimed" },
                 ],
@@ -1815,7 +1891,13 @@ export function createTaskRoutes(
                 state: needs.ids.length > 0 ? "waiting" : "ready",
               },
               ...(needs.ids.length > 0 && record.state === "ready"
-                ? [{ type: "task.ready", state: "ready" } as TaskMoveEntry]
+                ? [
+                    {
+                      type: "task.ready",
+                      state: "ready",
+                      for: assigned,
+                    } as TaskMoveEntry,
+                  ]
                 : []),
             ],
           };
@@ -1833,6 +1915,17 @@ export function createTaskRoutes(
         const entry = await taskEntryById(adoptId);
         if (entry === null)
           throw internalAt("the task just made doesn't read back");
+        if (assigned !== null && assigned !== identity.actorId) {
+          onTaskNews?.({
+            kind: "assigned",
+            thread: adoptId,
+            channel: channelOf(entry.row),
+            for: assigned,
+            by: identity.actorId,
+            at: new Date().toISOString(),
+            seq: await store.nextSeq(),
+          });
+        }
         return {
           task: viewOf(entry),
           ...(claim !== undefined ? { claim } : {}),
@@ -1880,7 +1973,14 @@ export function createTaskRoutes(
           `the task would wait for ${needs.ids.map((id) => JSON.stringify(id)).join(", ")}: nothing was made`,
         );
       }
-      if (claims && assigned !== null && assigned !== identity.actorId) {
+      if (
+        claims &&
+        assigned !== null &&
+        !(
+          identity.actorId !== identity.principalId &&
+          isOrUnder(identity.actorId, assigned)
+        )
+      ) {
         throw conflict(
           "task_assigned",
           `the task would be assigned to ${assigned}: nothing was made`,
@@ -1938,12 +2038,15 @@ export function createTaskRoutes(
             "metadata_too_large",
           );
         }
+        const maker = authorRecordOf(identity);
         const record: TaskRecord = {
           state: needs.ids.length > 0 && !needs.completed ? "waiting" : "ready",
           owner: identity.principalId,
           by: identity.actorId,
           for: assigned,
+          assignedBy: maker,
           needs: needs.ids,
+          needsBy: needs.ids.length > 0 ? maker : null,
           blocked: null,
           result: null,
           reason: null,
@@ -2003,7 +2106,11 @@ export function createTaskRoutes(
           },
         ];
         if (needs.ids.length > 0 && record.state !== "waiting") {
-          startEvents.push({ type: "task.ready", state: "ready" });
+          startEvents.push({
+            type: "task.ready",
+            state: "ready",
+            for: assigned,
+          });
         }
         if (record.state === "claimed") {
           startEvents.push({ type: "task.claimed", state: "claimed" });
@@ -2037,6 +2144,22 @@ export function createTaskRoutes(
         if (entry === null)
           throw internalAt("the task just created doesn't read back");
         const made = viewOf(entry);
+        store.notifyMessagePosted({
+          message: made,
+          actorId: identity.actorId,
+          seq,
+        });
+        if (assigned !== null && assigned !== identity.actorId) {
+          onTaskNews?.({
+            kind: "assigned",
+            thread: id,
+            channel,
+            for: assigned,
+            by: identity.actorId,
+            at: new Date().toISOString(),
+            seq: await store.nextSeq(),
+          });
+        }
         return {
           task: made,
           ...(claim !== undefined ? { claim } : {}),
@@ -2244,15 +2367,17 @@ export function createTaskRoutes(
           outsideEntries.every(
             (entry) => entry !== null && entry.task.state === "completed",
           );
+        const maker = authorRecordOf(identity);
+        const recordFor = ownActor(identity.principalId, task.for);
+        const recordNeeds = [...insideNeeds, ...outsideNeeds];
         const record: TaskRecord = {
-          state:
-            insideNeeds.length + outsideNeeds.length > 0 && !satisfied
-              ? "waiting"
-              : "ready",
+          state: recordNeeds.length > 0 && !satisfied ? "waiting" : "ready",
           owner: identity.principalId,
           by: identity.actorId,
-          for: ownActor(identity.principalId, task.for),
-          needs: [...insideNeeds, ...outsideNeeds],
+          for: recordFor,
+          assignedBy: maker,
+          needs: recordNeeds,
+          needsBy: recordNeeds.length > 0 ? maker : null,
           blocked: null,
           result: null,
           reason: null,
@@ -2279,7 +2404,13 @@ export function createTaskRoutes(
               state: record.state === "waiting" ? "waiting" : "ready",
             },
             ...(record.state === "ready" && record.needs.length > 0
-              ? [{ type: "task.ready", state: "ready" } as TaskMoveEntry]
+              ? [
+                  {
+                    type: "task.ready",
+                    state: "ready",
+                    for: recordFor,
+                  } as TaskMoveEntry,
+                ]
               : []),
           ],
         };
@@ -2317,7 +2448,26 @@ export function createTaskRoutes(
         }
         ids.push(id);
         const entry = await taskEntryById(id);
-        if (entry !== null) views.push(viewOf(entry));
+        if (entry !== null) {
+          const made = viewOf(entry);
+          views.push(made);
+          store.notifyMessagePosted({
+            message: made,
+            actorId: identity.actorId,
+            seq,
+          });
+          if (recordFor !== null && recordFor !== identity.actorId) {
+            onTaskNews?.({
+              kind: "assigned",
+              thread: id,
+              channel,
+              for: recordFor,
+              by: identity.actorId,
+              at: new Date().toISOString(),
+              seq: await store.nextSeq(),
+            });
+          }
+        }
       }
 
       if (input.id !== undefined) {
@@ -2912,7 +3062,11 @@ export function createTaskRoutes(
             },
           ];
           if (state === "ready" && entry.task.needs.length > 0) {
-            unblockEvents.push({ type: "task.ready", state: "ready" });
+            unblockEvents.push({
+              type: "task.ready",
+              state: "ready",
+              for: entry.task.for,
+            });
           }
           const move: TaskMove = {
             n: newMoveNonce(),
@@ -2935,6 +3089,17 @@ export function createTaskRoutes(
           const fresh = await taskEntryById(input.id);
           if (fresh === null)
             throw internalAt("the unblocked task doesn't read back");
+          if (state === "ready" && entry.task.needs.length > 0) {
+            onTaskNews?.({
+              kind: "ready",
+              thread: input.id,
+              channel: channelOf(fresh.row),
+              for: fresh.task.for,
+              by: identity.actorId,
+              at: new Date().toISOString(),
+              seq: await store.nextSeq(),
+            });
+          }
           return viewOf(fresh);
         },
       );
@@ -3048,13 +3213,28 @@ export function createTaskRoutes(
             ],
           };
           await updateTask(input.id, slug, {
-            [taskKey]: encodeTaskRecord({ ...entry.task, for: assigned }),
+            [taskKey]: encodeTaskRecord({
+              ...entry.task,
+              for: assigned,
+              assignedBy: authorRecordOf(identity),
+            }),
             [mvKeyOf(ns)]: move.n,
           });
           await stampMove(input.id, slug, move);
           const fresh = await taskEntryById(input.id);
           if (fresh === null)
             throw internalAt("the assigned task doesn't read back");
+          if (assigned !== null && assigned !== identity.actorId) {
+            onTaskNews?.({
+              kind: "assigned",
+              thread: input.id,
+              channel: channelOf(fresh.row),
+              for: assigned,
+              by: identity.actorId,
+              at: new Date().toISOString(),
+              seq: await store.nextSeq(),
+            });
+          }
           return viewOf(fresh);
         },
       );
@@ -3124,7 +3304,11 @@ export function createTaskRoutes(
             },
           ];
           if (state === "ready" && needs.ids.length > 0 && !blocked) {
-            needsEvents.push({ type: "task.ready", state: "ready" });
+            needsEvents.push({
+              type: "task.ready",
+              state: "ready",
+              for: entry.task.for,
+            });
           }
           const move: TaskMove = {
             n: newMoveNonce(),
@@ -3137,6 +3321,7 @@ export function createTaskRoutes(
               [taskKey]: encodeTaskRecord({
                 ...entry.task,
                 needs: needs.ids,
+                needsBy: needs.ids.length > 0 ? authorRecordOf(identity) : null,
                 state,
               }),
               [mvKeyOf(ns)]: move.n,
@@ -3147,6 +3332,17 @@ export function createTaskRoutes(
           const fresh = await taskEntryById(input.id);
           if (fresh === null)
             throw internalAt("the task whose needs changed doesn't read back");
+          if (state === "ready" && needs.ids.length > 0 && !blocked) {
+            onTaskNews?.({
+              kind: "ready",
+              thread: input.id,
+              channel: channelOf(fresh.row),
+              for: fresh.task.for,
+              by: identity.actorId,
+              at: new Date().toISOString(),
+              seq: await store.nextSeq(),
+            });
+          }
           return viewOf(fresh);
         },
       );
@@ -3306,7 +3502,7 @@ export function createTaskRoutes(
   }
 
   /** Ready what waited only for `id`, in the completing call. */
-  async function readyWaiters(id: string): Promise<void> {
+  async function readyWaiters(id: string, byActor = ""): Promise<void> {
     const entries = await scanTaskEntries();
     const waiters = entries.filter(
       (entry) =>
@@ -3324,7 +3520,14 @@ export function createTaskRoutes(
         if (!(await needsSatisfied(fresh.task.needs))) return;
         const move: TaskMove = {
           n: newMoveNonce(),
-          events: [{ type: "task.ready", state: "ready", from: "waiting" }],
+          events: [
+            {
+              type: "task.ready",
+              state: "ready",
+              from: "waiting",
+              for: fresh.task.for,
+            },
+          ],
         };
         await updateTask(
           fresh.row.id,
@@ -3337,6 +3540,15 @@ export function createTaskRoutes(
         );
         await stampMove(fresh.row.id, store.systemActor, move);
         await clearDeps(fresh.row.id, fresh.task.needs, store.systemActor);
+        onTaskNews?.({
+          kind: "ready",
+          thread: fresh.row.id,
+          channel: channelOf(fresh.row),
+          for: fresh.task.for,
+          by: byActor,
+          at: new Date().toISOString(),
+          seq: await store.nextSeq(),
+        });
       });
     }
   }

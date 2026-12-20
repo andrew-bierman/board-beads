@@ -70,7 +70,16 @@ import {
   encodeOlderCursor,
   type ThreadBoundary,
 } from "../model/cursors.ts";
-import { createLabels } from "../model/labels.ts";
+import { createLabels, isAuthorLabel } from "../model/labels.ts";
+import {
+  actorAbove,
+  actorParts,
+  isProfileName,
+  pageActors,
+  profileAbove,
+  profileShownName,
+  wroteAsAuthor,
+} from "../model/profiles.ts";
 import {
   checkReplyAfter,
   deriveTitle,
@@ -123,6 +132,8 @@ const MESSAGE_TEXT_MAX = 10_000;
 /** Protocol page sizes: what a read answers without a limit, and at most. */
 const CHANNELS_LIMIT_DEFAULT = 100;
 const CHANNELS_LIMIT_MAX = 500;
+const ACTORS_LIMIT_DEFAULT = 100;
+const ACTORS_LIMIT_MAX = 500;
 const THREADS_LIMIT_DEFAULT = 50;
 const THREADS_LIMIT_MAX = 500;
 /** At most this many label conditions one label write may check. */
@@ -165,8 +176,10 @@ interface RouteIdentity {
 }
 
 /** An actor's display card, persisted beside its slug mapping. */
-interface ActorCard {
+export interface ActorCard {
   actor: string;
+  /** The canonical actor ID, preserved when `actor` is a sanitized slug. */
+  actorId?: string;
   principal: string;
   profile: string | null;
   kind: string;
@@ -177,6 +190,8 @@ interface ActorCard {
   via?: { name: string; environment: string | null };
   /** The platform a platform user came in from, as their sync key names it. */
   platform?: string;
+  /** The board person a sync import said this platform user is. */
+  person?: string;
 }
 
 /** One bd issue row, as `bd list --json` carries it, read tolerantly. */
@@ -256,14 +271,34 @@ export interface BoardStore {
   ): { ok: true; value: MessageView } | { ok: false; code: "not_found" };
   /** The persisted state (actor map, sequence counter, capability flags). */
   state(): PersistedState;
+  /** Every persisted actor card on the board. */
+  actorCards(): ActorCard[];
   /** Decode one persisted display card, or null when it is corrupt. */
   parseCard(raw: string | null): ActorCard | null;
   /** Map a caller to its slug, persisting the assignment and its display card. */
   mapIdentity(identity: RouteIdentity): Promise<string>;
   /** The author identity a bd actor slug belongs to, or null for an unmapped one. */
   authorForSlug(slug: string | null): MessageAuthorIdentity | null;
-  /** The next message sequence: assigned in memory, persisted behind the state gate. */
+  /** Next message sequence: assigned in memory, persisted behind the state gate. */
   nextSeq(): Promise<number>;
+  /** Subscribe to channel renames (for typing/inbox synchronization). */
+  onChannelRenamed(
+    listener: (event: { from: string; to: string }) => void,
+  ): () => void;
+  /** Subscribe to new messages posted (for clearing typing and waking inboxes). */
+  onMessagePosted(
+    listener: (event: {
+      message: MessageView;
+      actorId: string;
+      seq: number;
+    }) => void,
+  ): () => void;
+  /** Emit a posted-message notification to registered in-process listeners. */
+  notifyMessagePosted(event: {
+    message: MessageView;
+    actorId: string;
+    seq: number;
+  }): void;
 }
 
 /** Narrow an unknown bd list row into what the routes read, or null. */
@@ -419,6 +454,8 @@ function ensureChannel(channel: string): string {
   return channel;
 }
 
+const SELF_ID_PATTERN = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+
 /** Who a caller is: board()'s verified identity, or this deployment's own code. */
 function identityOf(caller: Caller): RouteIdentity {
   if ("identity" in caller) {
@@ -439,14 +476,28 @@ function identityOf(caller: Caller): RouteIdentity {
         // Authorship reads back through this card, so `by.actor` stays a
         // valid BEADS_ACTOR shape whatever a hostile principal looks like.
         actor: deriveActorSlug(author.actor),
+        actorId: author.actor,
         principal: author.principal,
         profile: author.profile,
         kind: actor.kind,
         handle: actor.handle,
         name: actor.name,
         avatar: actor.avatar ?? null,
+        ...(actor.via !== undefined && { via: { ...actor.via } }),
+        ...(actor.platform !== undefined && { platform: actor.platform }),
+        ...(actor.person !== undefined && { person: actor.person }),
       },
     };
+  }
+  if (
+    caller.self !== null &&
+    !SELF_ID_PATTERN.test(caller.self) &&
+    !(caller.self === caller.self.toLowerCase() && isProfileName(caller.self))
+  ) {
+    throw badRequest(
+      `as: profiles use lowercase letters, numbers, - and _, with / between parts, got: ${caller.self}`,
+      "invalid_profile",
+    );
   }
   const actorId =
     caller.self === null ? "board:client" : `board:client:${caller.self}`;
@@ -462,6 +513,7 @@ function identityOf(caller: Caller): RouteIdentity {
     expiresAt: null,
     card: {
       actor: actorId,
+      actorId,
       principal: actorId,
       profile: null,
       kind: "deployment",
@@ -474,10 +526,7 @@ function identityOf(caller: Caller): RouteIdentity {
 
 /** Whether the author record a message carries is this caller's to change. */
 function wroteAs(by: AuthorRecord, identity: RouteIdentity): boolean {
-  return (
-    by.principal === identity.principalId &&
-    (identity.profile === null || by.actor === identity.actorId)
-  );
+  return wroteAsAuthor(by, identity);
 }
 
 /** Hold a read to the channels the caller can read: out of sight is not-found. */
@@ -532,6 +581,12 @@ export function createBoardStore(options: BoardStoreOptions): BoardStore {
     stateIssueId: null,
     repliesTo: false,
   };
+  const renameListeners = new Set<
+    (event: { from: string; to: string }) => void
+  >();
+  const postListeners = new Set<
+    (event: { message: MessageView; actorId: string; seq: number }) => void
+  >();
   let binding: BoardBinding | null = null;
   let ready: Promise<void> | null = null;
 
@@ -804,20 +859,32 @@ export function createBoardStore(options: BoardStoreOptions): BoardStore {
     return null;
   }
 
-  /** Whether `card` is who the task's record names as its maker. */
+  /** Whether `card` is who the task's record names as its maker (or above it). */
   const madeTheTask = (
     card: {
       actor: string;
+      actorId?: string;
       principal: string;
       profile: string | null;
       kind: string;
     } | null,
     record: TaskRecord,
-  ): boolean =>
-    card !== null &&
-    card.kind !== "external" &&
-    card.principal === record.owner &&
-    (card.profile === null || record.by === card.actor);
+  ): boolean => {
+    if (card === null || card.kind === "external") return false;
+    const taskParts = actorParts(record.by);
+    return wroteAsAuthor(
+      {
+        actor: record.by,
+        principal: record.owner,
+        profile: taskParts.profile,
+      },
+      {
+        actorId: card.actorId ?? card.actor,
+        principalId: card.principal,
+        profile: card.profile,
+      },
+    );
+  };
 
   /**
    * The guard proper, best-effort and never throwing: the primary write has
@@ -915,6 +982,8 @@ export function createBoardStore(options: BoardStoreOptions): BoardStore {
     }
     return {
       actor: card.actor,
+      ...(typeof card.actorId === "string" &&
+        card.actorId !== "" && { actorId: card.actorId }),
       principal: card.principal,
       profile: typeof card.profile === "string" ? card.profile : null,
       kind: typeof card.kind === "string" ? card.kind : "agent",
@@ -924,6 +993,8 @@ export function createBoardStore(options: BoardStoreOptions): BoardStore {
       ...(via !== undefined && { via }),
       ...(typeof card.platform === "string" &&
         card.platform !== "" && { platform: card.platform }),
+      ...(typeof card.person === "string" &&
+        card.person !== "" && { person: card.person }),
     };
   };
 
@@ -1033,11 +1104,97 @@ export function createBoardStore(options: BoardStoreOptions): BoardStore {
       return built;
     },
     state: () => state,
+    actorCards: (): ActorCard[] => {
+      const cards: ActorCard[] = [];
+      for (const [key, value] of Object.entries(state.assignments.principals)) {
+        if (!key.startsWith("card:")) continue;
+        const card = parseCard(value);
+        if (card !== null) cards.push(card);
+      }
+      return cards;
+    },
     parseCard,
     mapIdentity: async (identity: RouteIdentity): Promise<string> => {
+      /** Inherit avatar from nearest ancestor profile when an agent profile sends none. */
+      const avatarFromAbove = (actorId: string): string | null => {
+        for (
+          let above = actorAbove(actorId);
+          above !== null;
+          above = actorAbove(above)
+        ) {
+          const slug = state.assignments.principals[above];
+          if (slug === undefined) continue;
+          const parentCard = parseCard(cardRaw(slug));
+          if (parentCard?.avatar) return parentCard.avatar;
+        }
+        return null;
+      };
+      /** Record any unmet ancestor profiles when a nested agent profile writes. */
+      const ensureAncestors = (under: ActorCard): boolean => {
+        const canonicalId = under.actorId ?? under.actor;
+        const { profile } = actorParts(canonicalId);
+        if (
+          under.kind !== "agent" ||
+          profile === null ||
+          !under.handle.toLowerCase().endsWith(`/${profile}`)
+        ) {
+          return false;
+        }
+        let changed = false;
+        let handle = under.handle;
+        let curProfile: string | null = profile;
+        for (
+          let aboveId = actorAbove(canonicalId);
+          aboveId !== null;
+          aboveId = actorAbove(aboveId)
+        ) {
+          const lastSlash = handle.lastIndexOf("/");
+          if (lastSlash === -1) break;
+          handle = handle.slice(0, lastSlash);
+          curProfile = curProfile !== null ? profileAbove(curProfile) : null;
+          if (state.assignments.principals[aboveId] !== undefined) continue;
+          const mapped = mapPrincipal(state.assignments, aboveId, {
+            reserved: [systemActor],
+          });
+          if (!mapped.ok) continue;
+          const ancestorCard: ActorCard = {
+            actor: deriveActorSlug(aboveId),
+            actorId: aboveId,
+            principal: under.principal,
+            profile: curProfile,
+            kind: "agent",
+            handle,
+            name:
+              curProfile !== null ? profileShownName(curProfile) : under.name,
+            avatar: null,
+            ...(under.via !== undefined && { via: under.via }),
+          };
+          state.assignments = {
+            principals: {
+              ...mapped.value.assignments.principals,
+              [`card:${mapped.value.slug}`]: JSON.stringify(ancestorCard),
+            },
+          };
+          changed = true;
+        }
+        return changed;
+      };
+
+      const baseCard: ActorCard = {
+        ...identity.card,
+        actorId: identity.card.actorId ?? identity.actorId,
+      };
+      const resolvedCard: ActorCard =
+        baseCard.avatar === null && baseCard.kind === "agent"
+          ? {
+              ...baseCard,
+              avatar: avatarFromAbove(identity.actorId),
+            }
+          : baseCard;
       const existing = state.assignments.principals[identity.actorId];
-      const card = JSON.stringify(identity.card);
+      const card = JSON.stringify(resolvedCard);
       if (existing !== undefined) {
+        let dirty = false;
         if (cardRaw(existing) !== card) {
           state.assignments = {
             principals: {
@@ -1045,8 +1202,10 @@ export function createBoardStore(options: BoardStoreOptions): BoardStore {
               [`card:${existing}`]: card,
             },
           };
-          await saveState();
+          dirty = true;
         }
+        if (ensureAncestors(resolvedCard)) dirty = true;
+        if (dirty) await saveState();
         return existing;
       }
       const mapped = mapPrincipal(state.assignments, identity.actorId, {
@@ -1072,6 +1231,7 @@ export function createBoardStore(options: BoardStoreOptions): BoardStore {
           [`card:${mapped.value.slug}`]: card,
         },
       };
+      ensureAncestors(resolvedCard);
       await saveState();
       return mapped.value.slug;
     },
@@ -1092,6 +1252,7 @@ export function createBoardStore(options: BoardStoreOptions): BoardStore {
           avatar: card.avatar,
           ...(card.via !== undefined && { via: card.via }),
           ...(card.platform !== undefined && { platform: card.platform }),
+          ...(card.person !== undefined && { person: card.person }),
         },
       };
     },
@@ -1100,6 +1261,28 @@ export function createBoardStore(options: BoardStoreOptions): BoardStore {
       await saveState();
       return state.seq;
     },
+    onChannelRenamed: (listener) => {
+      renameListeners.add(listener);
+      return () => {
+        renameListeners.delete(listener);
+      };
+    },
+    onMessagePosted: (listener) => {
+      postListeners.add(listener);
+      return () => {
+        postListeners.delete(listener);
+      };
+    },
+    notifyMessagePosted: (event) => {
+      for (const listener of postListeners) listener(event);
+    },
+  };
+  (
+    store as BoardStore & {
+      _notifyChannelRenamed?: (event: { from: string; to: string }) => void;
+    }
+  )._notifyChannelRenamed = (event) => {
+    for (const listener of renameListeners) listener(event);
   };
   return store;
 }
@@ -1403,14 +1586,37 @@ export function threadsRoutes(store: BoardStore): Partial<ProtocolMethods> {
     /** Who this caller writes as, and what it may do. */
     async me(caller): Promise<Me> {
       const identity = identityOf(caller);
+      let avatar = identity.card.avatar;
+      if (avatar === null && actorAbove(identity.actorId) !== null) {
+        await store.ensureReady();
+        const byId = new Map(
+          store
+            .actorCards()
+            .map((card) => [card.actorId ?? card.actor, card] as const),
+        );
+        for (
+          let above = actorAbove(identity.actorId);
+          above !== null;
+          above = actorAbove(above)
+        ) {
+          const found = byId.get(above);
+          if (found?.avatar) {
+            avatar = found.avatar;
+            break;
+          }
+        }
+      }
       return {
         actor: identity.actorId,
         principal: identity.principalId,
         kind: identity.card.kind as Protocol["me"]["output"]["kind"],
         handle: identity.card.handle,
         name: identity.card.name,
-        avatar: identity.card.avatar,
+        avatar,
         profile: identity.profile,
+        ...(identity.card.via !== undefined && {
+          via: { ...identity.card.via },
+        }),
         expiresAt: identity.expiresAt,
         can: identity.access.summary(),
       };
@@ -1428,7 +1634,10 @@ export function threadsRoutes(store: BoardStore): Partial<ProtocolMethods> {
       for (const raw of raws) {
         if (raw === null || typeof raw !== "object" || Array.isArray(raw))
           continue;
-        const label = (raw as Record<string, unknown>).label;
+        const row = raw as Record<string, unknown>;
+        const label = row.label;
+        const count = row.count;
+        if (typeof count === "number" && count <= 0) continue;
         if (typeof label !== "string" || !label.startsWith(prefix)) continue;
         paths.push(label.slice(prefix.length));
       }
@@ -1484,21 +1693,112 @@ export function threadsRoutes(store: BoardStore): Partial<ProtocolMethods> {
       return { channel: { path: channel }, created };
     },
 
-    /** Who has written here, held to what the caller can read. */
-    async actors(caller): Promise<Protocol["actors"]["output"]> {
+    /** Move a channel and every message in it to a new path. */
+    async renameChannel(
+      caller,
+      body,
+    ): Promise<Protocol["renameChannel"]["output"]> {
+      await store.ensureReady();
+      const identity = identityOf(caller);
+      const from = ensureChannel(body.from);
+      const to = ensureChannel(body.to);
+      ensurePermission(identity.access, "manage", from);
+      ensurePermission(identity.access, "manage", to);
+      if (from === to) {
+        throw badRequest(`${from} is already its path`);
+      }
+      const actor = await store.mapIdentity(identity);
+      const ns = store.codec.namespace;
+      const fromLabel = `${ns}.channel=${from}`;
+      const toLabel = `${ns}.channel=${to}`;
+      await store.gate.run("channels:rename", async () => {
+        const fromRows = await store.rows([
+          "list",
+          "--all",
+          "--label",
+          fromLabel,
+        ]);
+        if (fromRows.length === 0) {
+          throw new HttpError(404, "channel_not_found", `no channel ${from}`);
+        }
+        const toRows = await store.rows(["list", "--all", "--label", toLabel]);
+        if (toRows.length > 0) {
+          throw new HttpError(
+            409,
+            "channel_exists",
+            `${to} is a channel already`,
+          );
+        }
+        for (const row of fromRows) {
+          await store.gate.run(`issue:${row.issue.id}`, async () => {
+            const current = await store.rowById(row.issue.id);
+            const target = current ?? row;
+            const decoded = store.codec.decode(target.issue.metadata);
+            const args = [
+              "update",
+              target.issue.id,
+              "--add-label",
+              toLabel,
+              "--remove-label",
+              fromLabel,
+            ];
+            if (decoded.ok && decoded.value.role === "message") {
+              args.push(
+                `--metadata=${JSON.stringify({ [`${ns}.channel`]: to })}`,
+              );
+            }
+            args.push("--json");
+            await store.transport.run(args, {
+              extraEnv: { BEADS_ACTOR: actor },
+              omitEnv: ["BD_EVENTS_JOURNAL"],
+            });
+          });
+        }
+        // Record the rename as one journaled update on the backend state issue
+        // so the event feed emits `channel.renamed` without touching any
+        // message's version or revision.
+        const stateId = store.state().stateIssueId;
+        if (stateId !== null) {
+          const renameRecord: JsonValue = {
+            n: newMoveNonce(),
+            from,
+            to,
+            by: {
+              actor: identity.card.actor,
+              principal: identity.principalId,
+              profile: identity.profile,
+            },
+          };
+          await store.run(
+            [
+              "update",
+              stateId,
+              `--metadata=${JSON.stringify({ [`${ns}.channel_rename`]: renameRecord })}`,
+              "--json",
+            ],
+            actor,
+          );
+        }
+      });
+      const notify = (
+        store as BoardStore & {
+          _notifyChannelRenamed?: (event: { from: string; to: string }) => void;
+        }
+      )._notifyChannelRenamed;
+      notify?.({ from, to });
+      return { channel: { path: to } };
+    },
+
+    /** Who has written here, held to what the caller can read, filtered and paged. */
+    async actors(caller, query): Promise<Protocol["actors"]["output"]> {
       await store.ensureReady();
       const identity = identityOf(caller);
       const cards: ActorCard[] = [];
       if (identity.access.readsAll) {
-        for (const [key, value] of Object.entries(
-          store.state().assignments.principals,
-        )) {
-          if (!key.startsWith("card:")) continue;
-          const card = store.parseCard(value);
-          if (card !== null) cards.push(card);
-        }
+        for (const card of store.actorCards()) cards.push(card);
       } else {
-        const seen = new Set<string>([identity.actorId]);
+        const seenSlugs = new Set<string>();
+        const seenIds = new Set<string>([identity.actorId]);
         const found = await store.rows([
           "list",
           "--has-metadata-key",
@@ -1508,30 +1808,84 @@ export function threadsRoutes(store: BoardStore): Partial<ProtocolMethods> {
           const entry = await store.entryById(row.issue.id);
           if (entry === null) continue;
           if (identity.access.readable(entry.meta.channel)) {
-            seen.add(entry.row.issue.created_by ?? "");
+            const creator = entry.row.issue.created_by ?? "";
+            if (creator !== "") seenSlugs.add(creator);
           }
         }
         for (const [key, value] of Object.entries(
           store.state().assignments.principals,
         )) {
           if (!key.startsWith("card:")) continue;
+          const slug = key.slice("card:".length);
           const card = store.parseCard(value);
-          if (card !== null && seen.has(card.actor)) cards.push(card);
+          if (card === null) continue;
+          const canonicalId = card.actorId ?? card.actor;
+          if (
+            seenSlugs.has(slug) ||
+            seenIds.has(canonicalId) ||
+            seenIds.has(card.actor)
+          ) {
+            cards.push(card);
+          }
         }
-        if (!cards.some((card) => card.actor === identity.actorId)) {
+        if (
+          !cards.some(
+            (card) => (card.actorId ?? card.actor) === identity.actorId,
+          )
+        ) {
           cards.push(identity.card);
         }
       }
-      const actors = cards
-        .map((card) => ({
-          id: card.actor,
+      // Deduplicate by canonical actor ID.
+      const byId = new Map<
+        string,
+        Protocol["actors"]["output"]["actors"][number]
+      >();
+      for (const card of cards) {
+        const id = card.actorId ?? card.actor;
+        if (byId.has(id)) continue;
+        byId.set(id, {
+          id,
           kind: card.kind as Protocol["actors"]["output"]["actors"][number]["kind"],
           handle: card.handle,
           name: card.name,
           avatar: card.avatar,
-        }))
-        .sort((a, b) => a.handle.localeCompare(b.handle));
-      return { actors, cursor: "0" };
+          ...(card.via !== undefined && { via: { ...card.via } }),
+          ...(card.platform !== undefined && { platform: card.platform }),
+          ...(card.person !== undefined && { person: card.person }),
+        });
+      }
+      // Also allow matching by sanitized slug when `query.id` names one directly.
+      const normalizedIds =
+        query.id === undefined
+          ? undefined
+          : query.id.map((wanted) => {
+              if (byId.has(wanted)) return wanted;
+              const bySlug = cards.find((card) => card.actor === wanted);
+              return bySlug !== undefined
+                ? (bySlug.actorId ?? bySlug.actor)
+                : wanted;
+            });
+      const limit = clampLimit(
+        query.limit,
+        ACTORS_LIMIT_DEFAULT,
+        ACTORS_LIMIT_MAX,
+      );
+      const paged = pageActors([...byId.values()], {
+        id: normalizedIds,
+        handle: query.handle,
+        bare: query.bare,
+        prefix: query.prefix,
+        after: query.after,
+        limit,
+      });
+      if (!paged.ok) {
+        throw badRequest(
+          `after: ${query.after ?? ""} isn't where a page of actors ended: pass a page's next`,
+          "invalid_cursor",
+        );
+      }
+      return { actors: paged.actors, cursor: "0", next: paged.next };
     },
 
     /** One channel's messages across its threads, oldest first. */
@@ -1820,9 +2174,6 @@ export function threadsRoutes(store: BoardStore): Partial<ProtocolMethods> {
       if ((input.attachments?.length ?? 0) > 0) {
         throw noFilesHere("posts carry no files here");
       }
-      if (input.sync !== undefined && input.sync.length > 0) {
-        throw notSupportedHere("a post's sync targets");
-      }
       const labelGuard = createLabels({
         namespace: store.codec.namespace,
       }).guardCallerLabels(input.labels ?? {});
@@ -1926,6 +2277,11 @@ export function threadsRoutes(store: BoardStore): Partial<ProtocolMethods> {
                 "the reply just written doesn't read back",
               );
             }
+            store.notifyMessagePosted({
+              message: view.value,
+              actorId: identity.actorId,
+              seq: entry.row.seq,
+            });
             return view.value;
           });
           return landed;
@@ -1971,6 +2327,11 @@ export function threadsRoutes(store: BoardStore): Partial<ProtocolMethods> {
             "the post just written doesn't read back",
           );
         }
+        store.notifyMessagePosted({
+          message: view.value,
+          actorId: identity.actorId,
+          seq: entry.row.seq,
+        });
         return view.value;
       };
       const message =
@@ -2163,6 +2524,17 @@ export function threadsRoutes(store: BoardStore): Partial<ProtocolMethods> {
         ensurePermission(identity.access, "label", entry.meta.channel);
         if (entry.meta.deleted)
           throw badRequest("message was deleted", "message_deleted");
+        const touchesAuthorLabel =
+          setEntries.some(([name]) => isAuthorLabel(name)) ||
+          unset.some((name) => isAuthorLabel(name));
+        if (touchesAuthorLabel) {
+          const author = authorOf(entry);
+          if (author === null || !wroteAs(author, identity)) {
+            throw forbidden(
+              "only the author can change labels under board.author.",
+            );
+          }
+        }
         const current = entryLabels(store, entry);
         for (const [name, want] of conditions) {
           const have = current[name];

@@ -62,6 +62,14 @@ import {
 import type { JsonValue } from "../model/types.ts";
 import type { BdJournalRecord } from "../bd/transport.ts";
 import { createLabels } from "../model/labels.ts";
+import {
+  actorParts,
+  leads,
+  mentionTerm,
+  mentionsIn,
+  nameOrUnder,
+  underPrefix,
+} from "../model/profiles.ts";
 import { guardBdRoutes } from "./unavailable.ts";
 
 /** How many watchers one registration may hold (the protocol's own bound). */
@@ -245,16 +253,49 @@ function tailMatches(tail: CompiledTail, event: BoardEventView): boolean {
   if (tail.re !== undefined && thread !== tail.re) return false;
   const by = (event.payload as { by?: MessageViewBy }).by ?? null;
   if (tail.by !== undefined) {
+    const { name, under } = nameOrUnder(tail.by);
     const handle = message?.author?.handle;
+    const canonical =
+      by !== null
+        ? by.profile !== null && by.principal !== ""
+          ? `${by.principal}+${by.profile}`
+          : by.principal !== ""
+            ? by.principal
+            : by.actor
+        : null;
+    const prefix = under && name.includes(":") ? underPrefix(name) : null;
     const matched =
-      (by !== null && (by.actor === tail.by || by.principal === tail.by)) ||
-      handle === tail.by;
+      (by !== null &&
+        (by.actor === name ||
+          canonical === name ||
+          (under &&
+            ((actorParts(name).profile === null && by.principal === name) ||
+              (prefix !== null &&
+                canonical !== null &&
+                leads(prefix, canonical)))))) ||
+      (handle !== undefined &&
+        (handle.toLowerCase() === name.toLowerCase() ||
+          (under &&
+            handle.toLowerCase().startsWith(`${name.toLowerCase()}/`))));
     if (!matched) return false;
   }
   if (tail.mentions !== undefined) {
     if (message === undefined) return false;
-    const needle = `@${tail.mentions.toLowerCase()}`;
-    if (!message.text.toLowerCase().includes(needle)) return false;
+    const { name, under } = nameOrUnder(tail.mentions);
+    const term = mentionTerm(name);
+    const prefix = !under
+      ? null
+      : term.includes(":")
+        ? underPrefix(term)
+        : `${term}/`;
+    if (
+      !mentionsIn(message.text, {
+        terms: [term],
+        prefixes: prefix !== null ? [prefix] : [],
+      })
+    ) {
+      return false;
+    }
   }
   if (tail.from !== undefined) {
     if (message === undefined) return false;
@@ -565,10 +606,22 @@ export function createWatcherRoutes(deps: WatcherRouteDeps): WatcherRoutes {
    * backlog this process hasn't caught up with.
    */
   const trueHead = async (): Promise<string> => {
-    const page = await store.transport.tailEvents("0");
-    if (page.kind === "records") return page.cursor;
-    if (page.kind === "truncated") return String(Math.max(0, page.floor - 1));
-    return "0"; // a journal that has never recorded
+    let cursor = String(checkpoint ?? 0);
+    for (let pages = 0; pages < 50; pages += 1) {
+      const page = await store.transport.tailEvents(cursor);
+      if (page.kind === "truncated") {
+        const next = String(Math.max(0, page.head ?? page.floor));
+        if (next === cursor) return cursor;
+        cursor = next;
+        continue;
+      }
+      if (page.kind === "disabled") return cursor;
+      if (page.events.length === 0 || page.cursor === cursor) {
+        return page.cursor;
+      }
+      cursor = page.cursor;
+    }
+    return cursor;
   };
 
   /** One matcher cycle, serialized: a call while one is in flight rides it. */
@@ -589,7 +642,7 @@ export function createWatcherRoutes(deps: WatcherRouteDeps): WatcherRoutes {
     }
     const page = await store.transport.tailEvents(String(checkpoint));
     if (page.kind === "truncated") {
-      checkpoint = Math.max(checkpoint, page.floor - 1);
+      checkpoint = Math.max(checkpoint, page.floor);
       return;
     }
     if (page.kind === "disabled") return;
@@ -920,14 +973,11 @@ export function createWatcherRoutes(deps: WatcherRouteDeps): WatcherRoutes {
           .filter((one): one is MatchView => one !== null);
       };
 
-      let first = true;
       for (;;) {
         if (signal?.aborted) return { matches: [] };
-        // After the first (instant) pull, every empty pull drives one
-        // matcher cycle before it waits: a match lands when its write
-        // lands, not when the cadence next ticks.
-        if (!first) await runCycle().catch(() => undefined);
-        first = false;
+        // Drive a matcher cycle before pulling so a post that just landed
+        // matches immediately without waiting for a cadence sleep.
+        await runCycle().catch(() => undefined);
         const picked = await pull();
         if (picked.length > 0) return { matches: picked };
         const remaining = deadline - Date.now();

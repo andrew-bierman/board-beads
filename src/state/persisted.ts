@@ -23,7 +23,14 @@ import type { BoardStore } from "../routes/threads.ts";
 import type { JsonValue } from "../model/types.ts";
 
 export type StateKind =
-  "registration" | "match" | "inbox" | "map" | "target" | "schema";
+  | "registration"
+  | "match"
+  | "inbox"
+  | "map"
+  | "target"
+  | "schema"
+  | "reader_inbox"
+  | "reader_follows";
 
 /** The bd label carrying a state document's kind: `<namespace>.state=<kind>`. */
 function stateLabel(namespace: string, kind: StateKind): string {
@@ -48,6 +55,11 @@ export interface PersistedStore {
     key: string,
     data: Record<string, JsonValue>,
   ): Promise<StateRecord>;
+  /** Create or replace many records of one kind in a single document write. */
+  putAll(
+    kind: StateKind,
+    entries: readonly { key: string; data: Record<string, JsonValue> }[],
+  ): Promise<StateRecord[]>;
   /** Read-modify-write one record, gated per kind. Missing is a typed 404; corrupt a typed 500. */
   patch(
     kind: StateKind,
@@ -169,7 +181,7 @@ function encodeStateDocument(
   };
 }
 
-/** Write one kind's document blob, size-guarded. */
+/** Write one kind's document blob, size-guarded and off the events journal. */
 async function writeStateDocument(
   store: BoardStore,
   ns: string,
@@ -185,16 +197,20 @@ async function writeStateDocument(
       `the ${kind} state has grown too large to keep (${json.length} bytes of metadata)`,
     );
   }
-  await store.run(
+  await store.transport.run(
     ["update", issueId, `--metadata=${json}`, "--json"],
-    store.systemActor,
+    {
+      extraEnv: { BEADS_ACTOR: store.systemActor },
+      omitEnv: ["BD_EVENTS_JOURNAL"],
+    },
   );
 }
 
 /**
  * Mutate one kind's document under its gate; creates the issue when absent. A
  * mutate that throws lands nothing, so a compare-and-refuse reads and writes
- * in the one gated section.
+ * in the one gated section. State issues stay off the events journal: a bare
+ * create row on internal state would pin feed reads until its hold expired.
  */
 async function mutateStateDocument(
   store: BoardStore,
@@ -216,7 +232,11 @@ async function mutateStateDocument(
       );
       return;
     }
-    const created = await store.run(
+    const withoutJournal = {
+      extraEnv: { BEADS_ACTOR: store.systemActor },
+      omitEnv: ["BD_EVENTS_JOURNAL"],
+    } as const;
+    const created = await store.transport.run(
       [
         "create",
         `--title=board-beads ${kind} state`,
@@ -224,7 +244,7 @@ async function mutateStateDocument(
         `--metadata=${JSON.stringify(encodeStateDocument(ns, kind, mutate({})))}`,
         "--json",
       ],
-      store.systemActor,
+      withoutJournal,
     );
     const row = Array.isArray(created.data) ? created.data[0] : created.data;
     const issueId =
@@ -238,9 +258,9 @@ async function mutateStateDocument(
         "bd create returned no issue id for state",
       );
     }
-    await store.run(
+    await store.transport.run(
       ["label", "add", issueId, stateLabel(ns, kind)],
-      store.systemActor,
+      withoutJournal,
     );
   });
 }
@@ -313,11 +333,50 @@ export function createPersistedStore(store: BoardStore): PersistedStore {
     put: async (kind, key, data) => {
       const saved: { record: StateRecord | null } = { record: null };
       await mutateDocument(kind, (records) => {
+        const next: Record<string, Record<string, JsonValue>> = Object.assign(
+          Object.create(null) as Record<string, Record<string, JsonValue>>,
+          records,
+        );
         const row: Record<string, JsonValue> = { ...data, key, gone: null };
+        Object.defineProperty(next, key, {
+          value: row,
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        });
         saved.record = asRecord(kind, row);
-        return { ...records, [key]: row };
+        return next;
       });
       return saved.record ?? { kind, key, data: { ...data, key } };
+    },
+
+    putAll: async (kind, entries) => {
+      if (entries.length === 0) return [];
+      const saved: { records: StateRecord[] } = { records: [] };
+      await mutateDocument(kind, (records) => {
+        const next: Record<string, Record<string, JsonValue>> = Object.assign(
+          Object.create(null) as Record<string, Record<string, JsonValue>>,
+          records,
+        );
+        const out: StateRecord[] = [];
+        for (const entry of entries) {
+          const row: Record<string, JsonValue> = {
+            ...entry.data,
+            key: entry.key,
+            gone: null,
+          };
+          Object.defineProperty(next, entry.key, {
+            value: row,
+            enumerable: true,
+            writable: true,
+            configurable: true,
+          });
+          out.push(asRecord(kind, row));
+        }
+        saved.records = out;
+        return next;
+      });
+      return saved.records;
     },
 
     patch: async (kind, key, mutate) => {

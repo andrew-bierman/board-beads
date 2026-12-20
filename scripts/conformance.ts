@@ -193,16 +193,24 @@ const run = async (): Promise<void> => {
   if (printJson) console.log(JSON.stringify(receipt, null, 2));
   console.log(`  ok: ${report.ok}`);
 
-  // Honest exit: the kept groups (core, paging, watchers, sync, tasks) must have
-  // zero failed checks. Failures inside declared-501 families are exemptions —
-  // today exactly one: schemas' pinned `reserved_schema` check cannot skip on a
-  // `no_schemas` answer, so a board that declares schemas 501 fails that single
-  // check by design. Everything else failing exits nonzero.
+  // Honest exit: every kept group (core, paging, watchers, sync, tasks,
+  // schemas, typing, inbox) must have zero failed checks, and declared-501
+  // groups (search, schedules, grants, attachments) must skip cleanly with
+  // zero failures (`report.ok === true`).
   const groups = summaryOf(report) as unknown as Record<
     string,
     { passed?: number; failed?: number; skipped?: number }
   >;
-  const kept = ["core", "paging", "watchers", "sync", "tasks"];
+  const kept = [
+    "core",
+    "paging",
+    "watchers",
+    "sync",
+    "tasks",
+    "schemas",
+    "typing",
+    "inbox",
+  ];
   const failedOutsideKept = Object.entries(groups)
     .filter(([group]) => !kept.includes(group))
     .filter(([, gi]) => (gi.failed ?? 0) > 0)
@@ -211,16 +219,8 @@ const run = async (): Promise<void> => {
     (sum, group) => sum + (groups[group]?.failed ?? 0),
     0,
   );
-  const exempt =
-    failedOutsideKept.length === 1 &&
-    failedOutsideKept[0]!.startsWith("schemas:");
   process.exitCode =
-    keptFailures === 0 && (exempt || failedOutsideKept.length === 0) ? 0 : 1;
-  if (process.exitCode === 0 && !report.ok) {
-    console.log(
-      `  gate: pass — kept groups clean; declared exemptions: ${failedOutsideKept.join(", ") || "none"}`,
-    );
-  }
+    keptFailures === 0 && failedOutsideKept.length === 0 ? 0 : 1;
 };
 
 run().catch((error: unknown) => {

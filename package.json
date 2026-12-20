@@ -43,7 +43,7 @@
     "fmt:check": "bun fmt --check"
   },
   "dependencies": {
-    "@vercel/board": "^0.53.0"
+    "@vercel/board": "^0.87.1"
   },
   "devDependencies": {
     "@types/bun": "^1.4.4",

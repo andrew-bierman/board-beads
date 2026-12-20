@@ -480,7 +480,7 @@ describe("threads and messages routes (real bd, mounted through board())", () =>
   }, 180_000);
 
   test("actors list the caller after it writes", async () => {
-    const actors = await team.actors();
+    const { actors } = await team.actors();
     // The kit knows actors by id; the handle's own id is among them.
     const ids = actors.map((a) => a.id);
     expect(ids).toContain("board:client");

@@ -38,9 +38,9 @@ import { randomUUID } from "node:crypto";
 import {
   HttpError,
   type Caller,
-  type InboxEntry,
   type Protocol,
   type ProtocolMethods,
+  type SourceEvent,
 } from "@vercel/board";
 import {
   createPersistedStore,
@@ -51,7 +51,8 @@ import {
 } from "../state/persisted.ts";
 import type { BoardStore } from "./threads.ts";
 import { deriveTitle } from "../model/message.ts";
-import { createLabels } from "../model/labels.ts";
+import { createLabels, isAuthorLabel } from "../model/labels.ts";
+import { wroteAsAuthor } from "../model/profiles.ts";
 import {
   applyDelete,
   applyEdit,
@@ -108,6 +109,7 @@ interface PlatformUser {
   name: string;
   avatar: string | null;
   isBot: boolean;
+  person?: string;
 }
 
 // ---------------------------------------------------------------------------
@@ -265,14 +267,19 @@ export function createSyncRoutes(deps: SyncRouteDeps): SyncRoutes {
     }
   };
 
-  /** One metadata (+ optional text) update on a message issue. */
+  /** One metadata (+ optional text / seq) update on a message issue. */
   const writeIssue = async (
     id: string,
     meta: MessageMeta,
     actor: string,
     text?: string,
+    seq?: number,
   ): Promise<void> => {
-    const blob = await encodeFor(meta);
+    const encoded = await encodeFor(meta);
+    const blob: Record<string, JsonValue> =
+      seq === undefined
+        ? encoded
+        : { ...encoded, [`${store.codec.namespace}.seq`]: seq };
     const args = ["update", id, `--metadata=${JSON.stringify(blob)}`, "--json"];
     if (text !== undefined) args.splice(2, 0, `--description=${text}`);
     await store.run(args, actor);
@@ -360,23 +367,25 @@ export function createSyncRoutes(deps: SyncRouteDeps): SyncRoutes {
     who: RouteCaller,
     user: PlatformUser,
     from: string | null,
+    onlyIfUnknown = false,
   ): Promise<string> => {
     const actorId = `${who.principalId}${authorActorId(user, from)}`;
+    if (onlyIfUnknown) {
+      const existing = store.state().assignments.principals[actorId];
+      if (existing !== undefined) return existing;
+    }
     const card = {
       actor: actorId,
+      actorId,
       principal: who.principalId,
       profile: user.id,
       kind: "external",
       handle: user.handle,
       name: user.name,
       avatar: user.avatar,
-    };
-    // The card persists whole, via record included: the importer's word for
-    // this platform user, and the platform it speaks for.
-    const withVia = {
-      ...card,
       via: { name: who.card.handle, environment: null },
-      platform: from,
+      ...(from !== null && from !== "" && { platform: from }),
+      ...(user.person !== undefined && { person: user.person }),
     };
     return store.mapIdentity({
       actorId,
@@ -384,7 +393,7 @@ export function createSyncRoutes(deps: SyncRouteDeps): SyncRoutes {
       profile: user.id,
       access: who.access,
       expiresAt: null,
-      card: withVia as typeof card,
+      card,
     });
   };
 
@@ -473,6 +482,9 @@ export function createSyncRoutes(deps: SyncRouteDeps): SyncRoutes {
         name: body.author.name,
         avatar: body.author.avatar ?? null,
         isBot: body.author.isBot,
+        ...(body.author.person !== undefined && {
+          person: body.author.person,
+        }),
       };
       const from = body.from ?? null;
 
@@ -560,11 +572,12 @@ export function createSyncRoutes(deps: SyncRouteDeps): SyncRoutes {
             );
           }
           const authorSlug = await mapPlatformUser(who, author, from);
-          for (const user of mentioned) await mapPlatformUser(who, user, from);
-          const id = await store.gate.run(
+          for (const user of mentioned)
+            await mapPlatformUser(who, user, from, true);
+          const created = await store.gate.run(
             `sync:${from}:${origin.thread}`,
             async () => {
-              await store.nextSeq();
+              const seq = await store.nextSeq();
               const issueId = await createIssue({
                 title: deriveTitle(text),
                 text,
@@ -593,7 +606,7 @@ export function createSyncRoutes(deps: SyncRouteDeps): SyncRoutes {
                   authorSlug,
                 );
               }
-              await writeIssue(issueId, meta, authorSlug);
+              await writeIssue(issueId, meta, authorSlug, undefined, seq);
               if (origin.message !== null) {
                 await state.put(
                   "map",
@@ -608,10 +621,21 @@ export function createSyncRoutes(deps: SyncRouteDeps): SyncRoutes {
                   },
                 );
               }
-              return issueId;
+              return { id: issueId, seq };
             },
           );
-          return { message: id };
+          const importedEntry = await entryOf(created.id);
+          if (importedEntry !== null) {
+            const importedView = store.view(importedEntry);
+            if (importedView.ok) {
+              store.notifyMessagePosted({
+                message: importedView.value,
+                actorId: `${who.principalId}${authorActorId(author, from)}`,
+                seq: created.seq,
+              });
+            }
+          }
+          return { message: created.id };
         }
 
         // A root: its platform thread must be no board thread's yet.
@@ -629,8 +653,9 @@ export function createSyncRoutes(deps: SyncRouteDeps): SyncRoutes {
           );
         }
         const authorSlug = await mapPlatformUser(who, author, from);
-        for (const user of mentioned) await mapPlatformUser(who, user, from);
-        const id = await store.gate.run(
+        for (const user of mentioned)
+          await mapPlatformUser(who, user, from, true);
+        const created = await store.gate.run(
           `sync:${from}:${origin.thread}`,
           async () => {
             const again = await threadOfExternal(origin.thread);
@@ -641,7 +666,7 @@ export function createSyncRoutes(deps: SyncRouteDeps): SyncRoutes {
                 `${origin.thread} is already synced with another thread`,
               );
             }
-            await store.nextSeq();
+            const seq = await store.nextSeq();
             const issueId = await createIssue({
               title: deriveTitle(text),
               text,
@@ -672,7 +697,7 @@ export function createSyncRoutes(deps: SyncRouteDeps): SyncRoutes {
                 authorSlug,
               );
             }
-            await writeIssue(issueId, meta, authorSlug);
+            await writeIssue(issueId, meta, authorSlug, undefined, seq);
             await state.put("map", `thread:${origin.thread}`, {
               sub: "thread",
               externalThread: origin.thread,
@@ -693,20 +718,24 @@ export function createSyncRoutes(deps: SyncRouteDeps): SyncRoutes {
                 },
               );
             }
-            return issueId;
+            return { id: issueId, seq };
           },
         );
-        return { message: id };
+        const importedEntry = await entryOf(created.id);
+        if (importedEntry !== null) {
+          const importedView = store.view(importedEntry);
+          if (importedView.ok) {
+            store.notifyMessagePosted({
+              message: importedView.value,
+              actorId: `${who.principalId}${authorActorId(author, from)}`,
+              seq: created.seq,
+            });
+          }
+        }
+        return { message: created.id };
       }
 
       // edit / delete / react / labels / links: find the message from its origin.
-      if (body.op === "links") {
-        throw new HttpError(
-          501,
-          "not_supported",
-          "this board keeps no link snapshots",
-        );
-      }
       const targetId = await resolveChanged(who, body, from);
       const entry = await entryOf(targetId);
       if (entry === null) {
@@ -719,8 +748,26 @@ export function createSyncRoutes(deps: SyncRouteDeps): SyncRoutes {
       if (!who.access.can("post", entry.meta.channel)) {
         throw forbidden(`this token can't post in ${entry.meta.channel}`);
       }
-      // The change is the import author's own write, so it lands as theirs.
-      const authorSlug = entry.row.issue.created_by ?? store.systemActor;
+      // Update the platform user's persisted actor card on every op so
+      // `person` stays current (and clears when omitted).
+      const authorSlug = await mapPlatformUser(who, author, from);
+
+      if (body.op === "links") {
+        // This board keeps no file attachments, so a link carrying a copied
+        // file attachment is refused as `no_files`; otherwise record the
+        // author update and answer cleanly.
+        const hasAttachment = body.links.some((link) =>
+          link.snapshot?.files.some((file) => file.attachment !== undefined),
+        );
+        if (hasAttachment) {
+          throw new HttpError(
+            501,
+            "no_files",
+            "this board keeps no files for link snapshots",
+          );
+        }
+        return { message: targetId };
+      }
 
       if (body.op === "edit") {
         const fence = checkRevisionFence(entry.meta, body.revision);
@@ -732,7 +779,7 @@ export function createSyncRoutes(deps: SyncRouteDeps): SyncRoutes {
         );
         if (text.length > MESSAGE_TEXT_MAX) throw textTooLong();
         for (const user of body.mentioned ?? [])
-          await mapPlatformUser(who, user, from);
+          await mapPlatformUser(who, user, from, true);
         await store.gate.run(`issue:${targetId}`, async () => {
           await writeIssue(
             targetId,
@@ -780,22 +827,45 @@ export function createSyncRoutes(deps: SyncRouteDeps): SyncRoutes {
       }
 
       // labels
+      const setEntries = Object.entries(body.set ?? {});
+      const unsetNames = body.unset ?? [];
+      const touchedNames = [...setEntries.map(([name]) => name), ...unsetNames];
+      for (const name of touchedNames) {
+        const guard = labels.guardCallerLabel(name);
+        if (guard !== null) {
+          throw badRequest(
+            `${JSON.stringify(name)} isn't a label this board can store`,
+            guard.code,
+          );
+        }
+      }
+      if (touchedNames.some((name) => isAuthorLabel(name))) {
+        const messageAuthor = store.authorForSlug(
+          entry.row.issue.created_by ?? null,
+        );
+        const importingActor = {
+          actorId: `${who.principalId}${authorActorId(author, from)}`,
+          principalId: who.principalId,
+          profile: author.id,
+        };
+        if (
+          messageAuthor === null ||
+          !wroteAsAuthor(messageAuthor.by, importingActor)
+        ) {
+          throw forbidden(
+            "labels under board.author. belong to the message's author",
+          );
+        }
+      }
       await store.gate.run(`issue:${targetId}`, async () => {
-        for (const [name, value] of Object.entries(body.set ?? {})) {
-          const guard = labels.guardCallerLabel(name);
-          if (guard !== null) {
-            throw badRequest(
-              `${JSON.stringify(name)} isn't a label this board can store`,
-              guard.code,
-            );
-          }
+        for (const [name, value] of setEntries) {
           await addLabel(
             targetId,
             value === "" ? name : `${name}=${value}`,
             authorSlug,
           );
         }
-        for (const name of body.unset ?? [])
+        for (const name of unsetNames)
           await removeLabel(targetId, name, authorSlug);
         await writeIssue(targetId, applyLabelsChanged(entry.meta), authorSlug);
       });
@@ -1225,7 +1295,7 @@ export function createSyncRoutes(deps: SyncRouteDeps): SyncRoutes {
           channel: typeof row.data.thread === "string" ? row.data.thread : "",
           createdAt: "",
           sync: typeof row.data.inbox === "string" ? row.data.inbox : "",
-          event: row.data.event as InboxEntry["event"],
+          event: row.data.event as SourceEvent["event"],
           raw:
             typeof row.data.rawText === "string"
               ? (JSON.parse(row.data.rawText) as JsonValue)

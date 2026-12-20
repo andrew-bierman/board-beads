@@ -6,11 +6,23 @@ import type {
 } from "./types.ts";
 
 /**
- * Board's own reserved label prefix. A caller may never set it — that prefix is how
- * the board itself marks tasks and the like. Fixed, not parameterized: it is Board's
- * rule, not ours.
+ * Board's own reserved label prefix. Keys under `AUTHOR_LABEL_PREFIX`
+ * (`board.author.`) are a message's author's; every other `board.*` key is
+ * reserved for the board itself (such as `board.task`). Fixed, not
+ * parameterized: it is Board's rule, not ours.
  */
 export const RESERVED_LABEL_PREFIX = "board.";
+
+/**
+ * Author-owned label prefix: a post sets them, and a label write sets or
+ * unsets them only as whoever may edit the message.
+ */
+export const AUTHOR_LABEL_PREFIX = "board.author.";
+
+/** Whether a label key is author-owned (`board.author.*`). */
+export function isAuthorLabel(name: string): boolean {
+  return name.startsWith(AUTHOR_LABEL_PREFIX);
+}
 
 /**
  * The bd-label encoding: `name=value`, split on the first `=`. Bijective for any value
@@ -24,7 +36,7 @@ export function createLabels(options?: { namespace?: string }): LabelsApi {
   const isOwnLabel = (name: string): boolean => name.startsWith(ownPrefix);
 
   const guardCallerLabel = (name: string): LabelRefusal | null => {
-    if (name.startsWith(RESERVED_LABEL_PREFIX)) {
+    if (name.startsWith(RESERVED_LABEL_PREFIX) && !isAuthorLabel(name)) {
       return { code: "reserved_label", label: name };
     }
     if (isOwnLabel(name)) {

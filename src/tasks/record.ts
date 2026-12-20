@@ -44,6 +44,13 @@ const TASK_STATES: readonly TaskState[] = [
 /** The open states an edit of the root can hold, and a delete can cancel. */
 const HOLDABLE_STATES: readonly TaskState[] = ["waiting", "ready", "claimed"];
 
+/** Who set a task's assignee or prerequisites, matching Board's `Author` shape. */
+export interface TaskAuthor {
+  actor: string;
+  principal: string;
+  profile: string | null;
+}
+
 /**
  * The task record, in its logical shape, as `<ns>.task` in the metadata blob.
  * `seq` is the backend sequence the root was created at, for stable ordering.
@@ -56,8 +63,12 @@ export interface TaskRecord {
   by: string;
   /** The one actor that claims it, or null. */
   for: string | null;
+  /** Who set `for` to what it is now (null included), or null if unknown. */
+  assignedBy?: TaskAuthor | null;
   /** The tasks it waits for, by their root ids. */
   needs: string[];
+  /** Who set `needs`, or null when empty or unknown. */
+  needsBy?: TaskAuthor | null;
   blocked: { kind: string | null; reason: string } | null;
   result: string | null;
   reason: string | null;
@@ -91,6 +102,25 @@ function isBlocked(value: unknown): value is TaskRecord["blocked"] {
     return false;
   }
   return true;
+}
+
+function decodeTaskAuthor(raw: unknown): TaskAuthor | null | undefined {
+  if (raw === undefined) return undefined;
+  if (raw === null) return null;
+  const record = asRecord(raw);
+  if (record === null) return undefined;
+  if (
+    typeof record.actor !== "string" ||
+    typeof record.principal !== "string" ||
+    (record.profile !== null && typeof record.profile !== "string")
+  ) {
+    return undefined;
+  }
+  return {
+    actor: record.actor,
+    principal: record.principal,
+    profile: record.profile,
+  };
 }
 
 /** Decode the `<ns>.task` record, tolerantly: every failure is a reason. */
@@ -131,6 +161,8 @@ export function decodeTaskRecord(
   ) {
     return { ok: false };
   }
+  const assignedBy = decodeTaskAuthor(record.assignedBy);
+  const needsBy = decodeTaskAuthor(record.needsBy);
   return {
     ok: true,
     value: {
@@ -138,7 +170,9 @@ export function decodeTaskRecord(
       owner: record.owner,
       by: record.by,
       for: (record.for ?? null) as string | null,
+      assignedBy: assignedBy ?? null,
       needs: (record.needs as string[]).slice(),
+      needsBy: needsBy ?? null,
       blocked: (record.blocked ?? null) as TaskRecord["blocked"],
       result: (record.result ?? null) as string | null,
       reason: (record.reason ?? null) as string | null,
@@ -157,7 +191,23 @@ export function encodeTaskRecord(record: TaskRecord): JsonValue {
     owner: record.owner,
     by: record.by,
     for: record.for,
+    assignedBy:
+      record.assignedBy === undefined || record.assignedBy === null
+        ? null
+        : {
+            actor: record.assignedBy.actor,
+            principal: record.assignedBy.principal,
+            profile: record.assignedBy.profile,
+          },
     needs: [...record.needs],
+    needsBy:
+      record.needsBy === undefined || record.needsBy === null
+        ? null
+        : {
+            actor: record.needsBy.actor,
+            principal: record.needsBy.principal,
+            profile: record.needsBy.profile,
+          },
     blocked: record.blocked,
     result: record.result,
     reason: record.reason,
@@ -196,7 +246,17 @@ export function projectTaskView(
     owner: record.owner,
     by: record.by,
     for: record.for,
+    assignedBy:
+      record.assignedBy === undefined || record.assignedBy === null
+        ? null
+        : { ...record.assignedBy },
     needs: [...record.needs],
+    needsBy:
+      record.needs.length > 0 &&
+      record.needsBy !== undefined &&
+      record.needsBy !== null
+        ? { ...record.needsBy }
+        : null,
     epoch: claim?.epoch ?? meta.epoch,
     claim:
       claim === null ? null : { actor: claimActor ?? "", until: claim.until },
@@ -260,6 +320,8 @@ export interface TaskMoveEntry {
   state: TaskState;
   /** The state the task wore before the write, when it moved. */
   from?: TaskState;
+  /** Who the task was assigned to at `task.ready` time, or null for anyone. */
+  for?: string | null;
 }
 
 /** A write's stamped move: a fresh nonce, and the events it carried. */
@@ -315,6 +377,9 @@ export function readMove(
       type: one.type as TaskEventType,
       state: one.state,
       ...(isState(one.from) ? { from: one.from } : {}),
+      ...(one.for === null || typeof one.for === "string"
+        ? { for: one.for }
+        : {}),
     });
   }
   if (events.length === 0) return null;
@@ -335,6 +400,7 @@ export function movePatch(
     type: entry.type,
     state: entry.state,
     ...(entry.from !== undefined ? { from: entry.from } : {}),
+    ...(entry.for !== undefined ? { for: entry.for } : {}),
   }));
   return { [moveKeyOf(codec.namespace)]: { n: move.n, events } };
 }
