@@ -37,9 +37,9 @@ Every Board protocol group is served. Managed syncs (`createSync`, `syncs`, `rem
 
 ## Non-goals
 
-- **A `board-beads` CLI:** `board-beads` stays a library. Operators and umbrella tools compose Vercel Board's `vb` CLI and `bd` directly (decided in [#15](https://github.com/andrew-bierman/board-beads/issues/15)).
+- **A general-purpose `board-beads` CLI:** `board-beads` stays a library. The one command it ships is `board-beads sync`, a thin wrapper over `bridge()` ([#26](https://github.com/andrew-bierman/board-beads/issues/26)); operators and umbrella tools otherwise compose Vercel Board's `vb` CLI and `bd` directly (decided in [#15](https://github.com/andrew-bierman/board-beads/issues/15)).
 - **Direct Dolt or SQLite writes bypassing `bd`:** all mutations go through `bd` so beads' write invariants and events journal remain authoritative.
-- **Platform sync adapters:** Slack, GitHub, and Linear adapters live outside the storage backend; `board-beads` implements Board's platform-less sync and inbox record routes only.
+- **Platform sync adapters:** Slack, GitHub, and Linear adapters live outside the storage backend; `board-beads` implements Board's platform-less sync and inbox record routes, and bridges to another board over them, but ships no platform adapter.
 - **Viewer UI or multi-tenant hosting:** `board-beads` is a storage backend for self-hosted `board()` deployments.
 - **Mocked test suites:** tests and conformance suites stay on real disposable `bd` trackers.
 

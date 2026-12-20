@@ -347,6 +347,18 @@ export function createMessageLoader(
     return view.value;
   };
 }
+/**
+ * The sync key a change came from, or null for one made on the board. A sync
+ * elsewhere writes as a profile of its platform user (`slack-eu:user:U0456`),
+ * and a profile written on the board never holds a colon, so the writer says
+ * which it was. A message's own key says only where the message started.
+ */
+export function changeSource(by: MessageView["by"]): string | null {
+  const profile = by.profile;
+  if (profile === null || profile === undefined) return null;
+  const colon = profile.indexOf(":");
+  return colon > 0 ? profile.slice(0, colon) : null;
+}
 /** The event's writer fields: the payload `by`, and the `actor` card. */
 function writerOf(
   row: BdJournalRecord,
@@ -409,7 +421,7 @@ function editedEvent(
       thread: view.thread,
       text: view.text,
       by,
-      from: view.from,
+      from: changeSource(by),
     },
     message: view,
     actor,
@@ -419,7 +431,6 @@ function deletedEvent(
   row: BdJournalRecord,
   id: string,
   thread: string,
-  from: string | null,
   authorFor: AuthorLookup,
   view: MessageView | undefined,
 ): BoardEventView {
@@ -428,7 +439,7 @@ function deletedEvent(
     cursor: String(row.seq),
     type: "message.deleted",
     createdAt: row.ts,
-    payload: { id, thread, by, from },
+    payload: { id, thread, by, from: changeSource(by) },
     message: view,
     actor,
   };
@@ -445,7 +456,13 @@ function reactionEvent(
     cursor: String(row.seq),
     type: added ? "reaction.added" : "reaction.removed",
     createdAt: row.ts,
-    payload: { id: view.id, thread: view.thread, emoji, by, from: view.from },
+    payload: {
+      id: view.id,
+      thread: view.thread,
+      emoji,
+      by,
+      from: changeSource(by),
+    },
     message: view,
     actor,
   };
@@ -878,14 +895,7 @@ export function createEventTranslator(deps: TranslatorDeps): EventTranslator {
         holds.delete(row.issueId);
         return {
           kind: "event",
-          view: deletedEvent(
-            row,
-            prior.id,
-            prior.thread,
-            prior.from,
-            authorFor,
-            undefined,
-          ),
+          view: deletedEvent(row, prior.id, prior.thread, authorFor, undefined),
         };
       }
       const heldAt = holds.get(row.issueId);
@@ -961,28 +971,14 @@ export function createEventTranslator(deps: TranslatorDeps): EventTranslator {
       return view.deleted
         ? {
             kind: "event",
-            view: deletedEvent(
-              row,
-              view.id,
-              view.thread,
-              view.from,
-              authorFor,
-              view,
-            ),
+            view: deletedEvent(row, view.id, view.thread, authorFor, view),
           }
         : { kind: "noop" };
     }
     if (row.op === "delete") {
       return {
         kind: "event",
-        view: deletedEvent(
-          row,
-          view.id,
-          view.thread,
-          view.from,
-          authorFor,
-          view,
-        ),
+        view: deletedEvent(row, view.id, view.thread, authorFor, view),
       };
     }
     // dep_add / dep_remove / comment: the rows fan out as wake signals;
@@ -1001,14 +997,7 @@ export function createEventTranslator(deps: TranslatorDeps): EventTranslator {
       if (view.deleted) {
         return {
           kind: "event",
-          view: deletedEvent(
-            row,
-            view.id,
-            view.thread,
-            view.from,
-            authorFor,
-            view,
-          ),
+          view: deletedEvent(row, view.id, view.thread, authorFor, view),
         };
       }
       // A post that landed out of band (another replica's, pulled with
@@ -1024,14 +1013,7 @@ export function createEventTranslator(deps: TranslatorDeps): EventTranslator {
     if (!prior.deleted && view.deleted) {
       return {
         kind: "event",
-        view: deletedEvent(
-          row,
-          view.id,
-          view.thread,
-          view.from,
-          authorFor,
-          view,
-        ),
+        view: deletedEvent(row, view.id, view.thread, authorFor, view),
       };
     }
     if (view.text !== prior.text || view.revision > prior.revision) {

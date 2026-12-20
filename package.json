@@ -30,6 +30,9 @@
     },
     "./package.json": "./package.json"
   },
+  "bin": {
+    "board-beads": "./dist/bridge/cli.js"
+  },
   "files": [
     "dist",
     "README.md",

@@ -5,3 +5,18 @@ export {
   fsBlobStore,
   memoryBlobStore,
 } from "./routes/files.ts";
+export {
+  type Bridge,
+  type BridgeFailure,
+  type BridgeOptions,
+  type BridgeReport,
+  type BridgeSide,
+  type Tally,
+  bridge,
+} from "./bridge/bridge.ts";
+export {
+  type BridgeState,
+  fileState,
+  memoryState,
+} from "./bridge/state.ts";
+export { boardAt } from "./bridge/connect.ts";

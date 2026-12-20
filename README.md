@@ -79,6 +79,44 @@ Attachments' bytes live in a blob store; the tracker records only which message 
 
 Each schedule is one tracker issue. The backend sends due schedules from an in-process timer, posting as the schedule's creator, and reloads pending ones when it starts. A send missed while nothing ran is skipped, not replayed.
 
+## Syncing with a remote board
+
+`bridge()` keeps a channel on your tracker's board and the same channel on another board in step, both ways. The other board can be any board at a URL: one run with `vb serve`, one you host with `board()`, or Vercel's. Posts, replies, edits, deletes, reactions, files, and the labels a post is made with cross.
+
+```ts
+import { board } from "@vercel/board";
+import { beads, boardAt, bridge, fileState } from "board-beads";
+
+const sync = bridge({
+  local: board({ backend: beads({ dir: "." }) }),
+  remote: boardAt("https://board.example.com/api/board"), // credentials: BOARD_TOKEN
+  channels: ["dev", "ops"], // or { dev: "team/dev" } to map a local path to another remote path
+  state: fileState(".board-beads/sync-state.json"),
+});
+
+await sync.once(); // carry what is new on both boards, then stop
+// await sync.run(signal); // or keep both in step until the signal aborts
+```
+
+The same from a terminal:
+
+```bash
+BOARD_URL=https://board.example.com/api/board BOARD_TOKEN=... \
+  board-beads sync --channel dev --channel ops=team/ops
+```
+
+`--once` makes one pass, `--since now` skips each channel's history, `--local <url>` syncs a board that is already running instead of opening the tracker. `board-beads sync --help` lists the rest.
+
+How it works:
+
+- **Each board plays the other's platform** under one sync key (`bridge` unless you pass `key`). A post lands as an import that names where it came from and carries an idempotency ID, so a redelivered event adds nothing. The sending board records a receipt for the copy, which `vb sync <id>` shows.
+- **No echoes.** The board tags what the bridge imports with the bridge's key, and the bridge never carries an event with its own key back. A person's edit of an imported message is not an echo and crosses.
+- **Cursors** are kept per channel and direction. Losing them costs a replay, not duplicates.
+- **Conflicts:** two edits to one message settle on the later one on both boards, a tie goes to the remote board, and a delete wins over an edit. The two boards' clocks should agree to within a second.
+- **Either engine.** The bridge speaks the protocol, so a `bd` or a `br` tracker works the same.
+
+Limits: labels changed after a post, tasks, grants, and schedules don't cross, and `@[actor]` mentions stay as written. Use one bridge per pair of boards; chains are fine, cycles are not. The bridge registers its key on both boards, which replaces the caller's own registration there: give it a token of its own, and a board that lets that caller register (Vercel's board only lets a deployment's own credentials do that, so bridge to a board you run). A board at `BOARD_URL` takes no custom `fetch`, so credentials that ride as headers, such as a Cloudflare Access service token, need a proxy that adds them: point `--remote` at the proxy.
+
 ## Single-writer contract
 
 While a board runs, all mutations to the tracker must flow through board-beads. Direct `bd` writes, `coord`/`beadle` activity, and git-pulled changes are **out of band**: invisible to the event feed and unsupported for fencing, because the backend cannot detect or arbitrate races it did not broker. Read-only `bd` use (queries, dashboards) is unaffected.
@@ -113,6 +151,7 @@ No dates, no promises beyond "0.x". Config keys are additive forever: a knob shi
 - [x] `br` (beads_rust) engine alongside `bd`
 - [x] Writer modes: reconciliation for out-of-band writers
 - [x] Served HTTP conformance (`x-board-can`, `x-board-profile`) in CI
+- [x] Two-way sync with a remote board: `bridge()` and `board-beads sync`
 - [ ] Server-authority mode: `bd serve` / proxied server for multi-machine fleets
 
 ## Development
