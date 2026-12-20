@@ -30,6 +30,9 @@ import {
   unwrapEnvelope,
 } from "./errors.ts";
 import { parseBdVersion, type BdVersion } from "./version.ts";
+import { BrEngine } from "./br/adapter.ts";
+import { createJournalCache, type JournalCache } from "./br/journal.ts";
+import { resolveEngine, type Engine, type EngineChoice } from "./engine.ts";
 
 /**
  * Default per-invocation bound. bd pays engine startup on every call, and
@@ -70,6 +73,15 @@ export interface BdTransportOptions {
   actor: string;
   /** The bd binary; defaults to "bd" on PATH. */
   bin?: string;
+  /** The br binary, for the br engine; defaults to "br" on PATH. */
+  brBin?: string;
+  /**
+   * Which CLI keeps the tracker: `bd` (Dolt), `br` (beads_rust, SQLite and
+   * JSONL), or `auto` (the default) to read it off the tracker's own
+   * `.beads/metadata.json` at the first call. Callers always speak bd's
+   * argv; on br the engine in ./br/adapter.ts answers it.
+   */
+  engine?: EngineChoice;
   /** Per-invocation bound in ms; defaults to 30s. */
   timeoutMs?: number;
   /**
@@ -190,7 +202,7 @@ export type BdEventsPage =
   | { kind: "disabled" };
 
 /** Outcome of one child process, before classification. */
-type ExecOutcome =
+export type ExecOutcome =
   | { kind: "exit"; code: number; stdout: string; stderr: string }
   | { kind: "signal"; signal: string; stdout: string; stderr: string }
   | { kind: "timeout"; stdout: string; stderr: string }
@@ -453,6 +465,11 @@ export class BdTransport {
   readonly #dir: string;
   readonly #actor: string;
   readonly #bin: string;
+  readonly #brBin: string;
+  readonly #engineChoice: EngineChoice;
+  #engine: Engine | null = null;
+  /** The br engine's journal reader cache, kept for this transport's life. */
+  readonly #brJournal: JournalCache = createJournalCache();
   readonly #timeoutMs: number;
   readonly #journal: boolean;
   /**
@@ -479,6 +496,8 @@ export class BdTransport {
     this.#dir = options.dir;
     this.#actor = options.actor;
     this.#bin = options.bin ?? "bd";
+    this.#brBin = options.brBin ?? "br";
+    this.#engineChoice = options.engine ?? "auto";
     this.#timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     this.#journal = options.journal ?? false;
   }
@@ -497,6 +516,15 @@ export class BdTransport {
    * op has run: a short bounded retry is safe for reads and writes alike.
    * Every other classification keeps its one-shot semantics.
    */
+  /**
+   * The engine this transport drives: fixed by the `engine` option, or read
+   * off the tracker at the first call for `auto`.
+   */
+  get engine(): Engine {
+    this.#engine ??= resolveEngine(this.#engineChoice, this.#dir);
+    return this.#engine;
+  }
+
   async run(
     args: readonly string[],
     options: {
@@ -506,6 +534,9 @@ export class BdTransport {
     } = {},
   ): Promise<BdResult> {
     const command = ["bd", ...args].join(" ");
+    if (this.engine === "br") {
+      return this.#classify(args, command, await this.#runBr(args, options));
+    }
     for (let attempt = 0; ; attempt += 1) {
       try {
         return await this.#attempt(args, command, options);
@@ -541,6 +572,43 @@ export class BdTransport {
       options.extraEnv ?? {},
       options.omitEnv ?? [],
     );
+    return this.#classify(args, command, outcome);
+  }
+
+  /**
+   * One bd invocation answered by the br engine: the same journaling rule
+   * as bd's (the transport's `journal` option or an explicit
+   * BD_EVENTS_JOURNAL=1, unless the call drops it), and br spawned through
+   * the same bounded, group-killed exec.
+   */
+  async #runBr(
+    args: readonly string[],
+    options: {
+      extraEnv?: Readonly<Record<string, string>>;
+      omitEnv?: readonly string[];
+    },
+  ): Promise<ExecOutcome> {
+    const omitted = options.omitEnv ?? [];
+    const journal =
+      !omitted.includes("BD_EVENTS_JOURNAL") &&
+      (this.#journal || options.extraEnv?.BD_EVENTS_JOURNAL === "1");
+    const engine = new BrEngine({
+      dir: this.#dir,
+      // A per-call BEADS_ACTOR names who writes, as it does for bd.
+      actor: options.extraEnv?.BEADS_ACTOR ?? this.#actor,
+      journal,
+      journalCache: this.#brJournal,
+      exec: (brArgs) => this.#exec(brArgs, {}, [], this.#brBin),
+    });
+    return engine.run(args);
+  }
+
+  /** Turn one finished invocation into its result or its typed error. */
+  #classify(
+    args: readonly string[],
+    command: string,
+    outcome: ExecOutcome,
+  ): BdResult {
     switch (outcome.kind) {
       case "spawn-error":
         throw new BdTransportError({
@@ -586,7 +654,7 @@ export class BdTransport {
    * capability tables live here.
    */
   async version(): Promise<BdVersion> {
-    const command = "bd --version";
+    const command = this.engine === "br" ? "br --version" : "bd --version";
     const result = await this.run(["--version"]);
     const parsed = parseBdVersion(result.raw);
     if (!parsed) {
@@ -766,6 +834,7 @@ export class BdTransport {
     args: readonly string[],
     extraEnv: Readonly<Record<string, string>>,
     omitEnv: readonly string[],
+    bin: string = this.#bin,
   ): Promise<ExecOutcome> {
     const env: Record<string, string | undefined> = {
       ...process.env,
@@ -778,13 +847,18 @@ export class BdTransport {
     // silently redirect reads and writes to a different tracker. This
     // transport's `dir` is the sole source of tracker identity.
     delete env.BEADS_DIR;
+    // br's own overrides do the same for a br tracker.
+    delete env.BEADS_DB;
+    delete env.BD_DB;
+    delete env.BD_DATABASE;
+    delete env.BEADS_JSONL;
     for (const key of omitEnv) delete env[key];
     return new Promise((resolve) => {
       // Args always travel as argv — spawn never sees a shell, so no
       // argument's text is ever interpolated.
       // detached puts the child in its own process group so the timeout
       // kills bd's descendants (embedded dolt) too, not just bd's pid.
-      const child = spawn(this.#bin, [...args], {
+      const child = spawn(bin, [...args], {
         cwd: this.#dir,
         env,
         stdio: ["ignore", "pipe", "pipe"] as const,

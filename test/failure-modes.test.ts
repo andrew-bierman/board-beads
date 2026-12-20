@@ -86,6 +86,8 @@ function mountBackend(
   const store = createBoardStore({
     dir,
     bdPath: options.bdPath,
+    // A stand-in binary speaks bd's argv whatever tracker it sits in front of.
+    ...(options.bdPath !== undefined ? { engine: "bd" as const } : {}),
     // The unit's per-call convention (90-120s). The transport's 30s default
     // is a production answer; under the full suite's load (observed at
     // load ~45) a single bd invocation can exceed it, and the typed 503 it

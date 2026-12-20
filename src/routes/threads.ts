@@ -49,9 +49,12 @@ import { FULL_ACCESS, parseCan } from "@vercel/board/access";
 import type { Access, Permission } from "@vercel/board/access";
 import { BdTransport, type BdResult } from "../bd/transport.ts";
 import { compareBdVersions } from "../bd/version.ts";
+import type { EngineChoice } from "../bd/engine.ts";
 import {
   BD_MIN_VERSION,
   BD_RANGE,
+  BR_MIN_VERSION,
+  BR_RANGE,
   bdUnavailable,
   guardBdRoutes,
   unavailable,
@@ -216,6 +219,13 @@ export interface BoardStoreOptions {
   dir: string;
   /** Explicit bd binary path. Defaults to `bd` on PATH. */
   bdPath?: string;
+  /** Explicit br (beads_rust) binary path, for a br tracker. Defaults to `br` on PATH. */
+  brPath?: string;
+  /**
+   * Which CLI keeps the tracker: `bd`, `br`, or `auto` (the default), which
+   * reads it off the tracker's `.beads/metadata.json`.
+   */
+  engine?: EngineChoice;
   /** Actor slug for writes made outside any caller's identity (probes, markers). */
   systemActor?: string;
   /** Label and metadata namespace override (several boards over one tracker). */
@@ -570,6 +580,8 @@ export function createBoardStore(options: BoardStoreOptions): BoardStore {
   const transport = new BdTransport({
     dir: options.dir,
     bin: options.bdPath,
+    brBin: options.brPath,
+    engine: options.engine,
     actor: systemActor,
     journal: true,
     timeoutMs: options.timeoutMs,
@@ -1017,16 +1029,20 @@ export function createBoardStore(options: BoardStoreOptions): BoardStore {
       if (ready === null) {
         ready = (async () => {
           const version = await transport.version();
-          // The README's bind gate: `bd >= 1.3.4, < 2`. Older bd predates
-          // the journal and metadata shapes this backend reads; a major
-          // ahead is unexplored churn. Either answers typed, naming the
-          // range — bind never half-serves a tracker it can't decode.
+          // The README's bind gate: `bd >= 1.3.4, < 2` (or, on a br
+          // tracker, `br >= 0.7.6, < 1`). Older bd predates the journal and
+          // metadata shapes this backend reads; a major ahead is unexplored
+          // churn. Either answers typed, naming the range — bind never
+          // half-serves a tracker it can't decode.
+          const br = transport.engine === "br";
+          const floor = br ? BR_MIN_VERSION : BD_MIN_VERSION;
+          const ceiling = br ? 1 : 2;
           if (
-            compareBdVersions(version, BD_MIN_VERSION) < 0 ||
-            version.major >= 2
+            compareBdVersions(version, floor) < 0 ||
+            version.major >= ceiling
           ) {
             throw unavailable(
-              `bd ${version.major}.${version.minor}.${version.patch} is outside the documented range (${BD_RANGE}): upgrade bd, then rebind`,
+              `${transport.engine} ${version.major}.${version.minor}.${version.patch} is outside the documented range (${br ? BR_RANGE : BD_RANGE}): upgrade ${transport.engine}, then rebind`,
             );
           }
           state.repliesTo = (await probeRepliesTo(probeRun)).repliesTo;

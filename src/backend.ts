@@ -122,6 +122,8 @@ export function beads(options: BeadsBackendOptions): Backend {
   const store = createBoardStore({
     dir: options.dir,
     bdPath: options.bdPath,
+    brPath: options.brPath,
+    engine: options.engine,
     systemActor: options.systemActor,
     namespace: options.labels?.namespace,
     timeoutMs: options.timeoutMs,
