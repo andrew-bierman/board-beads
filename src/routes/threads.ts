@@ -70,7 +70,15 @@ import {
   encodeOlderCursor,
   type ThreadBoundary,
 } from "../model/cursors.ts";
-import { createLabels } from "../model/labels.ts";
+import { createLabels, isAuthorLabel } from "../model/labels.ts";
+import {
+  actorAbove,
+  actorParts,
+  isProfileName,
+  profileAbove,
+  profileShownName,
+  wroteAsAuthor,
+} from "../model/profiles.ts";
 import {
   checkReplyAfter,
   deriveTitle,
@@ -165,8 +173,10 @@ interface RouteIdentity {
 }
 
 /** An actor's display card, persisted beside its slug mapping. */
-interface ActorCard {
+export interface ActorCard {
   actor: string;
+  /** The canonical actor ID, preserved when `actor` is a sanitized slug. */
+  actorId?: string;
   principal: string;
   profile: string | null;
   kind: string;
@@ -177,6 +187,8 @@ interface ActorCard {
   via?: { name: string; environment: string | null };
   /** The platform a platform user came in from, as their sync key names it. */
   platform?: string;
+  /** The board person a sync import said this platform user is. */
+  person?: string;
 }
 
 /** One bd issue row, as `bd list --json` carries it, read tolerantly. */
@@ -256,6 +268,8 @@ export interface BoardStore {
   ): { ok: true; value: MessageView } | { ok: false; code: "not_found" };
   /** The persisted state (actor map, sequence counter, capability flags). */
   state(): PersistedState;
+  /** Every persisted actor card on the board. */
+  actorCards(): ActorCard[];
   /** Decode one persisted display card, or null when it is corrupt. */
   parseCard(raw: string | null): ActorCard | null;
   /** Map a caller to its slug, persisting the assignment and its display card. */
@@ -419,6 +433,8 @@ function ensureChannel(channel: string): string {
   return channel;
 }
 
+const SELF_ID_PATTERN = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+
 /** Who a caller is: board()'s verified identity, or this deployment's own code. */
 function identityOf(caller: Caller): RouteIdentity {
   if ("identity" in caller) {
@@ -439,14 +455,28 @@ function identityOf(caller: Caller): RouteIdentity {
         // Authorship reads back through this card, so `by.actor` stays a
         // valid BEADS_ACTOR shape whatever a hostile principal looks like.
         actor: deriveActorSlug(author.actor),
+        actorId: author.actor,
         principal: author.principal,
         profile: author.profile,
         kind: actor.kind,
         handle: actor.handle,
         name: actor.name,
         avatar: actor.avatar ?? null,
+        ...(actor.via !== undefined && { via: { ...actor.via } }),
+        ...(actor.platform !== undefined && { platform: actor.platform }),
+        ...(actor.person !== undefined && { person: actor.person }),
       },
     };
+  }
+  if (
+    caller.self !== null &&
+    !SELF_ID_PATTERN.test(caller.self) &&
+    !(caller.self === caller.self.toLowerCase() && isProfileName(caller.self))
+  ) {
+    throw badRequest(
+      `as: profiles use lowercase letters, numbers, - and _, with / between parts, got: ${caller.self}`,
+      "invalid_profile",
+    );
   }
   const actorId =
     caller.self === null ? "board:client" : `board:client:${caller.self}`;
@@ -462,6 +492,7 @@ function identityOf(caller: Caller): RouteIdentity {
     expiresAt: null,
     card: {
       actor: actorId,
+      actorId,
       principal: actorId,
       profile: null,
       kind: "deployment",
@@ -474,10 +505,7 @@ function identityOf(caller: Caller): RouteIdentity {
 
 /** Whether the author record a message carries is this caller's to change. */
 function wroteAs(by: AuthorRecord, identity: RouteIdentity): boolean {
-  return (
-    by.principal === identity.principalId &&
-    (identity.profile === null || by.actor === identity.actorId)
-  );
+  return wroteAsAuthor(by, identity);
 }
 
 /** Hold a read to the channels the caller can read: out of sight is not-found. */
@@ -804,20 +832,32 @@ export function createBoardStore(options: BoardStoreOptions): BoardStore {
     return null;
   }
 
-  /** Whether `card` is who the task's record names as its maker. */
+  /** Whether `card` is who the task's record names as its maker (or above it). */
   const madeTheTask = (
     card: {
       actor: string;
+      actorId?: string;
       principal: string;
       profile: string | null;
       kind: string;
     } | null,
     record: TaskRecord,
-  ): boolean =>
-    card !== null &&
-    card.kind !== "external" &&
-    card.principal === record.owner &&
-    (card.profile === null || record.by === card.actor);
+  ): boolean => {
+    if (card === null || card.kind === "external") return false;
+    const taskParts = actorParts(record.by);
+    return wroteAsAuthor(
+      {
+        actor: record.by,
+        principal: record.owner,
+        profile: taskParts.profile,
+      },
+      {
+        actorId: card.actorId ?? card.actor,
+        principalId: card.principal,
+        profile: card.profile,
+      },
+    );
+  };
 
   /**
    * The guard proper, best-effort and never throwing: the primary write has
@@ -915,6 +955,8 @@ export function createBoardStore(options: BoardStoreOptions): BoardStore {
     }
     return {
       actor: card.actor,
+      ...(typeof card.actorId === "string" &&
+        card.actorId !== "" && { actorId: card.actorId }),
       principal: card.principal,
       profile: typeof card.profile === "string" ? card.profile : null,
       kind: typeof card.kind === "string" ? card.kind : "agent",
@@ -924,6 +966,8 @@ export function createBoardStore(options: BoardStoreOptions): BoardStore {
       ...(via !== undefined && { via }),
       ...(typeof card.platform === "string" &&
         card.platform !== "" && { platform: card.platform }),
+      ...(typeof card.person === "string" &&
+        card.person !== "" && { person: card.person }),
     };
   };
 
@@ -1033,11 +1077,93 @@ export function createBoardStore(options: BoardStoreOptions): BoardStore {
       return built;
     },
     state: () => state,
+    actorCards: (): ActorCard[] => {
+      const cards: ActorCard[] = [];
+      for (const [key, value] of Object.entries(state.assignments.principals)) {
+        if (!key.startsWith("card:")) continue;
+        const card = parseCard(value);
+        if (card !== null) cards.push(card);
+      }
+      return cards;
+    },
     parseCard,
     mapIdentity: async (identity: RouteIdentity): Promise<string> => {
+      /** Inherit avatar from nearest ancestor profile when an agent profile sends none. */
+      const avatarFromAbove = (actorId: string): string | null => {
+        for (
+          let above = actorAbove(actorId);
+          above !== null;
+          above = actorAbove(above)
+        ) {
+          const slug = state.assignments.principals[above];
+          if (slug === undefined) continue;
+          const parentCard = parseCard(cardRaw(slug));
+          if (parentCard?.avatar) return parentCard.avatar;
+        }
+        return null;
+      };
+      /** Record any unmet ancestor profiles when a nested agent profile writes. */
+      const ensureAncestors = (under: ActorCard): boolean => {
+        const canonicalId = under.actorId ?? under.actor;
+        const { profile } = actorParts(canonicalId);
+        if (
+          under.kind !== "agent" ||
+          profile === null ||
+          !under.handle.toLowerCase().endsWith(`/${profile}`)
+        ) {
+          return false;
+        }
+        let changed = false;
+        let handle = under.handle;
+        let curProfile: string | null = profile;
+        for (
+          let aboveId = actorAbove(canonicalId);
+          aboveId !== null;
+          aboveId = actorAbove(aboveId)
+        ) {
+          const lastSlash = handle.lastIndexOf("/");
+          if (lastSlash === -1) break;
+          handle = handle.slice(0, lastSlash);
+          curProfile = curProfile !== null ? profileAbove(curProfile) : null;
+          if (state.assignments.principals[aboveId] !== undefined) continue;
+          const mapped = mapPrincipal(state.assignments, aboveId, {
+            reserved: [systemActor],
+          });
+          if (!mapped.ok) continue;
+          const ancestorCard: ActorCard = {
+            actor: deriveActorSlug(aboveId),
+            actorId: aboveId,
+            principal: under.principal,
+            profile: curProfile,
+            kind: "agent",
+            handle,
+            name:
+              curProfile !== null ? profileShownName(curProfile) : under.name,
+            avatar: null,
+            ...(under.via !== undefined && { via: under.via }),
+          };
+          state.assignments = {
+            principals: {
+              ...mapped.value.assignments.principals,
+              [`card:${mapped.value.slug}`]: JSON.stringify(ancestorCard),
+            },
+          };
+          changed = true;
+        }
+        return changed;
+      };
+
+      const resolvedCard: ActorCard =
+        identity.card.avatar === null && identity.card.kind === "agent"
+          ? {
+              ...identity.card,
+              avatar: avatarFromAbove(identity.actorId),
+            }
+          : identity.card;
       const existing = state.assignments.principals[identity.actorId];
-      const card = JSON.stringify(identity.card);
+      const card = JSON.stringify(resolvedCard);
       if (existing !== undefined) {
+        let dirty = false;
         if (cardRaw(existing) !== card) {
           state.assignments = {
             principals: {
@@ -1045,8 +1171,10 @@ export function createBoardStore(options: BoardStoreOptions): BoardStore {
               [`card:${existing}`]: card,
             },
           };
-          await saveState();
+          dirty = true;
         }
+        if (ensureAncestors(resolvedCard)) dirty = true;
+        if (dirty) await saveState();
         return existing;
       }
       const mapped = mapPrincipal(state.assignments, identity.actorId, {
@@ -1072,6 +1200,7 @@ export function createBoardStore(options: BoardStoreOptions): BoardStore {
           [`card:${mapped.value.slug}`]: card,
         },
       };
+      ensureAncestors(resolvedCard);
       await saveState();
       return mapped.value.slug;
     },
@@ -1092,6 +1221,7 @@ export function createBoardStore(options: BoardStoreOptions): BoardStore {
           avatar: card.avatar,
           ...(card.via !== undefined && { via: card.via }),
           ...(card.platform !== undefined && { platform: card.platform }),
+          ...(card.person !== undefined && { person: card.person }),
         },
       };
     },
@@ -1403,14 +1533,36 @@ export function threadsRoutes(store: BoardStore): Partial<ProtocolMethods> {
     /** Who this caller writes as, and what it may do. */
     async me(caller): Promise<Me> {
       const identity = identityOf(caller);
+      let avatar = identity.card.avatar;
+      if (avatar === null && actorAbove(identity.actorId) !== null) {
+        const byId = new Map(
+          store
+            .actorCards()
+            .map((card) => [card.actorId ?? card.actor, card] as const),
+        );
+        for (
+          let above = actorAbove(identity.actorId);
+          above !== null;
+          above = actorAbove(above)
+        ) {
+          const found = byId.get(above);
+          if (found?.avatar) {
+            avatar = found.avatar;
+            break;
+          }
+        }
+      }
       return {
         actor: identity.actorId,
         principal: identity.principalId,
         kind: identity.card.kind as Protocol["me"]["output"]["kind"],
         handle: identity.card.handle,
         name: identity.card.name,
-        avatar: identity.card.avatar,
+        avatar,
         profile: identity.profile,
+        ...(identity.card.via !== undefined && {
+          via: { ...identity.card.via },
+        }),
         expiresAt: identity.expiresAt,
         can: identity.access.summary(),
       };
@@ -2160,6 +2312,17 @@ export function threadsRoutes(store: BoardStore): Partial<ProtocolMethods> {
         ensurePermission(identity.access, "label", entry.meta.channel);
         if (entry.meta.deleted)
           throw badRequest("message was deleted", "message_deleted");
+        const touchesAuthorLabel =
+          setEntries.some(([name]) => isAuthorLabel(name)) ||
+          unset.some((name) => isAuthorLabel(name));
+        if (touchesAuthorLabel) {
+          const author = authorOf(entry);
+          if (author === null || !wroteAs(author, identity)) {
+            throw forbidden(
+              "only the author can change labels under board.author.",
+            );
+          }
+        }
         const current = entryLabels(store, entry);
         for (const [name, want] of conditions) {
           const have = current[name];

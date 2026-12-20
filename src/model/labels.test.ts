@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { createLabels } from "./labels.ts";
 
 describe("label namespaces", () => {
-  test("board.* caller labels are rejected", () => {
+  test("board.* caller labels are rejected except board.author.*", () => {
     const labels = createLabels();
     expect(labels.guardCallerLabels({ "board.task": "claimed" })).toEqual({
       ok: false,
@@ -12,6 +12,10 @@ describe("label namespaces", () => {
       code: "reserved_label",
       label: "board.x",
     });
+    expect(labels.guardCallerLabel("board.author.wake")).toBeNull();
+    expect(
+      labels.guardCallerLabels({ "board.author.wake": "none", plain: "ok" }),
+    ).toEqual({ ok: true });
   });
 
   test("our namespace is rejected from callers under the default namespace", () => {
