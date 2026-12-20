@@ -1438,12 +1438,27 @@ async function resolveFeedSeq(
   return entry.row.seq;
 }
 
+/** What the thread routes call out to beside the store: today, the grants' half of a rename. */
+export interface ThreadsHooks {
+  /**
+   * Called once a rename has checked its channel can move, before anything moves: judges the
+   * grants' change and writes what changes no access, and answers the step to run after the move.
+   */
+  renameGrants?: (
+    caller: Caller,
+    rename: { from: string; to: string },
+  ) => Promise<() => Promise<void>>;
+}
+
 /**
  * The threads and messages routes, as one table the backend registry spreads
  * in. Sibling groups (the event feed, tasks, watchers, sync records) land as
  * their own tables beside this one.
  */
-export function threadsRoutes(store: BoardStore): Partial<ProtocolMethods> {
+export function threadsRoutes(
+  store: BoardStore,
+  hooks: ThreadsHooks = {},
+): Partial<ProtocolMethods> {
   /** The message entry an id names, held to the caller's readability. */
   const readableEntry = async (
     identity: RouteIdentity,
@@ -1729,6 +1744,7 @@ export function threadsRoutes(store: BoardStore): Partial<ProtocolMethods> {
             `${to} is a channel already`,
           );
         }
+        const finishGrants = await hooks.renameGrants?.(caller, { from, to });
         for (const row of fromRows) {
           await store.gate.run(`issue:${row.issue.id}`, async () => {
             const current = await store.rowById(row.issue.id);
@@ -1779,6 +1795,7 @@ export function threadsRoutes(store: BoardStore): Partial<ProtocolMethods> {
             actor,
           );
         }
+        await finishGrants?.();
       });
       const notify = (
         store as BoardStore & {

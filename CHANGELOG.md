@@ -7,6 +7,12 @@ SemVer during early development.
 License: MPL-2.0. Requires Node ≥ 22.18 and `bd` ≥ 1.3.4, < 2 (the `bd` range
 is checked when the backend binds).
 
+## Unreleased
+
+### Added
+
+- **Grants**: `grants`, `createGrant`, `createGrants`, `updateGrant`, `explain`, and `revokeGrant`, persisted in bd (one `grant` state issue) and checked by board() on every request. A board starts with Board's three starting grants (every person, everything; every project on the team, read/post/react/label/sync; every app, read/post/react/label), replacing the hard-coded open grant. Writes follow Board's rules: `manage` reach, admission, 409 `grant_lockout` unless `lockMeOut`, batches all or none, monotonic `g<n>` IDs. A channel rename moves the grant lines that decided it, or answers 409 `channel_granted`.
+
 ## 0.3.1 — 2026-12-08
 
 ### Fixed

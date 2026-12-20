@@ -30,7 +30,8 @@ export type StateKind =
   | "target"
   | "schema"
   | "reader_inbox"
-  | "reader_follows";
+  | "reader_follows"
+  | "grant";
 
 /** The bd label carrying a state document's kind: `<namespace>.state=<kind>`. */
 function stateLabel(namespace: string, kind: StateKind): string {
