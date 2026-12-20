@@ -38,6 +38,7 @@ import {
   type EventsPage,
   type MessageView,
 } from "@vercel/board";
+import { FULL_ACCESS, parseCan, type Access } from "@vercel/board/access";
 import type { BdEventsPage, BdJournalRecord } from "../bd/transport.ts";
 import {
   createEventPoller,
@@ -161,12 +162,41 @@ function payloadBy(event: BoardEventView): MessageView["by"] | null {
   return null;
 }
 
+function accessOf(caller: Caller): Access {
+  if ("identity" in caller) return caller.identity.principal.access;
+  return caller.can === undefined
+    ? FULL_ACCESS
+    : FULL_ACCESS.narrow(parseCan(caller.can));
+}
+
+function hasMessageFilter(input: EventsInput): boolean {
+  return (
+    input.channel !== undefined ||
+    input.re !== undefined ||
+    input.by !== undefined ||
+    (input.mentions !== undefined && input.mentions !== "") ||
+    input.from !== undefined ||
+    (input.text !== undefined && input.text !== "") ||
+    (input.label !== undefined && input.label.length > 0)
+  );
+}
+
 function matchesFilters(
   event: BoardEventView,
   input: EventsInput,
+  access: Access,
   priorLabels?: MessageView["labels"],
 ): boolean {
+  if (event.type === "channel.renamed") {
+    return (
+      input.all === true &&
+      !hasMessageFilter(input) &&
+      access.readable(event.payload.from) &&
+      access.readable(event.payload.to)
+    );
+  }
   const message = event.message;
+  if (message !== undefined && !access.readable(message.channel)) return false;
   if (input.channel !== undefined) {
     if (message === undefined) return false;
     if (!channelMatches(message.channel, input.channel)) return false;
@@ -338,6 +368,7 @@ export function createEventRoutes(deps: EventRouteDeps): EventRoutes {
   async function readPage(
     cursor: string,
     input: EventsInput,
+    access: Access,
   ): Promise<
     | { kind: "page"; events: BoardEventView[]; cursor: string; held: boolean }
     | { kind: "truncated"; floor: number; head: number | null }
@@ -376,13 +407,14 @@ export function createEventRoutes(deps: EventRouteDeps): EventRoutes {
         matchesFilters(
           outcome.view,
           input,
+          access,
           outcome.taskEvents?.[0]?.priorLabels,
         )
       ) {
         matched.push(outcome.view);
       }
       for (const one of outcome.taskEvents ?? []) {
-        if (matchesFilters(one.view, input, one.priorLabels)) {
+        if (matchesFilters(one.view, input, access, one.priorLabels)) {
           matched.push(one.view);
         }
       }
@@ -391,10 +423,11 @@ export function createEventRoutes(deps: EventRouteDeps): EventRoutes {
   }
 
   const events = async (
-    _caller: Caller,
+    caller: Caller,
     input: EventsInput,
     signal: AbortSignal,
   ): Promise<EventsPage> => {
+    const access = accessOf(caller);
     if (input.last !== undefined) {
       throw new HttpError(
         501,
@@ -457,7 +490,7 @@ export function createEventRoutes(deps: EventRouteDeps): EventRoutes {
       }
       let page: Awaited<ReturnType<typeof readPage>>;
       try {
-        page = await readPage(cursor, input);
+        page = await readPage(cursor, input, access);
       } catch (error) {
         if (error instanceof HttpError) throw error;
         // A failed read retries on cadence until the wait runs out: bd

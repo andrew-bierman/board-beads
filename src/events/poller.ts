@@ -647,11 +647,59 @@ export function createMoveLedger(codec: MetadataCodec): MoveLedger {
   return {
     claim,
     observe(row: BdJournalRecord): void {
-      const move = readMove(codec, metadataAtRow(row));
+      const metadata = metadataAtRow(row);
+      const move = readMove(codec, metadata);
       if (move !== null) claim(row.issueId, move.n, row.seq);
+      const rename = readChannelRename(codec, metadata);
+      if (rename !== null) claim(row.issueId, `rename:${rename.n}`, row.seq);
     },
   };
 }
+/** A channel rename record stamped onto the backend state issue's metadata. */
+interface ChannelRenameRecord {
+  n: string;
+  from: string;
+  to: string;
+  by: MessageView["by"];
+}
+
+function readChannelRename(
+  codec: MetadataCodec,
+  metadata: unknown,
+): ChannelRenameRecord | null {
+  const blob = asRecord(metadata);
+  if (blob === null) return null;
+  const raw = asRecord(blob[`${codec.namespace}.channel_rename`]);
+  if (raw === null) return null;
+  if (
+    typeof raw.n !== "string" ||
+    raw.n === "" ||
+    typeof raw.from !== "string" ||
+    typeof raw.to !== "string"
+  ) {
+    return null;
+  }
+  const by = asRecord(raw.by);
+  if (
+    by === null ||
+    typeof by.actor !== "string" ||
+    typeof by.principal !== "string" ||
+    (by.profile !== null && typeof by.profile !== "string")
+  ) {
+    return null;
+  }
+  return {
+    n: raw.n,
+    from: raw.from,
+    to: raw.to,
+    by: {
+      actor: by.actor,
+      principal: by.principal,
+      profile: by.profile,
+    },
+  };
+}
+
 /**
  * The task events one row carries, from the write's own stamped move: each
  * event with the message as that event leaves it, and the labels before it
@@ -767,6 +815,30 @@ export function createEventTranslator(deps: TranslatorDeps): EventTranslator {
       // Replayed, so already synthesized: the cached state answers, and no
       // task events again on top of it.
       return { kind: "event", view: postedEvent(row, prior, authorFor) };
+    }
+    if (row.op === "update" && deps.codec !== undefined) {
+      const rename = readChannelRename(deps.codec, metadataAtRow(row));
+      if (
+        rename !== null &&
+        (ledger === undefined ||
+          ledger.claim(row.issueId, `rename:${rename.n}`, row.seq))
+      ) {
+        const { actor } = writerOf(row, authorFor);
+        return {
+          kind: "event",
+          view: {
+            cursor: String(row.seq),
+            type: "channel.renamed",
+            createdAt: row.ts,
+            payload: {
+              from: rename.from,
+              to: rename.to,
+              by: rename.by,
+            },
+            actor,
+          } as BoardEventView,
+        };
+      }
     }
     const view = await deps.loadMessage(row.issueId, row);
     if (view === null) {

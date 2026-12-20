@@ -116,7 +116,7 @@ const REFUSED: readonly {
   {
     code: "not_supported",
     message: "this board does not support this method yet",
-    methods: ["renameChannel", "listTyping"],
+    methods: ["listTyping"],
   },
 ];
 

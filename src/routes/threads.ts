@@ -279,8 +279,26 @@ export interface BoardStore {
   mapIdentity(identity: RouteIdentity): Promise<string>;
   /** The author identity a bd actor slug belongs to, or null for an unmapped one. */
   authorForSlug(slug: string | null): MessageAuthorIdentity | null;
-  /** The next message sequence: assigned in memory, persisted behind the state gate. */
+  /** Next message sequence: assigned in memory, persisted behind the state gate. */
   nextSeq(): Promise<number>;
+  /** Subscribe to channel renames (for typing/inbox synchronization). */
+  onChannelRenamed(
+    listener: (event: { from: string; to: string }) => void,
+  ): () => void;
+  /** Subscribe to new messages posted (for clearing typing and waking inboxes). */
+  onMessagePosted(
+    listener: (event: {
+      message: MessageView;
+      actorId: string;
+      seq: number;
+    }) => void,
+  ): () => void;
+  /** Emit a posted-message notification to registered in-process listeners. */
+  notifyMessagePosted(event: {
+    message: MessageView;
+    actorId: string;
+    seq: number;
+  }): void;
 }
 
 /** Narrow an unknown bd list row into what the routes read, or null. */
@@ -563,6 +581,12 @@ export function createBoardStore(options: BoardStoreOptions): BoardStore {
     stateIssueId: null,
     repliesTo: false,
   };
+  const renameListeners = new Set<
+    (event: { from: string; to: string }) => void
+  >();
+  const postListeners = new Set<
+    (event: { message: MessageView; actorId: string; seq: number }) => void
+  >();
   let binding: BoardBinding | null = null;
   let ready: Promise<void> | null = null;
 
@@ -1233,6 +1257,28 @@ export function createBoardStore(options: BoardStoreOptions): BoardStore {
       await saveState();
       return state.seq;
     },
+    onChannelRenamed: (listener) => {
+      renameListeners.add(listener);
+      return () => {
+        renameListeners.delete(listener);
+      };
+    },
+    onMessagePosted: (listener) => {
+      postListeners.add(listener);
+      return () => {
+        postListeners.delete(listener);
+      };
+    },
+    notifyMessagePosted: (event) => {
+      for (const listener of postListeners) listener(event);
+    },
+  };
+  (
+    store as BoardStore & {
+      _notifyChannelRenamed?: (event: { from: string; to: string }) => void;
+    }
+  )._notifyChannelRenamed = (event) => {
+    for (const listener of renameListeners) listener(event);
   };
   return store;
 }
@@ -1583,7 +1629,10 @@ export function threadsRoutes(store: BoardStore): Partial<ProtocolMethods> {
       for (const raw of raws) {
         if (raw === null || typeof raw !== "object" || Array.isArray(raw))
           continue;
-        const label = (raw as Record<string, unknown>).label;
+        const row = raw as Record<string, unknown>;
+        const label = row.label;
+        const count = row.count;
+        if (typeof count === "number" && count <= 0) continue;
         if (typeof label !== "string" || !label.startsWith(prefix)) continue;
         paths.push(label.slice(prefix.length));
       }
@@ -1637,6 +1686,99 @@ export function threadsRoutes(store: BoardStore): Partial<ProtocolMethods> {
         return true;
       });
       return { channel: { path: channel }, created };
+    },
+
+    /** Move a channel and every message in it to a new path. */
+    async renameChannel(
+      caller,
+      body,
+    ): Promise<Protocol["renameChannel"]["output"]> {
+      await store.ensureReady();
+      const identity = identityOf(caller);
+      const from = ensureChannel(body.from);
+      const to = ensureChannel(body.to);
+      ensurePermission(identity.access, "manage", from);
+      ensurePermission(identity.access, "manage", to);
+      if (from === to) {
+        throw badRequest(`${from} is already its path`);
+      }
+      const actor = await store.mapIdentity(identity);
+      const ns = store.codec.namespace;
+      const fromLabel = `${ns}.channel=${from}`;
+      const toLabel = `${ns}.channel=${to}`;
+      await store.gate.run("channels:rename", async () => {
+        const fromRows = await store.rows([
+          "list",
+          "--all",
+          "--label",
+          fromLabel,
+        ]);
+        if (fromRows.length === 0) {
+          throw new HttpError(404, "channel_not_found", `no channel ${from}`);
+        }
+        const toRows = await store.rows(["list", "--all", "--label", toLabel]);
+        if (toRows.length > 0) {
+          throw new HttpError(
+            409,
+            "channel_exists",
+            `${to} is a channel already`,
+          );
+        }
+        for (const row of fromRows) {
+          await store.gate.run(`issue:${row.issue.id}`, async () => {
+            const current = await store.rowById(row.issue.id);
+            const target = current ?? row;
+            const decoded = store.codec.decode(target.issue.metadata);
+            const args = [
+              "update",
+              target.issue.id,
+              "--add-label",
+              toLabel,
+              "--remove-label",
+              fromLabel,
+            ];
+            if (decoded.ok && decoded.value.role === "message") {
+              args.push(
+                `--metadata=${JSON.stringify({ [`${ns}.channel`]: to })}`,
+              );
+            }
+            args.push("--json");
+            await store.run(args, actor);
+          });
+        }
+        // Record the rename as one journaled update on the backend state issue
+        // so the event feed emits `channel.renamed` without touching any
+        // message's version or revision.
+        const stateId = store.state().stateIssueId;
+        if (stateId !== null) {
+          const renameRecord: JsonValue = {
+            n: newMoveNonce(),
+            from,
+            to,
+            by: {
+              actor: identity.card.actor,
+              principal: identity.principalId,
+              profile: identity.profile,
+            },
+          };
+          await store.run(
+            [
+              "update",
+              stateId,
+              `--metadata=${JSON.stringify({ [`${ns}.channel_rename`]: renameRecord })}`,
+              "--json",
+            ],
+            actor,
+          );
+        }
+      });
+      const notify = (
+        store as BoardStore & {
+          _notifyChannelRenamed?: (event: { from: string; to: string }) => void;
+        }
+      )._notifyChannelRenamed;
+      notify?.({ from, to });
+      return { channel: { path: to } };
     },
 
     /** Who has written here, held to what the caller can read, filtered and paged. */
@@ -2127,6 +2269,11 @@ export function threadsRoutes(store: BoardStore): Partial<ProtocolMethods> {
                 "the reply just written doesn't read back",
               );
             }
+            store.notifyMessagePosted({
+              message: view.value,
+              actorId: identity.actorId,
+              seq: entry.row.seq,
+            });
             return view.value;
           });
           return landed;
@@ -2172,6 +2319,11 @@ export function threadsRoutes(store: BoardStore): Partial<ProtocolMethods> {
             "the post just written doesn't read back",
           );
         }
+        store.notifyMessagePosted({
+          message: view.value,
+          actorId: identity.actorId,
+          seq: entry.row.seq,
+        });
         return view.value;
       };
       const message =
