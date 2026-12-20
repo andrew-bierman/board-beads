@@ -1411,12 +1411,14 @@ export function createEventPoller(deps: EventPollerDeps): EventPoller {
         signal,
         onAbort: () => release(waiter, false),
       };
-      waiter.timer.unref?.();
+      // A caller waits on this: it holds the process open until it settles,
+      // which its wait bounds. Only the poll loop's own timer is unref'd.
       signal?.addEventListener("abort", waiter.onAbort, { once: true });
-      // The head may have moved while the waiter was being built.
+      // The head may have moved while the waiter was being built. It joins
+      // the set first: release settles only the waiters it holds.
+      waiters.add(waiter);
       if (rawHeadNumber() > from || stopped)
         release(waiter, rawHeadNumber() > from);
-      else waiters.add(waiter);
     });
   }
   function onRecord(fn: (signal: JournalSignal) => void): () => void {

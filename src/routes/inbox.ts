@@ -1066,8 +1066,8 @@ export function createInboxRoutes(deps: InboxRouteDeps): InboxRoutes {
         if (set?.size === 0) waiters.delete(reader);
         resolve();
       };
+      // A caller waits on this, bounded: it holds the process open.
       const timer = setTimeout(done, Math.min(ms, TIMER_MAX_MS));
-      timer.unref?.();
       signal.addEventListener("abort", done, { once: true });
       set.add(done);
     });

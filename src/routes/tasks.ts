@@ -2578,12 +2578,14 @@ export function createTaskRoutes(
         // One scan per wake: the poller moves on any journaled write; the
         // slow safety re-poll bounds out-of-band writes; abort cuts it short.
         const cursor = wake?.head() ?? "0";
+        // A caller waits on this, bounded: it holds the process open, and
+        // goes once the wait ends either way.
+        let safetyTimer: ReturnType<typeof setTimeout> | undefined;
         const safety = new Promise<false>((resolve) => {
-          const timer = setTimeout(
+          safetyTimer = setTimeout(
             () => resolve(false),
             Math.min(SAFETY_REPOLL_MS, remaining),
           );
-          timer.unref?.();
         });
         const woken =
           wake !== null
@@ -2594,6 +2596,7 @@ export function createTaskRoutes(
               )
             : Promise.resolve(false);
         await Promise.race([woken, safety]);
+        clearTimeout(safetyTimer);
       }
     },
 

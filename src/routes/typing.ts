@@ -154,8 +154,8 @@ export function createTypingRoutes(deps: TypingRouteDeps): TypingRoutes {
             waiting.delete(done);
             resolve();
           };
+          // A caller waits on this, bounded: it holds the process open.
           const timer = setTimeout(done, Math.max(0, next));
-          timer.unref?.();
           signal.addEventListener("abort", done, { once: true });
           waiting.add(done);
         }),
