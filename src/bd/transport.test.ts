@@ -24,7 +24,7 @@ import {
   BdNotHolderError,
   BdTransportError,
 } from "./errors.ts";
-import { BdTransport, truncationFromGap } from "./transport.ts";
+import { BdTransport, truncationFromGap, wholeList } from "./transport.ts";
 
 /**
  * Checks of bd's own behavior that br has no counterpart for (Dolt's
@@ -486,4 +486,38 @@ describe("bd transport tracker isolation (real bd)", () => {
     expect(await listTitles(bound)).toContain("stays-in-bound-tracker");
     expect(await listTitles(ambient)).not.toContain("stays-in-bound-tracker");
   }, 60_000);
+});
+
+describe("list reads name the whole tracker", () => {
+  test("a list gains --all and no limit; other verbs and explicit choices stand", () => {
+    expect(wholeList(["list", "--id", "bd-1"])).toEqual([
+      "list",
+      "--id",
+      "bd-1",
+      "--all",
+      "--limit",
+      "0",
+    ]);
+    expect(wholeList(["list", "--all", "--limit", "5"])).toEqual([
+      "list",
+      "--all",
+      "--limit",
+      "5",
+    ]);
+    expect(wholeList(["list", "--status", "open"])).toEqual([
+      "list",
+      "--status",
+      "open",
+      "--limit",
+      "0",
+    ]);
+    expect(wholeList(["list", "--label", "x"], { open: true })).toEqual([
+      "list",
+      "--label",
+      "x",
+      "--limit",
+      "0",
+    ]);
+    expect(wholeList(["show", "bd-1"])).toEqual(["show", "bd-1"]);
+  });
 });

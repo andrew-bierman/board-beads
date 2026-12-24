@@ -305,6 +305,16 @@ describe("tasks routes (real bd, mounted through board())", () => {
     expect(done.labels["board.task"]).toBe("completed");
     expect(done.task?.claim).toBeNull();
 
+    // Completing closes the issue, and the thread stays where it was: by
+    // id, in its channel's listing, and open to a reply.
+    const finished = await team.thread(made.task.id);
+    expect(finished.message.id).toBe(made.task.id);
+    expect(finished.message.task?.state).toBe("completed");
+    const listed = await team.threads({ channel: "t-lease" });
+    expect(listed.threads.map((one) => one.message.id)).toContain(made.task.id);
+    const reply = await team.reply(made.task.id, "thanks for shipping");
+    expect(reply.thread).toBe(made.task.id);
+
     // A completed task takes no claim: it's finished for good.
     const reclaim = await errorOf(
       team.tasks.claim(made.task.id, { lease: 60 }),

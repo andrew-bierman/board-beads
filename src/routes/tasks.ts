@@ -74,7 +74,7 @@ import {
   underPrefix,
   wroteAsAuthor,
 } from "../model/profiles.ts";
-import type { BdResult } from "../bd/transport.ts";
+import { wholeList, type BdResult } from "../bd/transport.ts";
 import type { AttachmentResolver } from "./files.ts";
 import { createLabels } from "../model/labels.ts";
 import { deriveTitle } from "../model/message.ts";
@@ -569,7 +569,7 @@ export function createTaskRoutes(
   // -- reads ----------------------------------------------------------------
 
   async function rowsOf(args: string[]): Promise<TaskRow[]> {
-    const result = await store.run([...args, "--json"]);
+    const result = await store.run([...wholeList(args), "--json"]);
     const raws = Array.isArray(result.data)
       ? result.data
       : result.data === undefined || result.data === null
