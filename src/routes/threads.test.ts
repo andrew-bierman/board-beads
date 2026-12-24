@@ -5,6 +5,7 @@ import {
   createBdFixture,
 } from "../../test/helpers/bd-fixture.ts";
 import { beads } from "../backend.ts";
+import { createBoardStore } from "./threads.ts";
 
 /**
  * The threads and messages routes, against the real entry point: a fixture
@@ -818,5 +819,27 @@ describe("threads and messages routes (real bd, mounted through board())", () =>
       claim.token,
     );
     await claim.release();
+  }, 180_000);
+});
+
+describe("the board store's message sequence (real bd)", () => {
+  let fixture: BdFixture;
+
+  afterAll(() => {
+    fixture?.close();
+  });
+
+  test("concurrent posts each take their own sequence number", async () => {
+    fixture = await createBdFixture();
+    const store = createBoardStore({ dir: fixture.dir, timeoutMs: 120_000 });
+    await store.ensureReady();
+    const before = store.state().seq;
+    const taken = await Promise.all([
+      store.nextSeq(),
+      store.nextSeq(),
+      store.nextSeq(),
+    ]);
+    expect(taken).toEqual([before + 1, before + 2, before + 3]);
+    expect(store.state().seq).toBe(before + 3);
   }, 180_000);
 });

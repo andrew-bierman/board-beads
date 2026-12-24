@@ -48,7 +48,7 @@ import {
 } from "@vercel/board";
 import { FULL_ACCESS, parseCan } from "@vercel/board/access";
 import type { Access, Permission } from "@vercel/board/access";
-import { BdTransport, type BdResult } from "../bd/transport.ts";
+import { BdTransport, wholeList, type BdResult } from "../bd/transport.ts";
 import { compareBdVersions } from "../bd/version.ts";
 import type { EngineChoice } from "../bd/engine.ts";
 import type { AttachmentResolver } from "./files.ts";
@@ -270,8 +270,11 @@ export interface BoardStore {
   run(args: string[], actor?: string): Promise<BdResult>;
   /** Never-throwing runner shaped for capability probes. */
   probeRun(args: string[]): Promise<BdRunResult>;
-  /** bd issue rows for one list query (already JSON-decoded). */
-  rows(args: string[]): Promise<IssueRow[]>;
+  /**
+   * bd issue rows for one list query (already JSON-decoded): closed issues
+   * included and unlimited, unless `open` asks for the unclosed ones only.
+   */
+  rows(args: string[], options?: { open?: boolean }): Promise<IssueRow[]>;
   /** One issue row by id, or null when bd has none. */
   rowById(id: string): Promise<IssueRow | null>;
   /** The row decoded as a message, or null (absent, foreign, corrupt). */
@@ -657,8 +660,11 @@ export function createBoardStore(options: BoardStoreOptions): BoardStore {
     return { row, meta: decoded.value };
   };
 
-  const rows = async (args: string[]): Promise<IssueRow[]> => {
-    const result = await transport.run([...args, "--json"]);
+  const rows = async (
+    args: string[],
+    options?: { open?: boolean },
+  ): Promise<IssueRow[]> => {
+    const result = await transport.run([...wholeList(args, options), "--json"]);
     const data = result.data;
     const raws = Array.isArray(data)
       ? data
@@ -1278,9 +1284,13 @@ export function createBoardStore(options: BoardStoreOptions): BoardStore {
       };
     },
     nextSeq: async (): Promise<number> => {
+      // Taken before the save yields: a concurrent post bumps the shared
+      // counter while this one waits on the state gate, and reading it back
+      // afterwards would hand both posts the later number.
       state.seq += 1;
+      const mine = state.seq;
       await saveState();
-      return state.seq;
+      return mine;
     },
     onChannelRenamed: (listener) => {
       renameListeners.add(listener);

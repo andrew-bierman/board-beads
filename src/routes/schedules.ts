@@ -341,14 +341,9 @@ export function createScheduleRoutes(deps: ScheduleRouteDeps): ScheduleRoutes {
 
   /** Every schedule the tracker holds: the pending ones, or all of them. */
   const load = async (all: boolean): Promise<Schedule[]> => {
-    const rows = await store.rows([
-      "list",
-      ...(all ? ["--all"] : []),
-      "--limit",
-      "0",
-      "--label",
-      label,
-    ]);
+    const rows = await store.rows(["list", "--label", label], {
+      open: !all,
+    });
     const out: Schedule[] = [];
     for (const row of rows) {
       const metadata = row.issue.metadata;

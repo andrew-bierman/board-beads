@@ -326,6 +326,31 @@ function requireId(value: string, what: string): string {
 }
 
 /**
+ * A `list` read's argv as the board means it: every issue the filters name,
+ * whatever its status and however many there are. bd's own defaults hide
+ * closed issues (`--id` included) and stop at 50 rows, so a read that leaves
+ * them standing loses a finished task's thread and a long channel's tail.
+ * A read that names a status keeps its own; `open` asks for bd's default
+ * view (nothing closed) on purpose.
+ */
+export function wholeList(
+  args: readonly string[],
+  options?: { open?: boolean },
+): string[] {
+  if (args[0] !== "list") return [...args];
+  const has = (...flags: string[]): boolean =>
+    args.some((arg) =>
+      flags.some((flag) => arg === flag || arg.startsWith(`${flag}=`)),
+    );
+  const out = [...args];
+  if (options?.open !== true && !has("--all", "--status", "-s")) {
+    out.push("--all");
+  }
+  if (!has("--limit", "-n")) out.push("--limit", "0");
+  return out;
+}
+
+/**
  * Render one batch operation into a grammar line. Caller-shape errors
  * (empty ids, a fieldless update) throw TypeError before bd runs.
  */

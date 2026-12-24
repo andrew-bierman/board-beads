@@ -570,6 +570,42 @@ describe("events long-poll", () => {
     expect(labeled.events.map((entry) => entry.message?.id)).toEqual([www.id]);
   }, 120_000);
 
+  test("a narrowed caller's feed carries only the channels it can read", async () => {
+    const r = await rig();
+    const open = await post(r, "www", "in www");
+    const secret = await post(r, "ops", "in ops");
+    await edit(r, secret, "in ops, edited");
+    const signal = new AbortController().signal;
+    const narrowed: Caller = { self: "reader", origin: {}, can: "www=read" };
+
+    const everything = await events(r, { after: "0" });
+    expect(everything.events.map((entry) => entry.message?.id)).toContain(
+      secret.id,
+    );
+
+    const page = await r.routes.events(narrowed, { after: "0" }, signal);
+    expect(page.events.map((entry) => entry.message?.id)).toEqual([open.id]);
+    expect(JSON.stringify(page.events)).not.toContain("in ops");
+    // The cursor still walks past what it withheld: nothing replays later.
+    expect(page.cursor).toBe(everything.cursor);
+
+    // Naming the hidden channel filters to nothing rather than revealing it,
+    // and a message there is no anchor this caller can read from.
+    const asked = await r.routes.events(
+      narrowed,
+      { after: "0", channel: "ops" },
+      signal,
+    );
+    expect(asked.events).toEqual([]);
+    const anchored = httpErrorOf(
+      await r.routes
+        .events(narrowed, { after: secret.id }, signal)
+        .catch((caught: unknown): unknown => caught),
+    );
+    expect(anchored.status).toBe(400);
+    expect(anchored.code).toBe("invalid_cursor");
+  }, 120_000);
+
   test("issues that are not messages never enter the feed, and their rows still advance the cursor", async () => {
     // The hold window rides above the worst bd-read latency the full suite
     // induces (the first read must catch the row still held), and the
