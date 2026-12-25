@@ -17,16 +17,19 @@
  */
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { rmSync, writeFileSync } from "node:fs";
+import { existsSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  BdArgumentError,
   BdCorruptOutputError,
   BdCrashError,
   BdError,
   BdJournalTruncatedError,
+  BdSpawnError,
   BdTransportError,
   classifyBdExit,
+  commandLabel,
   unwrapEnvelope,
 } from "./errors.ts";
 import { parseBdVersion, type BdVersion } from "./version.ts";
@@ -82,7 +85,7 @@ export interface BdTransportOptions {
    * argv; on br the engine in ./br/adapter.ts answers it.
    */
   engine?: EngineChoice;
-  /** Per-invocation bound in ms; defaults to 30s. */
+  /** Per-invocation bound in ms; defaults to 60s. */
   timeoutMs?: number;
   /**
    * Carry BD_EVENTS_JOURNAL=1 on every invocation so mutations are
@@ -193,8 +196,9 @@ export interface BdJournalRecord {
 /**
  * One events read. "records" carries the gapless page after the cursor;
  * "truncated" means the checkpoint fell below the retention floor and the
- * consumer must re-baseline; "disabled" means the journal has never been
- * recording on this workspace.
+ * consumer must re-baseline: `floor` is the lowest retained seq, so the
+ * survivors read from the cursor `floor - 1`; "disabled" means the journal
+ * has never been recording on this workspace.
  */
 export type BdEventsPage =
   | { kind: "records"; cursor: string; events: BdJournalRecord[] }
@@ -209,11 +213,15 @@ export type ExecOutcome =
   | { kind: "spawn-error"; error: Error; stdout: string; stderr: string };
 
 /** Build the typed corrupt-output error for a given command. */
-function corrupt(command: string, detail: string): BdCorruptOutputError {
+function corrupt(
+  command: string,
+  label: string,
+  detail: string,
+): BdCorruptOutputError {
   return new BdCorruptOutputError({
     command,
     exitCode: 0,
-    message: `${command}: corrupt bd output: ${detail}`,
+    message: `${label}: corrupt bd output: ${detail}`,
   });
 }
 
@@ -229,17 +237,19 @@ function asRecord(value: unknown): Record<string, unknown> | null {
  * Decode bd's issue payload, tolerating both shapes bd uses across
  * create/update/show/claim: a single object or a one-element array.
  */
-function decodeIssue(command: string, result: BdResult): BdIssue {
+function decodeIssue(args: readonly string[], result: BdResult): BdIssue {
+  const command = ["bd", ...args].join(" ");
+  const label = commandLabel(args);
   const data = result.data;
   const rows = Array.isArray(data) ? data : [data];
   if (rows.length !== 1) {
-    throw corrupt(command, `expected one issue, got ${rows.length}`);
+    throw corrupt(command, label, `expected one issue, got ${rows.length}`);
   }
   const row = asRecord(rows[0]);
-  if (!row) throw corrupt(command, "issue payload is not an object");
+  if (!row) throw corrupt(command, label, "issue payload is not an object");
   const id = row.id;
   if (typeof id !== "string" || id === "") {
-    throw corrupt(command, "issue payload has no id");
+    throw corrupt(command, label, "issue payload has no id");
   }
   return {
     id,
@@ -256,19 +266,21 @@ function decodeIssue(command: string, result: BdResult): BdIssue {
 }
 
 /** Decode bd's comment payload (object, or one-element array). */
-function decodeComment(command: string, result: BdResult): BdComment {
+function decodeComment(args: readonly string[], result: BdResult): BdComment {
+  const command = ["bd", ...args].join(" ");
+  const label = commandLabel(args);
   const data = result.data;
   const rows = Array.isArray(data) ? data : [data];
   if (rows.length !== 1) {
-    throw corrupt(command, `expected one comment, got ${rows.length}`);
+    throw corrupt(command, label, `expected one comment, got ${rows.length}`);
   }
   const row = asRecord(rows[0]);
-  if (!row) throw corrupt(command, "comment payload is not an object");
+  if (!row) throw corrupt(command, label, "comment payload is not an object");
   const id = typeof row.id === "string" ? row.id : "";
   const issueId = typeof row.issue_id === "string" ? row.issue_id : "";
   const text = typeof row.text === "string" ? row.text : "";
   if (id === "" || issueId === "") {
-    throw corrupt(command, "comment payload has no id or issue_id");
+    throw corrupt(command, label, "comment payload has no id or issue_id");
   }
   return {
     id,
@@ -281,7 +293,7 @@ function decodeComment(command: string, result: BdResult): BdComment {
 /** Decode bd's batch summary. */
 function decodeBatchResult(command: string, result: BdResult): BdBatchResult {
   const row = asRecord(result.data);
-  if (!row) throw corrupt(command, "batch result is not an object");
+  if (!row) throw corrupt(command, command, "batch result is not an object");
   const rows = Array.isArray(row.results) ? row.results : [];
   const results: BdBatchOpResult[] = rows.map((entry) => {
     const record = asRecord(entry);
@@ -405,8 +417,9 @@ export function renderBatchLine(op: BdBatchOp): string {
  * Detect journal truncation from the gapless-sequence contract: bd's
  * journal seqs are gapless, so a first returned seq greater than
  * `since + 1` means records below the retention floor were dropped.
- * Returns the floor (the highest dropped seq) and head (the newest seq
- * present), or null when the page is contiguous.
+ * Returns the floor (the lowest retained seq, as bd's own truncation answer
+ * reports it) and head (the newest seq present), or null when the page is
+ * contiguous. A reader resumes from `floor - 1`.
  */
 export function truncationFromGap(
   since: number,
@@ -417,7 +430,7 @@ export function truncationFromGap(
   const first = sorted[0];
   const last = sorted.at(-1);
   if (!first || !last) return null;
-  if (first.seq > since + 1) return { floor: first.seq - 1, head: last.seq };
+  if (first.seq > since + 1) return { floor: first.seq, head: last.seq };
   return null;
 }
 
@@ -436,6 +449,11 @@ function parseEventCursor(cursor: string, command: string): number {
 /** Parse the journal's bare NDJSON records, skipping human note lines. */
 function parseJournalRecords(command: string, raw: string): BdJournalRecord[] {
   const records: BdJournalRecord[] = [];
+  // Records carry whole issues: name a bad one by its place, not its text.
+  const where = (): string => {
+    const last = records.at(-1);
+    return last === undefined ? "the first read" : `after seq ${last.seq}`;
+  };
   for (const line of raw.split("\n")) {
     const text = line.trim();
     if (text === "" || !text.startsWith("{")) continue;
@@ -445,14 +463,16 @@ function parseJournalRecords(command: string, raw: string): BdJournalRecord[] {
     } catch {
       throw corrupt(
         command,
-        `unparseable journal record: ${text.slice(0, 200)}`,
+        command,
+        `unparseable journal record (${where()})`,
       );
     }
     const row = asRecord(parsed);
     if (!row) {
       throw corrupt(
         command,
-        `unparseable journal record: ${text.slice(0, 200)}`,
+        command,
+        `unparseable journal record (${where()})`,
       );
     }
     const seq = typeof row.seq === "number" ? row.seq : null;
@@ -463,7 +483,8 @@ function parseJournalRecords(command: string, raw: string): BdJournalRecord[] {
     if (seq === null || ts === null || op === null || issueId === null) {
       throw corrupt(
         command,
-        `journal record missing seq/ts/op/issue_id: ${text.slice(0, 200)}`,
+        command,
+        `journal record missing seq/ts/op/issue_id (${where()})`,
       );
     }
     records.push({
@@ -559,6 +580,12 @@ export class BdTransport {
     } = {},
   ): Promise<BdResult> {
     const command = ["bd", ...args].join(" ");
+    if (args.some((arg) => arg.includes("\0"))) {
+      throw new BdArgumentError({
+        command,
+        message: `${commandLabel(args)}: the input carries a NUL byte, which no command argument can hold`,
+      });
+    }
     if (this.engine === "br") {
       return this.#classify(args, command, await this.#runBr(args, options));
     }
@@ -568,7 +595,12 @@ export class BdTransport {
       } catch (error) {
         const locked =
           error instanceof BdError &&
-          /database is locked by another dolt process/i.test(error.message);
+          // An exit bd chose, judged on its own words: a call we killed may
+          // have written, whatever text it carried.
+          error.exitCode !== null &&
+          /database is locked by another dolt process/i.test(
+            `${error.stdout}\n${error.stderr}`,
+          );
         if (!locked || attempt >= LOCK_ATTEMPTS - 1) throw error;
         // Exponential hops with jitter, capped: the attempts also space
         // themselves by the engine start each one pays, so the jitter only
@@ -625,7 +657,16 @@ export class BdTransport {
       journalCache: this.#brJournal,
       exec: (brArgs) => this.#exec(brArgs, {}, [], this.#brBin),
     });
-    return engine.run(args);
+    try {
+      return await engine.run(args);
+    } catch (error) {
+      // The engine's own files (its journal, its lock) failed under it.
+      if (error instanceof BdError) throw error;
+      throw new BdTransportError({
+        command: ["bd", ...args].join(" "),
+        message: `${commandLabel(args)}: the br engine failed: ${error instanceof Error ? error.message : String(error)}`,
+      });
+    }
   }
 
   /** Turn one finished invocation into its result or its typed error. */
@@ -634,20 +675,35 @@ export class BdTransport {
     command: string,
     outcome: ExecOutcome,
   ): BdResult {
+    const label = commandLabel(args);
     switch (outcome.kind) {
       case "spawn-error":
-        throw new BdTransportError({
+        if ((outcome.error as NodeJS.ErrnoException).code === "E2BIG") {
+          throw new BdArgumentError({
+            command,
+            message: `${label}: the input is larger than one command argument can hold`,
+          });
+        }
+        if (!existsSync(this.#dir)) {
+          // Spawning in a missing cwd is an ENOENT too: the binary is fine.
+          throw new BdTransportError({
+            command,
+            message: `${label}: the tracker directory does not exist`,
+          });
+        }
+        throw new BdSpawnError({
           command,
+          engine: this.engine,
           stdout: outcome.stdout,
           stderr: outcome.stderr,
-          message: `${command}: ${outcome.error.message}`,
+          message: `${label}: ${outcome.error.message}`,
         });
       case "timeout":
         throw new BdTransportError({
           command,
           stdout: outcome.stdout,
           stderr: outcome.stderr,
-          message: `${command} timed out after ${this.#timeoutMs}ms (sent SIGTERM, then SIGKILL to the process group)`,
+          message: `${label} timed out after ${this.#timeoutMs}ms (sent SIGTERM, then SIGKILL to the process group)`,
         });
       case "signal":
         throw new BdCrashError({
@@ -656,7 +712,7 @@ export class BdTransport {
           stdout: outcome.stdout,
           stderr: outcome.stderr,
           signal: outcome.signal,
-          message: `${command} was killed by signal ${outcome.signal}`,
+          message: `${label} was killed by signal ${outcome.signal}`,
         });
       case "exit":
         if (outcome.code !== 0) {
@@ -669,6 +725,18 @@ export class BdTransport {
         }
     }
     const unwrapped = unwrapEnvelope(outcome.stdout);
+    if (
+      unwrapped.data === undefined &&
+      (args[0] === "list" || args[0] === "show") &&
+      args.includes("--json")
+    ) {
+      // Read as data this would be an empty tracker.
+      throw corrupt(
+        command,
+        label,
+        `expected JSON, got ${outcome.stdout.length} characters that don't parse`,
+      );
+    }
     return { data: unwrapped.data, raw: outcome.stdout };
   }
 
@@ -684,6 +752,7 @@ export class BdTransport {
     const parsed = parseBdVersion(result.raw);
     if (!parsed) {
       throw corrupt(
+        command,
         command,
         `unrecognizable version output: ${JSON.stringify(result.raw.trim().slice(0, 200))}`,
       );
@@ -706,15 +775,13 @@ export class BdTransport {
     if (input.description !== undefined) {
       args.push("--description", input.description);
     }
-    const command = ["bd", ...args].join(" ");
-    return decodeIssue(command, await this.run(args));
+    return decodeIssue(args, await this.run(args));
   }
 
   /** Read one issue (accepts bd's object or one-element array shapes). */
   async show(id: string): Promise<BdIssue> {
     const args = ["show", id, "--json"];
-    const command = ["bd", ...args].join(" ");
-    return decodeIssue(command, await this.run(args));
+    return decodeIssue(args, await this.run(args));
   }
 
   /** Update one issue; see {@link BdUpdateFields} for the guarded forms. */
@@ -733,8 +800,7 @@ export class BdTransport {
     if (fields.assignee !== undefined) {
       args.push("--assignee", fields.assignee);
     }
-    const command = ["bd", ...args].join(" ");
-    return decodeIssue(command, await this.run(args));
+    return decodeIssue(args, await this.run(args));
   }
 
   /** Claim an issue for this transport's actor. Losers get a claim race. */
@@ -747,16 +813,14 @@ export class BdTransport {
     if (id === "") throw new TypeError("close requires a non-empty issue id");
     const args = ["close", id, "--json"];
     if (reason !== undefined) args.push("--reason", reason);
-    const command = ["bd", ...args].join(" ");
-    return decodeIssue(command, await this.run(args));
+    return decodeIssue(args, await this.run(args));
   }
 
   /** Add a comment to an issue. */
   async comment(id: string, text: string): Promise<BdComment> {
     if (id === "") throw new TypeError("comment requires a non-empty issue id");
     const args = ["comment", id, text, "--json"];
-    const command = ["bd", ...args].join(" ");
-    return decodeComment(command, await this.run(args));
+    return decodeComment(args, await this.run(args));
   }
 
   /** Refresh the lease on a held issue. Loss classifies as not-holder. */
@@ -773,7 +837,10 @@ export class BdTransport {
    * union only admits bd's batch grammar. An empty list contacts nothing.
    * The temp file is written 0600 and removed even when bd fails.
    */
-  async batch(ops: readonly BdBatchOp[]): Promise<BdBatchResult> {
+  async batch(
+    ops: readonly BdBatchOp[],
+    options: { extraEnv?: Readonly<Record<string, string>> } = {},
+  ): Promise<BdBatchResult> {
     const command = "bd batch -f <file> --json";
     if (ops.length === 0) return { operations: 0, results: [] };
     const lines = ops.map((op) => renderBatchLine(op));
@@ -788,7 +855,7 @@ export class BdTransport {
     try {
       return decodeBatchResult(
         command,
-        await this.run(["batch", "-f", path, "--json"]),
+        await this.run(["batch", "-f", path, "--json"], options),
       );
     } finally {
       rmSync(path, { force: true });
@@ -883,12 +950,26 @@ export class BdTransport {
       // argument's text is ever interpolated.
       // detached puts the child in its own process group so the timeout
       // kills bd's descendants (embedded dolt) too, not just bd's pid.
-      const child = spawn(bin, [...args], {
-        cwd: this.#dir,
-        env,
-        stdio: ["ignore", "pipe", "pipe"] as const,
-        detached: process.platform !== "win32",
-      });
+      const start = () =>
+        spawn(bin, [...args], {
+          cwd: this.#dir,
+          env,
+          stdio: ["ignore", "pipe", "pipe"] as const,
+          detached: process.platform !== "win32",
+        });
+      let child: ReturnType<typeof start>;
+      try {
+        child = start();
+      } catch (error) {
+        // Some refusals (an oversized argument) throw instead of emitting.
+        resolve({
+          kind: "spawn-error",
+          error: error instanceof Error ? error : new Error(String(error)),
+          stdout: "",
+          stderr: "",
+        });
+        return;
+      }
       let stdout = "";
       let stderr = "";
       let settled = false;

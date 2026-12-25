@@ -224,4 +224,53 @@ describe("schedule routes (real bd, mounted through board())", () => {
       "after the restart",
     );
   }, 300_000);
+
+  test("refuses a label no send could carry, instead of failing every send", async () => {
+    const error = await errorOf(
+      team.schedule("sched-label", {
+        text: "later",
+        in: "1h",
+        labels: { area: "a,b" },
+      }),
+    );
+    expect(error.status).toBe(400);
+    expect(error.code).toBe("invalid_label");
+  }, 120_000);
+
+  test("one schedule that doesn't decode hides only itself", async () => {
+    const good = await team.schedule("sched-bad-row", {
+      text: "good",
+      in: "1h",
+    });
+    const bad = await team.schedule("sched-bad-row", { text: "bad", in: "1h" });
+    const list = await fixture.run([
+      "list",
+      "--label",
+      "bb.schedule",
+      "--limit",
+      "0",
+      "--json",
+    ]);
+    const rows = JSON.parse(list.stdout) as unknown;
+    const issues = (
+      Array.isArray(rows)
+        ? rows
+        : ((rows as Record<string, unknown>).data ??
+          (rows as Record<string, unknown>).issues)
+    ) as { id: string; metadata: Record<string, Record<string, unknown>> }[];
+    const row = issues.find(
+      (one) => `s${String(one.metadata["bb.schedule"]?.n)}` === bad.id,
+    );
+    if (row === undefined) throw new Error("no issue for the schedule");
+    const record = { ...row.metadata["bb.schedule"], first: 1e17 };
+    const wrote = await fixture.run([
+      "update",
+      row.id,
+      `--metadata=${JSON.stringify({ "bb.schedule": record })}`,
+      "--json",
+    ]);
+    expect(wrote.code).toBe(0);
+    const left = await team.schedules({ channel: "sched-bad-row" });
+    expect(left.map((one) => one.id)).toEqual([good.id]);
+  }, 120_000);
 });

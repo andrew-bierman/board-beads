@@ -119,6 +119,33 @@ function readHead(head: string): number {
   }
 }
 
+/** The last whole record's seq, and whether the file ends mid-line. */
+function readTail(file: string): { seq: number; torn: boolean } {
+  if (!existsSync(file)) return { seq: 0, torn: false };
+  const fd = openSync(file, "r");
+  try {
+    const size = fstatSync(fd).size;
+    if (size === 0) return { seq: 0, torn: false };
+    let torn = false;
+    for (let span = 64 * 1024; ; span *= 4) {
+      const length = Math.min(span, size);
+      const buffer = Buffer.alloc(length);
+      readSync(fd, buffer, 0, length, size - length);
+      torn = buffer[length - 1] !== 0x0a;
+      // Unless this is the whole file, its first line may be cut.
+      const start = length === size ? 0 : buffer.indexOf(0x0a) + 1;
+      const last =
+        length === size || start > 0
+          ? parseLines(buffer.subarray(start).toString("utf8")).at(-1)
+          : undefined;
+      if (last !== undefined) return { seq: last.seq, torn };
+      if (length === size) return { seq: 0, torn };
+    }
+  } finally {
+    closeSync(fd);
+  }
+}
+
 /** bd writes journal timestamps to the second, in UTC. */
 function nowSeconds(): string {
   return new Date().toISOString().replace(/\.\d{3}Z$/, "Z");
@@ -133,14 +160,18 @@ export async function appendJournal(
   const at = paths(trackerDir);
   ensureDir(at.dir);
   await withLock(at.lock, () => {
-    let seq = readHead(at.head);
+    // The file outranks the head: a writer killed between the two leaves the
+    // head behind, and numbering from it would repeat a sequence.
+    const tail = readTail(at.file);
+    let seq = Math.max(readHead(at.head), tail.seq);
     const ts = nowSeconds();
     const lines = entries.map((entry) => {
       seq += 1;
       const line: JournalLine = { seq, ts, ...entry };
       return JSON.stringify(line);
     });
-    appendFileSync(at.file, `${lines.join("\n")}\n`);
+    // A torn last line gets its newline first, so it can't swallow ours.
+    appendFileSync(at.file, `${tail.torn ? "\n" : ""}${lines.join("\n")}\n`);
     writeFileSync(at.head, `${seq}\n`);
   });
 }
@@ -202,8 +233,10 @@ export function tailJournal(
       // Only whole lines: a writer may be mid-append past the last newline.
       const end = buffer.lastIndexOf(0x0a);
       if (end >= 0) {
-        cache.lines.push(
-          ...parseLines(buffer.subarray(0, end + 1).toString("utf8")),
+        // concat, not a spread push: a first read can hold more records than
+        // a call can take arguments.
+        cache.lines = cache.lines.concat(
+          parseLines(buffer.subarray(0, end + 1).toString("utf8")),
         );
         cache.offset += end + 1;
         if (cache.lines.length > CACHE_MAX) {

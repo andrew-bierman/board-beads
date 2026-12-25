@@ -9,7 +9,9 @@
  *     metadata write every board post commits right after it, so a bare
  *     create holds the feed open briefly instead of answering a wrong
  *     classification; past the hold it settles as not-a-message.
- *   - `update`  → diffed against the issue's last classified state:
+ *   - `update`  → diffed against the state the issue's previous journal row
+ *     left (see `createMessageHistory`), so every reader of a row hears the
+ *     same event, whoever read it first:
  *     `message.edited`, `message.deleted`, `reaction.added`,
  *     `reaction.removed`, or `labels.changed`. A row that changes nothing
  *     board-visible (the trailing metadata write of a post, an unknown
@@ -46,6 +48,7 @@
  * error — with a warning naming the fix (`BD_EVENTS_JOURNAL=1`), and a
  * journal whose retention cut below the cursor re-baselines to the floor.
  */
+import { createHash } from "node:crypto";
 import type { BoardEventView, MessageView } from "@vercel/board";
 import type {
   BdEventsPage,
@@ -68,7 +71,7 @@ import type {
 } from "../model/types.ts";
 /** Why the journal cannot currently serve a faithful feed. */
 export interface JournalWarning {
-  code: "journal_disabled";
+  code: "journal_disabled" | "journal_unreadable";
   message: string;
   /** The operator fix, naming the flag that turns journaling on. */
   fix: string;
@@ -154,6 +157,11 @@ export interface TranslatorDeps {
    * speaks — the cold walk's own first sights decide.
    */
   ledger?: MoveLedger;
+  /**
+   * What each issue looked like before a row (see `createMessageHistory`).
+   * Without it, a row is diffed against the last one this consumer read.
+   */
+  history?: MessageHistory;
   /** How long a bare create may wait for its metadata to land (ms). */
   holdMs?: number;
 }
@@ -225,8 +233,8 @@ function decodeLabelList(data: unknown): string[] {
 }
 /**
  * The row's own issue snapshot, as a decodable issue with its at-row labels,
- * or null when the snapshot is missing either piece (a bare create's is —
- * its metadata and labels land in the rows after it).
+ * or null when the row carries none. bd leaves `labels` out of a snapshot
+ * whose issue has no label, so an absent list reads as an empty one.
  */
 function snapshotOf(
   row: BdJournalRecord,
@@ -247,10 +255,11 @@ function snapshotOf(
     return null;
   }
   const record = snapshot as Record<string, unknown>;
-  if (!Array.isArray(record.labels)) return null;
-  const labels = record.labels.filter(
-    (entry): entry is string => typeof entry === "string",
-  );
+  const labels = Array.isArray(record.labels)
+    ? record.labels.filter(
+        (entry): entry is string => typeof entry === "string",
+      )
+    : [];
   let metadata: unknown = record.metadata;
   if (typeof metadata === "string" && metadata !== "") {
     try {
@@ -521,8 +530,8 @@ function reactionDelta(
 }
 /**
  * The labels a row's own issue snapshot carries, as bd label strings, or
- * null when the row names none — a write that moved no label (a bare
- * metadata write) attaches no `labels`, which is how the two cases differ.
+ * null when the row carries no snapshot. An issue with no label has no
+ * `labels` in its snapshot at all, which reads as none.
  */
 function labelsAtRow(row: BdJournalRecord): string[] | null {
   const issue: unknown = row.issue;
@@ -535,8 +544,9 @@ function labelsAtRow(row: BdJournalRecord): string[] | null {
     }
   }
   const record = asRecord(snapshot);
-  const labels = record?.labels;
-  if (!Array.isArray(labels)) return null;
+  if (record === null) return null;
+  const labels = record.labels;
+  if (!Array.isArray(labels)) return [];
   return labels.filter((entry): entry is string => typeof entry === "string");
 }
 /**
@@ -693,6 +703,121 @@ export function createMoveLedger(codec: MetadataCodec): MoveLedger {
     },
   };
 }
+/** What a diff needs of the message as it stood before a row. */
+type PriorState = Pick<
+  MessageView,
+  "id" | "thread" | "deleted" | "revision" | "labels" | "reactions"
+> & {
+  /** The text, hashed: a diff only asks whether it changed. */
+  text: string;
+};
+
+function digest(text: string): string {
+  return createHash("sha256").update(text).digest("base64");
+}
+
+function stateOf(view: MessageView): PriorState {
+  return {
+    id: view.id,
+    thread: view.thread,
+    deleted: view.deleted,
+    revision: view.revision,
+    labels: view.labels,
+    reactions: view.reactions,
+    text: digest(view.text),
+  };
+}
+
+/** One issue as a journal row left it. */
+export interface HistoryEntry {
+  seq: number;
+  /**
+   * True while the write that made the message is still landing: its bare
+   * create, and a task's rows before its first stamped move. What those rows
+   * change was already said by `message.posted`.
+   */
+  setup: boolean;
+  /** The message, or null while the issue is a bare create. */
+  state: PriorState | null;
+}
+
+/**
+ * Each message's states in journal order, so a row is diffed against the
+ * row before it and not against whatever some reader classified last. Every
+ * reader, retry, and restarted process then hears the same event for a row.
+ *
+ * Rows go in by journal order: the poller reads the journal from its start,
+ * and a page read past the poller adds its own rows. A row already in is
+ * ignored, and one that leaves the state as it was takes no memory.
+ */
+export interface MessageHistory {
+  observe(row: BdJournalRecord): void;
+  /** The issue as it stood before the row at `seq`, or null when unknown. */
+  before(issueId: string, seq: number): HistoryEntry | null;
+  /** The newest seq observed: 0 before any. */
+  readonly through: number;
+}
+
+export function createMessageHistory(deps: {
+  codec: MetadataCodec;
+  labels: LabelsApi;
+}): MessageHistory {
+  const entries = new Map<string, HistoryEntry[]>();
+  let through = 0;
+  return {
+    get through() {
+      return through;
+    },
+    observe(row) {
+      if (row.seq <= through) return;
+      through = row.seq;
+      const snapshot = snapshotOf(row);
+      if (snapshot === null) return;
+      const own = entries.get(row.issueId);
+      const last = own?.at(-1);
+      const read = issueToMessage(snapshot.issue, {
+        codec: deps.codec,
+        labels: deps.labels,
+        authorFor: () => null,
+        bdLabels: snapshot.labels,
+      });
+      let entry: HistoryEntry;
+      if (read.ok) {
+        const metadata = snapshot.issue.metadata;
+        entry = {
+          seq: row.seq,
+          setup:
+            last?.setup === true &&
+            readMv(deps.codec, metadata) !== null &&
+            readMove(deps.codec, metadata) === null,
+          state: stateOf(read.value),
+        };
+      } else if (row.op === "create") {
+        entry = { seq: row.seq, setup: true, state: null };
+      } else {
+        return;
+      }
+      if (
+        last !== undefined &&
+        last.setup === entry.setup &&
+        JSON.stringify(last.state) === JSON.stringify(entry.state)
+      ) {
+        return;
+      }
+      if (own === undefined) entries.set(row.issueId, [entry]);
+      else own.push(entry);
+    },
+    before(issueId, seq) {
+      const own = entries.get(issueId) ?? [];
+      for (let at = own.length - 1; at >= 0; at -= 1) {
+        const entry = own[at]!;
+        if (entry.seq < seq) return entry;
+      }
+      return null;
+    },
+  };
+}
+
 /** A channel rename record stamped onto the backend state issue's metadata. */
 interface ChannelRenameRecord {
   n: string;
@@ -753,7 +878,7 @@ function taskEvents(
   view: MessageView,
   authorFor: AuthorLookup,
   ledger: MoveLedger | undefined,
-  prior: MessageView | null,
+  prior: PriorState | null,
 ): TranslatedEvent[] {
   const metadata = metadataAtRow(row);
   const move = readMove(codec, metadata);
@@ -851,16 +976,23 @@ export function createEventTranslator(deps: TranslatorDeps): EventTranslator {
     ) {
       return { kind: "noop" };
     }
-    const prior = seen.get(row.issueId) ?? null;
+    const cached = seen.get(row.issueId) ?? null;
+    const before = deps.history?.before(row.issueId, row.seq) ?? null;
+    const prior =
+      deps.history !== undefined
+        ? (before?.state ?? null)
+        : cached === null
+          ? null
+          : stateOf(cached);
     // A replayed bare create the consumer has already classified: the
     // cached state answers the row, no spawn spent. Every walk from below
     // the create row would otherwise re-read the issue live for an answer
     // this consumer already holds — on a loaded box that is two bd
     // invocations per row per walk, and from-zero walks replay rows.
-    if (row.op === "create" && prior !== null && bareCreateRow(row)) {
+    if (row.op === "create" && cached !== null && bareCreateRow(row)) {
       // Replayed, so already synthesized: the cached state answers, and no
       // task events again on top of it.
-      return { kind: "event", view: postedEvent(row, prior, authorFor) };
+      return { kind: "event", view: postedEvent(row, cached, authorFor) };
     }
     if (row.op === "update" && deps.codec !== undefined) {
       const rename = readChannelRename(deps.codec, metadataAtRow(row));
@@ -944,14 +1076,19 @@ export function createEventTranslator(deps: TranslatorDeps): EventTranslator {
           : { ...view, labels: deps.labels.fromBdLabels(atRow) };
     seen.set(row.issueId, labeled);
     if (row.op === "update") {
-      const base = classifyUpdate(row, prior ?? null, labeled);
+      // The rows of the write that made the message say nothing of their
+      // own: `message.posted` already carried what they set.
+      const base: RowOutcome =
+        before?.setup === true
+          ? { kind: "noop" }
+          : classifyUpdate(row, prior, labeled);
       // A task's state can move with no message-visible delta (a renewal is
       // metadata alone), so the move rides even a no-op base row. A
       // translator without the codec (a watcher's) carries no task events.
       const moves =
         deps.codec === undefined
           ? []
-          : taskEvents(deps.codec, row, view, authorFor, ledger, prior ?? null);
+          : taskEvents(deps.codec, row, view, authorFor, ledger, prior);
       if (base.kind === "event") {
         return {
           kind: "event",
@@ -987,7 +1124,7 @@ export function createEventTranslator(deps: TranslatorDeps): EventTranslator {
   }
   function classifyUpdate(
     row: BdJournalRecord,
-    prior: MessageView | null,
+    prior: PriorState | null,
     view: MessageView,
   ): RowOutcome {
     if (prior === null) {
@@ -1016,7 +1153,7 @@ export function createEventTranslator(deps: TranslatorDeps): EventTranslator {
         view: deletedEvent(row, view.id, view.thread, authorFor, view),
       };
     }
-    if (view.text !== prior.text || view.revision > prior.revision) {
+    if (digest(view.text) !== prior.text || view.revision > prior.revision) {
       return { kind: "event", view: editedEvent(row, view, authorFor) };
     }
     const labels = labelsDelta(prior.labels, view.labels);
@@ -1059,6 +1196,8 @@ export interface EventPoller {
   readonly status: PollerStatus;
   /** Warnings observed so far, newest last; the disabled fix names the flag. */
   readonly warnings: readonly JournalWarning[];
+  /** Whether the newest tail cycle failed to read the journal. */
+  readonly failing: boolean;
   /** The newest journal seq seen raw, as a cursor string; "0" before any. */
   head(): string;
   /** Begin the background tail loop. Nothing runs before this. */
@@ -1111,7 +1250,11 @@ export function createEventPoller(deps: EventPollerDeps): EventPoller {
    * reads costs nothing but that.
    */
   const IDLE_CADENCE_FLOOR_MS = 1_000;
+  /** The longest a journal that keeps failing waits between reads. */
+  const FAILURE_CADENCE_CAP_MS = 15_000;
   const translator = createEventTranslator(deps);
+  /** Tail cycles failed in a row. */
+  let failures = 0;
   let status: PollerStatus = "idle";
   let rawHead = "0";
   /**
@@ -1160,7 +1303,14 @@ export function createEventPoller(deps: EventPollerDeps): EventPoller {
         timer = undefined;
         if (!stopped && pending === null) void runCycle();
       },
-      tight ? cadenceMs : idleCadenceMs,
+      failures > 0
+        ? Math.max(
+            cadenceMs,
+            Math.min(FAILURE_CADENCE_CAP_MS, cadenceMs * 2 ** failures),
+          )
+        : tight
+          ? cadenceMs
+          : idleCadenceMs,
     );
     timer.unref?.();
   }
@@ -1185,6 +1335,10 @@ export function createEventPoller(deps: EventPollerDeps): EventPoller {
       if (head > waiter.cursor) release(waiter, true);
     }
   }
+  function observe(row: BdJournalRecord): void {
+    deps.ledger?.observe(row);
+    deps.history?.observe(row);
+  }
   /**
    * One tail cycle. At most one runs at a time: a call while one is in
    * flight rides the in-flight promise instead of stacking a new cycle, so
@@ -1195,6 +1349,7 @@ export function createEventPoller(deps: EventPollerDeps): EventPoller {
     pending = (async () => {
       /** Whether the cycle read rows: the tight cadence follows movement. */
       let moved = false;
+      let failed = false;
       try {
         if (checkpoint === null) {
           // Start at the head: one probe read places the checkpoint past
@@ -1202,8 +1357,17 @@ export function createEventPoller(deps: EventPollerDeps): EventPoller {
           // stays servable — a read anchors on its own cursor and tails the
           // journal directly — so the rows below the head are skipped here
           // rather than translated one spawn at a time.
-          const probe = await deps.tail("0");
+          let probe = await deps.tail("0");
           if (stopped) return;
+          if (probe.kind === "truncated") {
+            // Retention cut the journal's start: say so, then read what it
+            // still holds, or the rows below the head would stay unknown to
+            // the ledger and the history.
+            for (const fn of truncatedSubs)
+              fn({ floor: probe.floor, head: probe.head });
+            probe = await deps.tail(String(Math.max(0, probe.floor - 1)));
+            if (stopped) return;
+          }
           if (probe.kind === "records") {
             status = "live";
             // An empty records page still says the journal is enabled: it
@@ -1212,9 +1376,7 @@ export function createEventPoller(deps: EventPollerDeps): EventPoller {
             journalEnabledSeen = true;
             // The probe read the journal whole: everything it saw is the
             // ledger's to know, whatever cursors readers bring later.
-            if (deps.ledger !== undefined) {
-              for (const row of probe.events) deps.ledger.observe(row);
-            }
+            for (const row of probe.events) observe(row);
             rawHead = probe.cursor;
             const head = Number(probe.cursor);
             checkpoint = Number.isSafeInteger(head) && head > 0 ? head : 0;
@@ -1269,9 +1431,7 @@ export function createEventPoller(deps: EventPollerDeps): EventPoller {
           // below must not pin it: a held bare create waits on its
           // classification, not on the journal's word about the rows after
           // it.
-          if (deps.ledger !== undefined) {
-            for (const row of page.events) deps.ledger.observe(row);
-          }
+          for (const row of page.events) observe(row);
           // Row classification serves this poller's own subscribers; the
           // feed's readers and the claim scans consume only the raw head.
           // With nobody listening, translating rows — and the enrichment
@@ -1332,10 +1492,23 @@ export function createEventPoller(deps: EventPollerDeps): EventPoller {
           }
         }
         return;
-      } catch {
-        // A failed read keeps the checkpoint and retries next cadence; the
-        // consumer never crashes on one bad invocation.
+      } catch (error) {
+        // A failed read keeps the checkpoint and retries, further apart each
+        // time; the consumer never crashes on one bad invocation. A second
+        // failure in a row is no hiccup, and is said once.
+        failed = true;
+        if (
+          failures > 0 &&
+          !warnings.some((entry) => entry.code === "journal_unreadable")
+        ) {
+          warnings.push({
+            code: "journal_unreadable",
+            message: `the events journal could not be read: ${error instanceof Error ? error.message : String(error)}`,
+            fix: "run `bd events tail --since 0 --json` in the tracker directory and fix what it reports",
+          });
+        }
       } finally {
+        failures = failed ? failures + 1 : 0;
         pending = null;
         // The loop self-schedules: a cycle that saw movement — or that has
         // anyone waiting on it — is followed by the tight cadence; a quiet
@@ -1426,6 +1599,9 @@ export function createEventPoller(deps: EventPollerDeps): EventPoller {
     },
     get warnings() {
       return warnings;
+    },
+    get failing() {
+      return failures > 0;
     },
     head,
     noteAnswered,

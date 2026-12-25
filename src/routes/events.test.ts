@@ -1,5 +1,10 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { HttpError, type Caller, type EventsPage } from "@vercel/board";
+import {
+  HttpError,
+  type BoardEventView,
+  type Caller,
+  type EventsPage,
+} from "@vercel/board";
 import { BdTransport } from "../bd/transport.ts";
 import {
   applyDelete,
@@ -129,6 +134,18 @@ async function post(
     "--json",
   ]);
   const id = issueIdOf(created);
+  if (options?.labels !== undefined) {
+    // Before the metadata, as the backend's own posts write them.
+    const entries = Object.entries(options.labels).sort(([a], [b]) =>
+      a < b ? -1 : 1,
+    );
+    const rendered = entries
+      .map(([name, value]) => (value === "" ? name : `${name}=${value}`))
+      .join(",");
+    if (rendered !== "") {
+      await runOk(rig_.fixture, ["label", "add", id, rendered]);
+    }
+  }
   const meta = initialMessageMeta({
     channel,
     thread: options?.thread ?? id,
@@ -142,17 +159,6 @@ async function post(
     encode(meta),
     "--json",
   ]);
-  if (options?.labels !== undefined) {
-    const entries = Object.entries(options.labels).sort(([a], [b]) =>
-      a < b ? -1 : 1,
-    );
-    const rendered = entries
-      .map(([name, value]) => (value === "" ? name : `${name}=${value}`))
-      .join(",");
-    if (rendered !== "") {
-      await runOk(rig_.fixture, ["label", "add", id, rendered]);
-    }
-  }
   return { id, meta };
 }
 
@@ -421,16 +427,11 @@ describe("events long-poll", () => {
   bdOnly(
     "truncation mid-poll answers invalid_cursor instead of hanging",
     async () => {
-      // The hold spans the whole test on purpose. Probed bd behavior
-      // (bd 1.3.4): `events tail --since 0` answers the truncation envelope
-      // once records below the retained floor are pruned, but `--since N ≥ 1`
-      // answers the records above the floor normally — a cursor that has
-      // already risen past the held row can never see the truncation. Under
-      // load the prune (three bd invocations) lands long after a short hold
-      // releases, so the anchor must outlive the prune for the mid-poll
-      // truncation to be observable at all: the waiter stays anchored below
-      // the head, the prune lands whenever it lands, and the next read
-      // answers typed.
+      // The hold spans the whole test on purpose: it keeps the waiter anchored
+      // at 0. A cursor that had risen to the head could never see the cut (bd
+      // 1.3.4 answers truncation only to a read from below the oldest record
+      // it kept), and under load the prune's three bd invocations land long
+      // after a short hold releases.
       const r = await rig({ holdMs: 300_000 });
       // A bare create keeps the poll's cursor anchored below the journal head.
       await runOk(r.fixture, [
@@ -536,6 +537,79 @@ describe("events long-poll", () => {
     ]);
     expect(afterDelete.events[0]?.message?.id).toBe(deleted.id);
     expect(afterDelete.events[0]?.message?.deleted).toBeTrue();
+  }, 120_000);
+
+  test("every reader hears the same event for a row: a second one, a retry, and one after a restart", async () => {
+    const r = await rig();
+    let message = await post(r, "dev", "original text", {
+      labels: { pr: "7" },
+    });
+    message = await edit(r, message, "edited once");
+    message = await react(r, message, "eyes", "reviewer");
+    await runOk(r.fixture, ["label", "add", message.id, "color=red"]);
+    message = await react(r, message, "tada", "reviewer");
+    message = await del(r, message);
+    const said: BoardEventView["type"][] = [
+      "message.posted",
+      "message.edited",
+      "reaction.added",
+      "labels.changed",
+      "reaction.added",
+      "message.deleted",
+    ];
+
+    const first = await events(r, { after: "0" });
+    expect(first.events.map((entry) => entry.type)).toEqual(said);
+    const again = await events(r, { after: "0" });
+    expect(again.events.map((entry) => entry.type)).toEqual(said);
+    for (const [index, entry] of first.events.entries()) {
+      const rest = await events(r, { after: entry.cursor });
+      expect(rest.events.map((one) => one.type)).toEqual(said.slice(index + 1));
+    }
+
+    // A new process, resumed mid-feed before its poller has read anything.
+    const restarted = createEventRoutes({
+      transport: r.transport,
+      codec,
+      labels: createLabels(),
+      cadenceMs: 100,
+    });
+    cleanups.push(() => {
+      void restarted.poller.stop();
+    });
+    const resumed = await restarted.events(
+      caller,
+      { after: first.events[1]!.cursor },
+      new AbortController().signal,
+    );
+    expect(resumed.events.map((entry) => entry.type)).toEqual(said.slice(2));
+  }, 180_000);
+
+  test("an older message anchors past its own post after a newer one was placed", async () => {
+    const r = await rig();
+    const older = await post(r, "dev", "older");
+    const newer = await post(r, "dev", "newer");
+    const last = await post(r, "dev", "last");
+    const ids = async (after: string): Promise<(string | undefined)[]> =>
+      (await events(r, { after })).events.map((entry) => entry.message?.id);
+    expect(await ids(newer.id)).toEqual([last.id]);
+    expect(await ids(older.id)).toEqual([newer.id, last.id]);
+  }, 120_000);
+
+  test("a cursor past the journal's head answers invalid_cursor", async () => {
+    const r = await rig();
+    await post(r, "dev", "the only post");
+    const error = httpErrorOf(
+      await events(r, { after: "5000", wait: 0 }).catch(
+        (caught: unknown): unknown => caught,
+      ),
+    );
+    expect(error.status).toBe(400);
+    expect(error.code).toBe("invalid_cursor");
+    expect(error.hint).toContain("re-baseline");
+    // The head itself is a cursor like any other.
+    const page = await events(r, { after: "0" });
+    expect((await events(r, { after: page.cursor })).events).toEqual([]);
   }, 120_000);
 
   test("filters narrow the feed: channel, re, and label", async () => {

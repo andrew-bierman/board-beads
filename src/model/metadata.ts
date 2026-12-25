@@ -173,6 +173,32 @@ const isJsonValue = (value: unknown): value is JsonValue => {
   return false;
 };
 
+/** The metadata key naming the writer of an issue the tracker credits to no one. */
+export function authorKeyOf(namespace: string): string {
+  return `${namespace}.author`;
+}
+
+/**
+ * The bd actor slug that wrote an issue: bd's own `created_by`, else the one
+ * its metadata names. `bd batch` records no creator, whoever runs it.
+ */
+export function creatorOf(
+  namespace: string,
+  createdBy: unknown,
+  metadata: unknown,
+): string | null {
+  if (typeof createdBy === "string" && createdBy !== "") return createdBy;
+  if (
+    metadata === null ||
+    typeof metadata !== "object" ||
+    Array.isArray(metadata)
+  ) {
+    return null;
+  }
+  const named = (metadata as Record<string, unknown>)[authorKeyOf(namespace)];
+  return typeof named === "string" && named !== "" ? named : null;
+}
+
 /** Build a message's first metadata state: version 1, revision 1, nothing deleted. */
 export function initialMessageMeta(input: {
   channel: string;
@@ -258,8 +284,9 @@ export function applyDelete(meta: MessageMeta): MessageMeta {
 }
 
 /**
- * A reaction: version grows, revision doesn't. Board folds every reaction event, so the
- * bump is unconditional — the fold dedupes the actor list, the version tracks the event.
+ * A reaction: version grows, revision doesn't. Adding one that is there, or
+ * removing one that isn't, changes nothing and answers `meta` itself; an emoji
+ * its last actor took back leaves no key behind.
  */
 export function applyReaction(
   meta: MessageMeta,
@@ -267,16 +294,19 @@ export function applyReaction(
   actor: string,
   remove?: boolean,
 ): MessageMeta {
-  const current = meta.reactions[emoji] ?? [];
+  const current = Object.hasOwn(meta.reactions, emoji)
+    ? (meta.reactions[emoji] ?? [])
+    : [];
+  if (current.includes(actor) !== (remove ?? false)) return meta;
   const actors = remove
     ? current.filter((a) => a !== actor)
-    : current.includes(actor)
-      ? current
-      : [...current, actor];
+    : [...current, actor];
+  const { [emoji]: _, ...others } = meta.reactions;
   return {
     ...meta,
     version: meta.version + 1,
-    reactions: { ...meta.reactions, [emoji]: actors },
+    reactions:
+      actors.length === 0 ? others : { ...meta.reactions, [emoji]: actors },
   };
 }
 

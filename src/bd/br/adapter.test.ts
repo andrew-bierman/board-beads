@@ -3,18 +3,37 @@
  * br has no field of its own, and the races its compare-and-set writes
  * must win. Runs whatever BB_ENGINE says, and skips when br isn't installed.
  */
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  test,
+} from "bun:test";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+  appendFileSync,
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   createBdFixture,
   type BdFixture,
 } from "../../../test/helpers/bd-fixture.ts";
-import { BdLostGuardError, BdClaimRaceError } from "../errors.ts";
+import {
+  BdClaimRaceError,
+  BdLostGuardError,
+  BdTransportError,
+} from "../errors.ts";
 import { BdTransport } from "../transport.ts";
 import { detectEngine, resolveEngine } from "../engine.ts";
+import { appendJournal, tailJournal, type JournalEntry } from "./journal.ts";
 import { decodeBrLabel, encodeBrLabel } from "./labels.ts";
 
 const hasBr = spawnSync("br", ["--version"]).status === 0;
@@ -285,4 +304,91 @@ withBr("br engine (real br)", () => {
     ).rejects.toThrow();
     expect(await listed()).not.toContain("batch canary");
   }, 60_000);
+
+  test("a claim's lease shows only while the claim is held", async () => {
+    const id = (await alice.create({ title: "lease ends" })).id;
+    await alice.claim(id);
+    await alice.close(id);
+    const shown = await alice.run(["show", id, "--json"]);
+    expect(
+      (shown.data as Record<string, unknown>[])[0]?.lease_expires_at,
+    ).toBeUndefined();
+  }, 30_000);
+
+  test("a list filter the engine doesn't know is refused, not ignored", async () => {
+    await expect(
+      alice.run(["list", "--created-after", "2026-01-01", "--json"]),
+    ).rejects.toThrow("--created-after");
+  }, 30_000);
+
+  test("an events journal that can't be written fails typed", async () => {
+    const other = await createBdFixture(undefined, { engine: "br" });
+    try {
+      writeFileSync(join(other.dir, ".beads", "bb"), "in the way");
+      const writer = new BdTransport({
+        dir: other.dir,
+        actor: "x",
+        journal: true,
+      });
+      await expect(writer.create({ title: "x" })).rejects.toBeInstanceOf(
+        BdTransportError,
+      );
+    } finally {
+      other.close();
+    }
+  }, 30_000);
+});
+
+describe("br events journal file", () => {
+  const entry = (id: string): JournalEntry => ({
+    op: "update",
+    issue_id: id,
+    actor: "x",
+    issue: null,
+  });
+  let dir: string;
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), "board-beads-journal-"));
+    mkdirSync(join(dir, ".beads"));
+  });
+  afterEach(() => rmSync(dir, { recursive: true, force: true }));
+  const file = (name: string): string => join(dir, ".beads", "bb", name);
+
+  test("a writer killed before it moved the head doesn't make a sequence repeat", async () => {
+    await appendJournal(dir, [entry("a"), entry("b")]);
+    writeFileSync(file("events.head"), "1\n");
+    await appendJournal(dir, [entry("c")]);
+    expect(tailJournal(dir, 0).map((line) => line.seq)).toEqual([1, 2, 3]);
+    rmSync(file("events.head"));
+    await appendJournal(dir, [entry("d")]);
+    expect(tailJournal(dir, 3).map((line) => line.issue_id)).toEqual(["d"]);
+  });
+
+  test("a line torn by a killed writer doesn't swallow the next record", async () => {
+    await appendJournal(dir, [entry("a")]);
+    appendFileSync(file("events.jsonl"), '{"seq":2,"ts":"20');
+    await appendJournal(dir, [entry("b")]);
+    expect(
+      tailJournal(dir, 0).map((line) => [line.seq, line.issue_id]),
+    ).toEqual([
+      [1, "a"],
+      [2, "b"],
+    ]);
+  });
+
+  test("a last record longer than one read still gives its sequence", async () => {
+    await appendJournal(dir, [{ ...entry("big"), issue: "x".repeat(300_000) }]);
+    rmSync(file("events.head"));
+    await appendJournal(dir, [entry("next")]);
+    expect(tailJournal(dir, 1).map((line) => line.seq)).toEqual([2]);
+  });
+
+  test("a long journal reads whole on the first tail", async () => {
+    await appendJournal(dir, [entry("a")]);
+    const count = 300_000;
+    const lines: string[] = [];
+    for (let seq = 2; seq <= count; seq += 1) lines.push(`{"seq":${seq}}`);
+    appendFileSync(file("events.jsonl"), `${lines.join("\n")}\n`);
+    expect(tailJournal(dir, 0)).toHaveLength(count);
+  });
 });

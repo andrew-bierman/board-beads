@@ -78,7 +78,12 @@ import { wholeList, type BdResult } from "../bd/transport.ts";
 import type { AttachmentResolver } from "./files.ts";
 import { createLabels } from "../model/labels.ts";
 import { deriveTitle } from "../model/message.ts";
-import { METADATA_BYTE_LIMIT, initialMessageMeta } from "../model/metadata.ts";
+import {
+  METADATA_BYTE_LIMIT,
+  authorKeyOf,
+  creatorOf,
+  initialMessageMeta,
+} from "../model/metadata.ts";
 import type {
   BdIssue,
   JsonValue,
@@ -88,6 +93,7 @@ import type {
   MetadataCodec,
 } from "../model/types.ts";
 import type { BoardStore } from "./threads.ts";
+import { guardBdRoutes } from "./unavailable.ts";
 import type { EventPoller } from "../events/poller.ts";
 import {
   createLeaseTimers,
@@ -297,6 +303,16 @@ function trackerFrozen(error: unknown): HttpError {
   );
 }
 
+/** Whether bd refused a write because another actor holds the claim. */
+function isClaimRefusal(error: unknown): boolean {
+  return (
+    error instanceof Error &&
+    (error.name === "BdClaimRaceError" ||
+      error.name === "BdLostGuardError" ||
+      error.name === "BdNotHolderError")
+  );
+}
+
 function internalAt(message: string): HttpError {
   return new HttpError(500, "internal", message);
 }
@@ -411,7 +427,7 @@ function decodeTaskRow(codec: MetadataCodec, raw: unknown): TaskRow | null {
     metadata,
     createdAt: typeof row.created_at === "string" ? row.created_at : "",
     updatedAt: typeof row.updated_at === "string" ? row.updated_at : "",
-    createdBy: typeof row.created_by === "string" ? row.created_by : null,
+    createdBy: creatorOf(codec.namespace, row.created_by, metadata),
     seq,
   };
 }
@@ -587,6 +603,8 @@ export function createTaskRoutes(
   async function taskEntryById(id: string): Promise<TaskEntry | null> {
     const found = await rowsOf(["list", "--all", "--id", id]);
     for (const row of found) {
+      // bd splits the flag on commas: only the row the whole id names counts.
+      if (row.id !== id) continue;
       const entry = entryOfRow(row);
       if (entry !== null) return entry;
     }
@@ -923,7 +941,8 @@ export function createTaskRoutes(
   /** Whether a claim's lease has run out. */
   function lapsed(entry: TaskEntry, now: number): boolean {
     const claim = entry.meta.claim;
-    return claim !== null && Date.parse(claim.until) <= now;
+    // An end that doesn't parse is no lease: the claim is over, not eternal.
+    return claim !== null && !(Date.parse(claim.until) > now);
   }
 
   /** A task's state as claims and lists take it: a lapsed claim is ready. */
@@ -961,6 +980,14 @@ export function createTaskRoutes(
     const epoch = entry.meta.claim?.epoch ?? 0;
     const satisfied = await needsSatisfied(entry.task.needs);
     const state: TaskState = satisfied ? "ready" : "waiting";
+    // A finish that closed the issue and never landed its record leaves the
+    // task claimed on a closed issue, which bd neither unclaims nor claims.
+    if (entry.row.status === "closed") {
+      await store.run(
+        ["update", id, "--status", "open", "--json"],
+        store.systemActor,
+      );
+    }
     if (holderSlug !== null) {
       await store
         .run(["unclaim", id, "--if-assignee", holderSlug, "--json"], holderSlug)
@@ -998,14 +1025,71 @@ export function createTaskRoutes(
         claim.epoch !== epoch
       )
         return;
-      if (Date.parse(claim.until) > Date.now()) return;
+      if (!lapsed(entry, Date.now())) {
+        // A timer may fire a hair early: it goes again at the real end.
+        timers.arm(id, epoch, Date.parse(claim.until));
+        return;
+      }
       await expireClaim(entry, entry.row.assignee);
     });
+  }
+
+  /** A task in a channel the caller can't read answers as one that isn't there. */
+  function ensureReadable(identity: RouteIdentity, entry: TaskEntry): void {
+    if (identity.access.readable(channelOf(entry.row))) return;
+    throw new HttpError(
+      404,
+      "message_not_found",
+      `message not found: ${entry.row.id}`,
+    );
+  }
+
+  /**
+   * What a refused bd write on a held claim answers. bd names a lost holder
+   * only in prose, so the issue itself is asked: another holder is
+   * `claim_lost`; anything else (a timeout, a lock, a refused close) is the
+   * tracker's failure, and the claim stands for a retry.
+   */
+  async function claimWriteFailed(
+    id: string,
+    slug: string,
+    error: unknown,
+  ): Promise<unknown> {
+    if (error instanceof Error && error.name === "BdFrozenError")
+      return trackerFrozen(error);
+    if (isClaimRefusal(error)) return claimLost(id);
+    const now = await taskEntryById(id).catch(() => null);
+    if (now !== null && now.row.assignee !== slug) return claimLost(id);
+    return error;
+  }
+
+  /**
+   * Close a finished task's issue as its claim's holder. A retry whose first
+   * try closed it already, and lost the record write after, closes nothing.
+   */
+  async function closeIssue(
+    entry: TaskEntry,
+    slug: string,
+    reason: string | undefined,
+  ): Promise<void> {
+    if (entry.row.status === "closed") return;
+    const id = entry.row.id;
+    // The task's edges go first: bd's close refuses on a blocked issue, and
+    // the record, not bd's graph, says what a task waits for.
+    await clearDeps(id, entry.task.needs, slug);
+    const args = ["close", id, "--json"];
+    if (reason !== undefined) args.push("--reason", reason);
+    try {
+      await store.run(args, slug);
+    } catch (error) {
+      throw await claimWriteFailed(id, slug, error);
+    }
   }
 
   /** The caller changes the task as its owner, or manage does. */
   function owns(identity: RouteIdentity, entry: TaskEntry): void {
     const channel = channelOf(entry.row);
+    ensureReadable(identity, entry);
     // A caller the board resolved itself (a verified principal with grants)
     // may change any task `manage` in the channel covers. A deployment
     // profile (`as(name)`) is its own principal beside every other: manage
@@ -1058,6 +1142,10 @@ export function createTaskRoutes(
     ) {
       throw taskFinished(id, entry.task.state);
     }
+    if (entry.row.status === "closed" && entry.task.state === "ready") {
+      // Closed in bd around the board: bd refuses its claim outright.
+      throw taskFinished(id, "closed");
+    }
     if (entry.task.for !== null && !assignedTo(entry.task, identity)) {
       throw conflict("task_assigned", `${id} is assigned to ${entry.task.for}`);
     }
@@ -1107,6 +1195,20 @@ export function createTaskRoutes(
         if (fresh === null) throw notATask(id);
         claimable(fresh, identity, Date.now());
 
+        // The record says no one holds it. A board actor still assigned in bd
+        // is what an interrupted claim or expiry left, and would refuse every
+        // other claimer; a holder the board doesn't know keeps the issue.
+        const stranded = fresh.row.assignee;
+        if (stranded !== null && stranded !== slug) {
+          if (store.authorForSlug(stranded) === null) {
+            throw taskClaimed(id, null);
+          }
+          await store.run(
+            ["unclaim", id, "--if-assignee", stranded, "--json"],
+            stranded,
+          );
+        }
+
         // bd's atomic claim arbitrates the race: the loser's subprocess
         // exits 1 ("already claimed by") or 13 (lost guard).
         let claimed: BdResult;
@@ -1138,23 +1240,36 @@ export function createTaskRoutes(
             { type: "task.claimed", state: "claimed", from: fresh.task.state },
           ],
         };
-        await updateTask(
-          id,
-          slug,
-          {
-            [`${ns}.epoch`]: epoch,
-            [`${ns}.claim`]: { epoch, token: hashToken(input.token), until },
-            [taskKey]: encodeTaskRecord({ ...fresh.task, state }),
-            [mvKeyOf(ns)]: move.n,
-          },
-          stateMoves(fresh.row, state),
-        );
-        await stampMove(id, slug, move);
+        try {
+          await updateTask(
+            id,
+            slug,
+            {
+              [`${ns}.epoch`]: epoch,
+              [`${ns}.claim`]: { epoch, token: hashToken(input.token), until },
+              [taskKey]: encodeTaskRecord({ ...fresh.task, state }),
+              [mvKeyOf(ns)]: move.n,
+            },
+            stateMoves(fresh.row, state),
+          );
+        } catch (error) {
+          // bd holds the claim and the record may not say so: hand bd's half
+          // back, unless the write landed after all and its lease will end it.
+          const left = await taskEntryById(id).catch(() => null);
+          if (left !== null && left.meta.claim?.epoch !== epoch) {
+            await store
+              .run(["unclaim", id, "--if-assignee", slug, "--json"], slug)
+              .catch(() => undefined);
+          }
+          throw error;
+        }
+        // The claim stands from here, whatever its stamp comes to.
         timers.arm(id, epoch, Date.parse(until));
         const measured = ttl.ok ? ttl.value.ttlMs : measuredTtlMs;
         if (measured !== null && Date.parse(until) > Date.now() + measured) {
           startKeepAlive(id, epoch, slug, measured, Date.parse(until));
         }
+        await stampMove(id, slug, move);
         const updated = await taskEntryById(id);
         return { ok: true as const, entry: updated ?? fresh, claim };
       });
@@ -1452,31 +1567,6 @@ export function createTaskRoutes(
     });
   }
 
-  /** The single-flight map for claim attempts: per candidate, per caller. */
-  const inFlight = new Map<
-    string,
-    Promise<
-      | { ok: true; entry: TaskEntry; claim: TaskClaim }
-      | { ok: false; race: true }
-    >
-  >();
-
-  function singleFlight<T>(key: string, run: () => Promise<T>): Promise<T> {
-    const pending = inFlight.get(key) as Promise<T> | undefined;
-    if (pending !== undefined) return pending;
-    const started = run().finally(() => {
-      inFlight.delete(key);
-    });
-    inFlight.set(
-      key,
-      started as unknown as Promise<
-        | { ok: true; entry: TaskEntry; claim: TaskClaim }
-        | { ok: false; race: true }
-      >,
-    );
-    return started;
-  }
-
   /** One claimReadyTask scan: claim the best candidate, or none. */
   async function claimNext(input: {
     identity: RouteIdentity;
@@ -1502,7 +1592,28 @@ export function createTaskRoutes(
         ? channel === path || channel.startsWith(`${path}/`)
         : channel === path;
 
-    const entries = await scanTaskEntries();
+    let entries = await scanTaskEntries();
+    // A waiter whose needs all completed is ready, though the write that
+    // should have said so was lost: the scan holds every task, so it knows.
+    const completed = new Set(
+      entries
+        .filter((entry) => entry.task.state === "completed")
+        .map((entry) => entry.row.id),
+    );
+    const missed = entries.filter(
+      (entry) =>
+        entry.task.state === "waiting" &&
+        inChannel(channelOf(entry.row)) &&
+        entry.task.needs.every((need) => completed.has(need)),
+    );
+    if (missed.length > 0) {
+      let readied = false;
+      for (const entry of missed) {
+        readied =
+          (await readyWaiter(entry.row.id).catch(() => false)) || readied;
+      }
+      if (readied) entries = await scanTaskEntries();
+    }
     const now = Date.now();
     const candidates: { entry: TaskEntry; assigned: boolean }[] = [];
     for (const entry of entries) {
@@ -1531,18 +1642,16 @@ export function createTaskRoutes(
     });
 
     for (const candidate of candidates) {
-      const outcome = await singleFlight(
-        `${candidate.entry.row.id}:${identity.principalId}`,
-        () =>
-          claimOne({
-            identity,
-            slug: input.slug,
-            entry: candidate.entry,
-            leaseSeconds: input.leaseSeconds,
-            token: input.token,
-            refusalsRace: true,
-          }),
-      );
+      // Each call claims for itself, one principal's two workers included:
+      // the issue's gate lets one land, and the other hears it claimed.
+      const outcome = await claimOne({
+        identity,
+        slug: input.slug,
+        entry: candidate.entry,
+        leaseSeconds: input.leaseSeconds,
+        token: input.token,
+        refusalsRace: true,
+      });
       if (outcome.ok)
         return { task: viewOf(outcome.entry), claim: outcome.claim };
       // A race or a refusal: the next candidate, inside the same wait.
@@ -1552,7 +1661,7 @@ export function createTaskRoutes(
 
   // -- the routes -----------------------------------------------------------
 
-  return {
+  const routes: Partial<ProtocolMethods> = {
     /** Tasks the caller reads, oldest first, a page at a time. */
     async tasks(caller, query): Promise<Protocol["tasks"]["output"]> {
       await store.ensureReady();
@@ -1813,19 +1922,6 @@ export function createTaskRoutes(
                   Date.now() + leaseMs(input.lease),
                 ).toISOString(),
               };
-              const measured = ttl.ok ? ttl.value.ttlMs : measuredTtlMs;
-              if (
-                measured !== null &&
-                Date.parse(claim.until) > Date.now() + measured
-              ) {
-                startKeepAlive(
-                  adoptId,
-                  claim.epoch,
-                  slug,
-                  measured,
-                  Date.parse(claim.until),
-                );
-              }
               record.state = "claimed";
               const move: TaskMove = {
                 n: newMoveNonce(),
@@ -1870,8 +1966,21 @@ export function createTaskRoutes(
                 },
                 { add: [`${TASK_LABEL}=${record.state}`] },
               );
-              await stampMove(adoptId, slug, move);
               timers.arm(adoptId, claim.epoch, Date.parse(claim.until));
+              const measured = ttl.ok ? ttl.value.ttlMs : measuredTtlMs;
+              if (
+                measured !== null &&
+                Date.parse(claim.until) > Date.now() + measured
+              ) {
+                startKeepAlive(
+                  adoptId,
+                  claim.epoch,
+                  slug,
+                  measured,
+                  Date.parse(claim.until),
+                );
+              }
+              await stampMove(adoptId, slug, move);
               return;
             } catch (error) {
               if (
@@ -1931,7 +2040,7 @@ export function createTaskRoutes(
           });
         }
         return {
-          task: viewOf(entry),
+          task: await settledView(viewOf(entry)),
           ...(claim !== undefined ? { claim } : {}),
         };
       }
@@ -2072,6 +2181,7 @@ export function createTaskRoutes(
 
         let claimPatch: Record<string, JsonValue> = {};
         let claim: TaskClaim | undefined;
+        let bdTtlMs: number | null = null;
         if (claims) {
           const claimed = await store.run(
             ["update", id, "--claim", "--json"],
@@ -2083,19 +2193,7 @@ export function createTaskRoutes(
             token: input.token ?? newToken(),
             until: new Date(Date.now() + leaseMs(input.lease)).toISOString(),
           };
-          const measured = ttl.ok ? ttl.value.ttlMs : measuredTtlMs;
-          if (
-            measured !== null &&
-            Date.parse(claim.until) > Date.now() + measured
-          ) {
-            startKeepAlive(
-              id,
-              claim.epoch,
-              slug,
-              measured,
-              Date.parse(claim.until),
-            );
-          }
+          bdTtlMs = ttl.ok ? ttl.value.ttlMs : measuredTtlMs;
           claimPatch = {
             [`${ns}.epoch`]: claim.epoch,
             [`${ns}.claim`]: {
@@ -2154,13 +2252,17 @@ export function createTaskRoutes(
           ],
           slug,
         );
+        if (claim !== undefined) {
+          const untilMs = Date.parse(claim.until);
+          timers.arm(id, claim.epoch, untilMs);
+          if (bdTtlMs !== null && untilMs > Date.now() + bdTtlMs)
+            startKeepAlive(id, claim.epoch, slug, bdTtlMs, untilMs);
+        }
         await stampMove(id, slug, move);
-        if (claim !== undefined)
-          timers.arm(id, claim.epoch, Date.parse(claim.until));
         const entry = await taskEntryById(id);
         if (entry === null)
           throw internalAt("the task just created doesn't read back");
-        const made = viewOf(entry);
+        const made = await settledView(viewOf(entry));
         store.notifyMessagePosted({
           message: made,
           actorId: identity.actorId,
@@ -2214,9 +2316,10 @@ export function createTaskRoutes(
         );
       }
       for (const task of input.tasks) guardLabels(task.labels);
-
       // Idempotency first: the id names the batch it made, or this is a new one.
-      const fingerprint = canonical({ channel, tasks: input.tasks });
+      const asked = canonical({ channel, tasks: input.tasks });
+      const fingerprint = createHash("sha256").update(asked).digest("hex");
+      let begun: string[] | null = null;
       if (input.id !== undefined) {
         const prior = await readBatchRecord(input.id);
         if (prior !== null) {
@@ -2225,7 +2328,9 @@ export function createTaskRoutes(
             prior.channel === channel &&
             (input.request !== undefined
               ? prior.request === input.request
-              : prior.fingerprint === fingerprint);
+              : // Records from before the digest hold the request itself.
+                prior.fingerprint === fingerprint ||
+                prior.fingerprint === asked);
           if (!same)
             throw conflict(
               "duplicate_id",
@@ -2237,7 +2342,13 @@ export function createTaskRoutes(
             if (entry === null) continue;
             views.push(viewOf(entry));
           }
-          return { tasks: views };
+          if (
+            views.length === prior.ids.length ||
+            prior.ids.length !== input.tasks.length
+          )
+            return { tasks: views };
+          // The first try stopped partway: this one finishes its tasks.
+          begun = prior.ids;
         }
       }
 
@@ -2272,12 +2383,36 @@ export function createTaskRoutes(
             "text_too_long",
           );
         }
+        if (
+          (task.text ?? "").trim().length === 0 &&
+          (task.attachments?.length ?? 0) === 0
+        ) {
+          throw badRequest("message text is empty");
+        }
         if ((task.needs?.length ?? 0) > TASK_NEEDS_MAX) {
           throw badRequest(
             `needs: a task waits for at most ${TASK_NEEDS_MAX} tasks`,
             "invalid_needs",
           );
         }
+      }
+      const assignees = input.tasks.map((task) =>
+        ownActor(identity.principalId, task.for),
+      );
+      const carried: Attachment[][] = [];
+      for (const task of input.tasks) {
+        if ((task.attachments?.length ?? 0) === 0) {
+          carried.push([]);
+          continue;
+        }
+        if (deps.attachments === undefined) {
+          throw new HttpError(
+            501,
+            "no_files",
+            "this board keeps no files: tasks carry none here",
+          );
+        }
+        carried.push(await deps.attachments.resolve(caller, task.attachments));
       }
       // Resolve needs: a string that is a batch key is that task; else an id out here.
       const inside = input.tasks.map((task, at) => {
@@ -2349,28 +2484,30 @@ export function createTaskRoutes(
         }
       }
 
-      // One transaction carries every create: the ids are bd's to hand out.
-      const batchOps = input.tasks.map((task) => ({
-        op: "create" as const,
-        type: "task",
-        priority: 2,
-        title: deriveTitle(task.text ?? ""),
-      }));
-      const batch = await store.transport.batch(batchOps);
-      const createdIds = batch.results
-        .filter((one) => one.op === "create")
-        .map((one) => one.target);
-      if (createdIds.length !== input.tasks.length) {
-        throw internalAt(
-          `bd batch made ${createdIds.length} of ${input.tasks.length} tasks; refusing to continue half-made`,
-        );
+      const createdIds = begun ?? (await createBare());
+      if (begun === null && input.id !== undefined) {
+        // Named before any of them is written, so a retry of a batch that
+        // stops partway finishes these instead of making a second set.
+        await saveBatchRecord(input.id, {
+          owner: identity.principalId,
+          request: input.request ?? null,
+          channel,
+          fingerprint,
+          ids: createdIds,
+        });
       }
 
       // Each task's text, metadata, and labels ride a single-op write.
-      const ids: string[] = [];
       const views: MessageView[] = [];
       for (const [at, task] of input.tasks.entries()) {
         const id = createdIds[at] ?? "";
+        if (begun !== null) {
+          const whole = await taskEntryById(id);
+          if (whole !== null) {
+            views.push(viewOf(whole));
+            continue;
+          }
+        }
         const seq = await store.nextSeq();
         const outsideNeeds = inside[at]?.outside ?? [];
         const insideNeeds = (inside[at]?.refs ?? []).map(
@@ -2385,7 +2522,7 @@ export function createTaskRoutes(
             (entry) => entry !== null && entry.task.state === "completed",
           );
         const maker = authorRecordOf(identity);
-        const recordFor = ownActor(identity.principalId, task.for);
+        const recordFor = assignees[at] ?? null;
         const recordNeeds = [...insideNeeds, ...outsideNeeds];
         const record: TaskRecord = {
           state: recordNeeds.length > 0 && !satisfied ? "waiting" : "ready",
@@ -2405,6 +2542,7 @@ export function createTaskRoutes(
           thread: id,
           client: null,
           noSync: task.noSync ?? false,
+          attachments: carried[at] ?? [],
         });
         const encoded = codec.encodeMessage(meta);
         if (!encoded.ok) {
@@ -2436,6 +2574,7 @@ export function createTaskRoutes(
           [`${ns}.seq`]: seq,
           [taskKey]: encodeTaskRecord(record),
           [mvKeyOf(ns)]: move.n,
+          [authorKeyOf(ns)]: slug,
         };
         const addLabels = [
           `${ns}.channel=${channel}`,
@@ -2447,7 +2586,8 @@ export function createTaskRoutes(
           [
             "update",
             id,
-            `--description=${task.text ?? ""}`,
+            // An empty text write reads as a delete of the task's root.
+            ...(task.text ? [`--description=${task.text}`] : []),
             "--metadata",
             JSON.stringify(blob),
             ...addLabels.flatMap((label) => ["--add-label", label]),
@@ -2463,10 +2603,12 @@ export function createTaskRoutes(
             .run(["dep", "add", id, need], slug)
             .catch(() => undefined);
         }
-        ids.push(id);
         const entry = await taskEntryById(id);
         if (entry !== null) {
-          const made = viewOf(entry);
+          const made =
+            insideNeeds.length === 0
+              ? await settledView(viewOf(entry))
+              : viewOf(entry);
           views.push(made);
           store.notifyMessagePosted({
             message: made,
@@ -2487,16 +2629,29 @@ export function createTaskRoutes(
         }
       }
 
-      if (input.id !== undefined) {
-        await saveBatchRecord(input.id, {
-          owner: identity.principalId,
-          request: input.request ?? null,
-          channel,
-          fingerprint,
-          ids,
-        });
-      }
       return { tasks: views };
+
+      /** One transaction carries every create: the ids are bd's to hand out. */
+      async function createBare(): Promise<string[]> {
+        const batch = await store.transport.batch(
+          input.tasks.map((task) => ({
+            op: "create" as const,
+            type: "task",
+            priority: 2,
+            title: deriveTitle(task.text ?? ""),
+          })),
+          { extraEnv: { BEADS_ACTOR: slug } },
+        );
+        const created = batch.results
+          .filter((one) => one.op === "create")
+          .map((one) => one.target);
+        if (created.length !== input.tasks.length) {
+          throw internalAt(
+            `bd batch made ${created.length} of ${input.tasks.length} tasks; refusing to continue half-made`,
+          );
+        }
+        return created;
+      }
     },
 
     /** The caller's own batch made under an id, its tasks as they are now. */
@@ -2580,6 +2735,7 @@ export function createTaskRoutes(
 
       for (;;) {
         if (signal?.aborted) return { task: null };
+        const cursor = wake?.head() ?? "0";
         const got = await claimNext({
           identity,
           slug,
@@ -2594,7 +2750,7 @@ export function createTaskRoutes(
         if (remaining <= 0) return { task: null };
         // One scan per wake: the poller moves on any journaled write; the
         // slow safety re-poll bounds out-of-band writes; abort cuts it short.
-        const cursor = wake?.head() ?? "0";
+        // The cursor is from before the scan, so a write during it wakes.
         // A caller waits on this, bounded: it holds the process open, and
         // goes once the wait ends either way.
         let safetyTimer: ReturnType<typeof setTimeout> | undefined;
@@ -2624,7 +2780,7 @@ export function createTaskRoutes(
       ensureLease(input.lease);
       const slug = await store.mapIdentity(identity);
       ensureTtlProbed();
-      const entry = await taskEntryById(input.id);
+      let entry = await taskEntryById(input.id);
       if (entry === null) {
         const row = await store.rowById(input.id);
         if (row === null) {
@@ -2650,6 +2806,9 @@ export function createTaskRoutes(
           "forbidden",
           `this caller can't label in ${channel}`,
         );
+      }
+      if (entry.task.state === "waiting" && (await readyWaiter(input.id))) {
+        entry = (await taskEntryById(input.id)) ?? entry;
       }
       // Claiming with the live claim's own token answers that claim as it is.
       if (
@@ -2684,6 +2843,7 @@ export function createTaskRoutes(
     async renewTask(caller, input): Promise<Protocol["renewTask"]["output"]> {
       await store.ensureReady();
       const identity = identityOf(caller);
+      ensureTtlProbed();
       ensureLease(input.lease);
       const slug = await store.mapIdentity(identity);
       const until = await store.gate.run(
@@ -2697,6 +2857,7 @@ export function createTaskRoutes(
               `message not found: ${input.id}`,
             );
           }
+          ensureReadable(identity, entry);
           fenced(entry, input, Date.now());
           const until = new Date(
             Date.now() + leaseMs(input.lease),
@@ -2709,11 +2870,7 @@ export function createTaskRoutes(
           try {
             await store.run(["heartbeat", input.id, "--json"], slug);
           } catch (error) {
-            if (error instanceof Error && error.name === "BdNotHolderError")
-              throw claimLost(input.id);
-            if (error instanceof Error && error.name === "BdFrozenError")
-              throw trackerFrozen(error);
-            throw error;
+            throw await claimWriteFailed(input.id, slug, error);
           }
           const move: TaskMove = {
             n: newMoveNonce(),
@@ -2725,8 +2882,18 @@ export function createTaskRoutes(
             [`${ns}.claim`]: claim,
             [mvKeyOf(ns)]: move.n,
           });
+          // bd's lease has to last as long as the renewed one does.
+          const untilMs = Date.parse(until);
+          const ttlMs =
+            keepAlives.get(keepAliveKey(input.id, input.epoch))?.ttlMs ??
+            measuredTtlMs;
+          if (ttlMs !== null && untilMs > Date.now() + ttlMs) {
+            startKeepAlive(input.id, input.epoch, slug, ttlMs, untilMs);
+          } else {
+            stopKeepAlive(input.id, input.epoch);
+          }
+          timers.arm(input.id, input.epoch, untilMs);
           await stampMove(input.id, slug, move);
-          timers.arm(input.id, input.epoch, Date.parse(until));
           return until;
         },
       );
@@ -2755,16 +2922,18 @@ export function createTaskRoutes(
               `message not found: ${input.id}`,
             );
           }
+          ensureReadable(identity, entry);
           fenced(entry, input, Date.now());
           // Two writes: bd's guarded unclaim really clears the assignee
           // (`--status open` alone leaves it), then the record and label move.
-          await store
-            .run(["unclaim", input.id, "--if-assignee", slug, "--json"], slug)
-            .catch((error) => {
-              if (error instanceof Error && error.name === "BdFrozenError")
-                throw trackerFrozen(error);
-              throw claimLost(input.id);
-            });
+          // A retry whose first try cleared the holder has only the record left.
+          if (entry.row.assignee !== null) {
+            await store
+              .run(["unclaim", input.id, "--if-assignee", slug, "--json"], slug)
+              .catch(async (error: unknown) => {
+                throw await claimWriteFailed(input.id, slug, error);
+              });
+          }
           stopKeepAlive(input.id, input.epoch);
           timers.cancel(input.id, input.epoch);
           const state = await settleState(entry.task.needs, false);
@@ -2805,7 +2974,8 @@ export function createTaskRoutes(
           `result: a task's result is at most ${TASK_NOTE_MAX.toLocaleString("en-US")} characters`,
         );
       }
-      const task = await store.gate.run(
+      let recorded = false;
+      const finishing = store.gate.run(
         `issue:${input.id}`,
         async (): Promise<MessageView> => {
           const entry = await taskEntryById(input.id);
@@ -2816,20 +2986,10 @@ export function createTaskRoutes(
               `message not found: ${input.id}`,
             );
           }
+          ensureReadable(identity, entry);
           fenced(entry, input, Date.now());
-          // The task's satisfied edges go first: bd's close refuses on a
-          // blocked issue, and what it waited for has completed.
-          await clearDeps(input.id, entry.task.needs, slug);
           // bd's guarded close: it refuses for anyone but the claim's holder.
-          const args = ["close", input.id, "--json"];
-          if (input.result !== undefined) args.push("--reason", input.result);
-          try {
-            await store.run(args, slug);
-          } catch (error) {
-            if (error instanceof Error && error.name === "BdFrozenError")
-              throw trackerFrozen(error);
-            throw claimLost(input.id);
-          }
+          await closeIssue(entry, slug, input.result);
           stopKeepAlive(input.id, input.epoch);
           timers.cancel(input.id, input.epoch);
           const move: TaskMove = {
@@ -2852,6 +3012,7 @@ export function createTaskRoutes(
             },
             stateMoves(entry.row, "completed"),
           );
+          recorded = true;
           await stampMove(input.id, slug, move);
           const fresh = await taskEntryById(input.id);
           if (fresh === null)
@@ -2861,6 +3022,15 @@ export function createTaskRoutes(
       );
       // What waited only for this one readies here, in the same call: each
       // waiter's own write lands its flip and its journal row.
+      // They ready even when this call's own stamp was lost: the completion
+      // stands, and a retry of it would hear claim_lost.
+      let task: MessageView;
+      try {
+        task = await finishing;
+      } catch (error) {
+        if (recorded) await readyWaiters(input.id).catch(() => undefined);
+        throw error;
+      }
       await readyWaiters(input.id);
       return { task };
     },
@@ -2886,18 +3056,9 @@ export function createTaskRoutes(
               `message not found: ${input.id}`,
             );
           }
+          ensureReadable(identity, entry);
           fenced(entry, input, Date.now());
-          await clearDeps(input.id, entry.task.needs, slug);
-          try {
-            await store.run(
-              ["close", input.id, "--reason", input.reason, "--json"],
-              slug,
-            );
-          } catch (error) {
-            if (error instanceof Error && error.name === "BdFrozenError")
-              throw trackerFrozen(error);
-            throw claimLost(input.id);
-          }
+          await closeIssue(entry, slug, input.reason);
           stopKeepAlive(input.id, input.epoch);
           timers.cancel(input.id, input.epoch);
           const move: TaskMove = {
@@ -2960,6 +3121,7 @@ export function createTaskRoutes(
           const now = Date.now();
           if (input.epoch !== undefined && input.token !== undefined) {
             // A claimed task's hold is its claim's, and it ends the claim.
+            ensureReadable(identity, entry);
             fenced(entry, { epoch: input.epoch, token: input.token }, now);
             const holder = entry.row.assignee;
             if (holder !== null) {
@@ -2968,10 +3130,8 @@ export function createTaskRoutes(
                   ["unclaim", input.id, "--if-assignee", holder, "--json"],
                   holder,
                 )
-                .catch((error) => {
-                  if (error instanceof Error && error.name === "BdFrozenError")
-                    throw trackerFrozen(error);
-                  throw claimLost(input.id);
+                .catch(async (error: unknown) => {
+                  throw await claimWriteFailed(input.id, holder, error);
                 });
             }
             stopKeepAlive(input.id, input.epoch);
@@ -3151,22 +3311,20 @@ export function createTaskRoutes(
           }
           if (entry.task.state !== "failed") return viewOf(entry);
           // bd's own record reopens with the record: a failed task's issue is
-          // closed, and a claim of a closed issue is refused outright — the
-          // reopen sets bd's status back first, and clears a holder bd's
-          // close left in place.
-          const holder = entry.row.assignee;
-          if (holder !== null) {
-            await store
-              .run(
-                ["unclaim", input.id, "--force", "--json"],
-                store.systemActor,
-              )
-              .catch(() => undefined);
-          }
+          // closed, and a claim of a closed issue is refused outright. bd's
+          // status goes back first — it unclaims no closed issue — and then
+          // the holder its close left in place is cleared, or anyone else's
+          // claim would be refused.
           await store.run(
             ["update", input.id, "--status", "open", "--json"],
             slug,
           );
+          if (entry.row.assignee !== null) {
+            await store.run(
+              ["unclaim", input.id, "--force", "--json"],
+              store.systemActor,
+            );
+          }
           const move: TaskMove = {
             n: newMoveNonce(),
             events: [{ type: "task.reopened", state: "ready", from: "failed" }],
@@ -3349,6 +3507,14 @@ export function createTaskRoutes(
             stateMoves(entry.row, state),
           );
           await stampMove(input.id, slug, move);
+          // The dropped needs' native edges go too, or bd would refuse to
+          // close the task over something it no longer waits for.
+          const was = entry.task.needs;
+          await clearDeps(
+            input.id,
+            was.filter((need) => !needs.ids.includes(need)),
+            slug,
+          );
           const fresh = await taskEntryById(input.id);
           if (fresh === null)
             throw internalAt("the task whose needs changed doesn't read back");
@@ -3366,7 +3532,7 @@ export function createTaskRoutes(
           return viewOf(fresh);
         },
       );
-      return { task };
+      return { task: await settledView(task) };
     },
 
     /** Cancels a task that hasn't completed, ending any claim. */
@@ -3398,8 +3564,9 @@ export function createTaskRoutes(
             throw taskFinished(input.id, entry.task.state);
           }
           // A failed task may yet be reopened; cancel ends it all the same.
+          // Its issue is closed, and bd unclaims no closed issue.
           const holder = entry.row.assignee;
-          if (holder !== null) {
+          if (holder !== null && entry.row.status !== "closed") {
             await store
               .run(
                 ["unclaim", input.id, "--if-assignee", holder, "--json"],
@@ -3455,6 +3622,17 @@ export function createTaskRoutes(
       return { task };
     },
   };
+  // One write per batch id: a retry racing its first try waits for it.
+  const makeTasks = routes.createTasks;
+  if (makeTasks !== undefined) {
+    routes.createTasks = (caller, input, signal) =>
+      input.id === undefined
+        ? makeTasks(caller, input, signal)
+        : store.gate.run(`batch:${input.id}`, () =>
+            makeTasks(caller, input, signal),
+          );
+  }
+  return guardBdRoutes(routes);
 
   // -- helpers over the closure ---------------------------------------------
 
@@ -3521,55 +3699,70 @@ export function createTaskRoutes(
     return summaries;
   }
 
-  /** Ready what waited only for `id`, in the completing call. */
-  async function readyWaiters(id: string, byActor = ""): Promise<void> {
-    const entries = await scanTaskEntries();
-    const waiters = entries.filter(
-      (entry) =>
-        entry.task.state === "waiting" && entry.task.needs.includes(id),
-    );
-    for (const waiter of waiters) {
-      await store.gate.run(`issue:${waiter.row.id}`, async () => {
-        const fresh = await taskEntryById(waiter.row.id);
-        if (
-          fresh === null ||
-          fresh.task.state !== "waiting" ||
-          !fresh.task.needs.includes(id)
-        )
-          return;
-        if (!(await needsSatisfied(fresh.task.needs))) return;
-        const move: TaskMove = {
-          n: newMoveNonce(),
-          events: [
-            {
-              type: "task.ready",
-              state: "ready",
-              from: "waiting",
-              for: fresh.task.for,
-            },
-          ],
-        };
-        await updateTask(
-          fresh.row.id,
-          store.systemActor,
-          {
-            [taskKey]: encodeTaskRecord({ ...fresh.task, state: "ready" }),
-            [mvKeyOf(ns)]: move.n,
-          },
-          stateMoves(fresh.row, "ready"),
-        );
-        await stampMove(fresh.row.id, store.systemActor, move);
-        await clearDeps(fresh.row.id, fresh.task.needs, store.systemActor);
-        onTaskNews?.({
-          kind: "ready",
-          thread: fresh.row.id,
-          channel: channelOf(fresh.row),
-          for: fresh.task.for,
-          by: byActor,
-          at: new Date().toISOString(),
-          seq: await store.nextSeq(),
-        });
-      });
+  /**
+   * Ready what waited only for `id`, in the completing call. One waiter's
+   * failure keeps none of the others waiting, and doesn't fail a completion
+   * that landed: the next claim scan readies what this one missed.
+   */
+  async function readyWaiters(id: string): Promise<void> {
+    const entries = await scanTaskEntries().catch(() => []);
+    for (const entry of entries) {
+      if (entry.task.state !== "waiting" || !entry.task.needs.includes(id))
+        continue;
+      await readyWaiter(entry.row.id).catch(() => undefined);
     }
+  }
+
+  /** Ready one waiting task if all it needs has completed: whether it did. */
+  async function readyWaiter(id: string, byActor = ""): Promise<boolean> {
+    return store.gate.run(`issue:${id}`, async (): Promise<boolean> => {
+      const fresh = await taskEntryById(id);
+      if (fresh === null || fresh.task.state !== "waiting") return false;
+      if (!(await needsSatisfied(fresh.task.needs))) return false;
+      const move: TaskMove = {
+        n: newMoveNonce(),
+        events: [
+          {
+            type: "task.ready",
+            state: "ready",
+            from: "waiting",
+            for: fresh.task.for,
+          },
+        ],
+      };
+      await updateTask(
+        id,
+        store.systemActor,
+        {
+          [taskKey]: encodeTaskRecord({ ...fresh.task, state: "ready" }),
+          [mvKeyOf(ns)]: move.n,
+        },
+        stateMoves(fresh.row, "ready"),
+      );
+      await stampMove(id, store.systemActor, move);
+      await clearDeps(id, fresh.task.needs, store.systemActor);
+      onTaskNews?.({
+        kind: "ready",
+        thread: id,
+        channel: channelOf(fresh.row),
+        for: fresh.task.for,
+        by: byActor,
+        at: new Date().toISOString(),
+        seq: await store.nextSeq(),
+      });
+      return true;
+    });
+  }
+
+  /**
+   * A just-written task's view, readied first if it was written waiting: a
+   * need that completed between the read of it and the write had no waiter
+   * to ready then.
+   */
+  async function settledView(view: MessageView): Promise<MessageView> {
+    if (view.task?.state !== "waiting") return view;
+    if (!(await readyWaiter(view.id).catch(() => false))) return view;
+    const entry = await taskEntryById(view.id);
+    return entry === null ? view : viewOf(entry);
   }
 }

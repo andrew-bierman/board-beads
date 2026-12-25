@@ -42,7 +42,6 @@ import {
   type MessageView,
   type Protocol,
   type ProtocolMethods,
-  type ThreadSummaryView,
   type ThreadsPage,
   type ThreadView,
 } from "@vercel/board";
@@ -68,14 +67,15 @@ import {
 } from "../model/actors.ts";
 import { findBlocks, type FoundBlock } from "@vercel/board/schemas";
 import {
-  compareThreadBoundary,
   decodeMessageCursor,
-  decodeOlderCursor,
   encodeMessageCursor,
   encodeOlderCursor,
-  type ThreadBoundary,
 } from "../model/cursors.ts";
-import { createLabels, isAuthorLabel } from "../model/labels.ts";
+import {
+  createLabels,
+  guardLabelWrite,
+  isAuthorLabel,
+} from "../model/labels.ts";
 import {
   actorAbove,
   actorParts,
@@ -92,6 +92,7 @@ import {
   probeRepliesTo,
 } from "../model/message.ts";
 import {
+  creatorOf,
   applyDelete,
   applyEdit,
   applyLabelsChanged,
@@ -126,7 +127,7 @@ import {
   type TaskMoveEntry,
   type TaskRecord,
 } from "../tasks/record.ts";
-import { isSearchRead, searchThreads } from "./search.ts";
+import { searchThreads } from "./search.ts";
 
 /**
  * A message's text bound, as Board holds it. Long text belongs in a file with
@@ -147,6 +148,9 @@ const LABEL_CONDITIONS_MAX = 16;
 
 /** The backend's own version, as discovery answers it. */
 const BACKEND_VERSION = "0.1.0";
+
+/** The issue title a deleted message keeps: bd takes no empty one. */
+const DELETED_TITLE = "(deleted message)";
 
 /** Where a board reached in-process answers as its URL when nothing else says. */
 const IN_PROCESS_URL = "http://in-process.board";
@@ -358,7 +362,7 @@ function decodeRow(codec: MetadataCodec, raw: unknown): IssueRow | null {
         typeof row.created_at === "string" ? row.created_at : undefined,
       updated_at:
         typeof row.updated_at === "string" ? row.updated_at : undefined,
-      created_by: typeof row.created_by === "string" ? row.created_by : null,
+      created_by: creatorOf(codec.namespace, row.created_by, metadata),
       metadata,
     },
     labels,
@@ -377,13 +381,30 @@ function bySeq(a: IssueRow, b: IssueRow): number {
 }
 
 /** The backend-owned bd label carrying a message's channel. */
-function channelLabel(channel: string): string {
-  return `bb.channel=${channel}`;
+function channelLabel(namespace: string, channel: string): string {
+  return `${namespace}.channel=${channel}`;
 }
 
 /** The backend-owned bd label marking a thread root. */
-function rootLabel(): string {
-  return "bb.root";
+function rootLabel(namespace: string): string {
+  return `${namespace}.root`;
+}
+
+/**
+ * Refuse a namespace the stored keys can't carry: `board` is Board's own
+ * prefix, and bd splits labels on commas and this backend splits them on `=`.
+ */
+function ensureNamespace(namespace: string): void {
+  if (
+    namespace === "" ||
+    namespace === "board" ||
+    namespace.startsWith("board.") ||
+    /[=,\s\p{Cc}]/u.test(namespace)
+  ) {
+    throw new TypeError(
+      `board-beads: ${JSON.stringify(namespace)} can't be a label namespace: board is reserved, and one holds no =, comma, space, or control character`,
+    );
+  }
 }
 
 /** One caller label as bd stores it: `name=value` with a value, bare without. */
@@ -429,16 +450,13 @@ function labelRefusal(refusal: LabelRefusal): HttpError {
   );
 }
 
-/**
- * Guard a caller label bd cannot carry: bd splits label arguments on commas,
- * so a comma in a name or a value would silently split into two labels.
- */
-function ensureLabelCarryable(name: string, value: string | undefined): void {
-  if (name.includes(","))
-    throw labelRefusal({ code: "invalid_label", label: name });
-  if (value !== undefined && value.includes(",")) {
-    throw labelRefusal({ code: "invalid_label", label: `${name}=${value}` });
-  }
+/** Refuse a label write that names a reserved label or one bd can't carry. */
+function ensureLabelWrite(
+  labels: LabelsApi,
+  write: { set?: Record<string, string>; unset?: readonly string[] },
+): void {
+  const refusal = guardLabelWrite(labels, write);
+  if (refusal !== null) throw labelRefusal(refusal);
 }
 
 /** Clamp a page size to the protocol bounds. */
@@ -579,6 +597,7 @@ function ensureTextPresent(text: string): void {
 
 /** Build the store. No I/O here: bd is first contacted on the first route call. */
 export function createBoardStore(options: BoardStoreOptions): BoardStore {
+  if (options.namespace !== undefined) ensureNamespace(options.namespace);
   const codec = createMetadataCodec({ namespace: options.namespace });
   const labels = createLabels({ namespace: codec.namespace });
   const gate0 = createWriteGate();
@@ -685,6 +704,10 @@ export function createBoardStore(options: BoardStoreOptions): BoardStore {
       "--has-metadata-key",
       `${codec.namespace}.role`,
     ]);
+    // The counter never restarts below a sequence a message already holds: a
+    // state issue that is lost or no longer decodes would otherwise hand new
+    // posts old positions, and readers paging by cursor would skip them.
+    for (const row of found) state.seq = Math.max(state.seq, row.seq);
     for (const row of found) {
       const decoded = codec.decode(row.issue.metadata);
       if (!decoded.ok || decoded.value.role !== "backend") continue;
@@ -698,7 +721,7 @@ export function createBoardStore(options: BoardStoreOptions): BoardStore {
           seq = carried;
       }
       state.assignments = { principals: { ...decoded.value.actors } };
-      state.seq = seq;
+      state.seq = Math.max(state.seq, seq);
       state.stateIssueId = row.issue.id;
       return;
     }
@@ -853,19 +876,21 @@ export function createBoardStore(options: BoardStoreOptions): BoardStore {
     events: TaskMoveEntry[],
   ): Promise<void> => {
     const move: TaskMove = { n: newMoveNonce(), events };
-    await store.run(
-      [
-        "update",
-        id,
-        "--metadata",
-        JSON.stringify({
-          ...movePatch(codec, move),
-          [mvKeyOf(codec.namespace)]: move.n,
-        }),
-        "--json",
-      ],
-      systemActor,
-    );
+    const args = [
+      "update",
+      id,
+      "--metadata",
+      JSON.stringify({
+        ...movePatch(codec, move),
+        [mvKeyOf(codec.namespace)]: move.n,
+      }),
+      "--json",
+    ];
+    // Once more with the same nonce when the first try's fate is unknown: the
+    // feed serves a nonce once, and without its stamp the flip has no event.
+    await store
+      .run(args, systemActor)
+      .catch(() => store.run(args, systemActor));
   };
 
   /** The text a text-write (`update <id> --description=…`) carries, or null. */
@@ -924,7 +949,7 @@ export function createBoardStore(options: BoardStoreOptions): BoardStore {
       if (record === null) return;
       const card = parseCard(cardRaw(actor));
       if (description === "") {
-        // A delete: the tombstone cancels the task, before the labels go.
+        // A delete: the tombstone cancels the task.
         if (record.state === "completed" || record.state === "canceled") {
           return;
         }
@@ -1094,17 +1119,31 @@ export function createBoardStore(options: BoardStoreOptions): BoardStore {
     probeRun,
     rows,
     async rowById(id: string): Promise<IssueRow | null> {
+      // bd reads a comma in `--id` as several ids: only the one named answers.
       const found = await rows(["list", "--id", id]);
-      return found[0] ?? null;
+      return found.find((row) => row.issue.id === id) ?? null;
     },
     async entryById(id: string): Promise<MessageEntry | null> {
       return entryOf(await store.rowById(id));
     },
     async channelEntries(channel: string): Promise<MessageEntry[]> {
-      const found = await rows(["list", "--label", channelLabel(channel)]);
+      // Posts under a custom namespace used to be labelled `bb.channel`, so
+      // there the channel is read from the metadata, which always named it.
+      const found = await rows(
+        codec.namespace === "bb"
+          ? ["list", "--label", channelLabel(codec.namespace, channel)]
+          : [
+              "list",
+              "--metadata-field",
+              `${codec.namespace}.channel=${channel}`,
+            ],
+      );
       return found
         .map(entryOf)
-        .filter((entry): entry is MessageEntry => entry !== null)
+        .filter(
+          (entry): entry is MessageEntry =>
+            entry !== null && entry.meta.channel === channel,
+        )
         .sort((a, b) => bySeq(a.row, b.row));
     },
     view: (entry: MessageEntry) => {
@@ -1140,6 +1179,17 @@ export function createBoardStore(options: BoardStoreOptions): BoardStore {
     },
     parseCard,
     mapIdentity: async (identity: RouteIdentity): Promise<string> => {
+      const before = state.assignments;
+      /** Whether the table as it now stands can be stored; if not, it is put back. */
+      const fits = (): boolean => {
+        const encoded = codec.encodeBackend({
+          role: "backend",
+          kind: "actors",
+          actors: state.assignments.principals,
+        });
+        if (!encoded.ok) state.assignments = before;
+        return encoded.ok;
+      };
       /** Inherit avatar from nearest ancestor profile when an agent profile sends none. */
       const avatarFromAbove = (actorId: string): string | null => {
         for (
@@ -1230,7 +1280,8 @@ export function createBoardStore(options: BoardStoreOptions): BoardStore {
           dirty = true;
         }
         if (ensureAncestors(resolvedCard)) dirty = true;
-        if (dirty) await saveState();
+        // A full table keeps the card it has: the actor still writes.
+        if (dirty && fits()) await saveState();
         return existing;
       }
       const mapped = mapPrincipal(state.assignments, identity.actorId, {
@@ -1257,6 +1308,13 @@ export function createBoardStore(options: BoardStoreOptions): BoardStore {
         },
       };
       ensureAncestors(resolvedCard);
+      if (!fits()) {
+        throw new HttpError(
+          507,
+          "actor_table_full",
+          "this board's actor table is full: it can't take a new actor",
+        );
+      }
       await saveState();
       return mapped.value.slug;
     },
@@ -1364,6 +1422,8 @@ async function writeMeta(
   meta: MessageMeta,
   seq: number,
   actor: string,
+  /** Fields that land in the same write. */
+  fields: readonly string[] = [],
 ): Promise<void> {
   const encoded = store.codec.encodeMessage(meta);
   if (!encoded.ok) {
@@ -1376,7 +1436,7 @@ async function writeMeta(
     [`${store.codec.namespace}.seq`]: seq,
   };
   await store.run(
-    ["update", id, `--metadata=${JSON.stringify(blob)}`, "--json"],
+    ["update", id, ...fields, `--metadata=${JSON.stringify(blob)}`, "--json"],
     actor,
   );
 }
@@ -1400,12 +1460,11 @@ function entryLabels(
   return api.fromBdLabels(entry.row.labels);
 }
 
-/** A thread's activity boundary: the latest message's row, as the model orders them. */
-function boundaryOf(entry: MessageEntry): ThreadBoundary {
-  return {
-    updated_at: entry.row.issue.updated_at ?? entry.row.issue.created_at ?? "",
-    id: entry.row.issue.id,
-  };
+/** A listed row as a message, or null (foreign, corrupt, or no message). */
+function messageOf(store: BoardStore, row: IssueRow): MessageEntry | null {
+  const decoded = store.codec.decode(row.issue.metadata);
+  if (!decoded.ok || decoded.value.role !== "message") return null;
+  return { row, meta: decoded.value };
 }
 
 /** The composite cursor for an empty page: a boundary before every message. */
@@ -1413,34 +1472,6 @@ const EMPTY_CURSOR = encodeOlderCursor({
   updated_at: "1970-01-01T00:00:00.000Z",
   id: "0",
 });
-
-/**
- * Resolve a threads `after` cursor: a page's composite pair, or a message id
- * (one of this channel's — anything else is an unreadable cursor).
- */
-async function resolveThreadBoundary(
-  store: BoardStore,
-  raw: string,
-  channel: string,
-): Promise<ThreadBoundary> {
-  const asOlder = decodeOlderCursor(raw);
-  if (asOlder.ok) return asOlder.value;
-  const asMessage = decodeMessageCursor(raw);
-  if (!asMessage.ok) {
-    throw badRequest(
-      `${JSON.stringify(raw)} isn't a cursor on this board`,
-      "invalid_cursor",
-    );
-  }
-  const entry = await store.entryById(asMessage.value);
-  if (entry === null || entry.meta.channel !== channel) {
-    throw badRequest(
-      `${JSON.stringify(raw)} isn't a cursor on this board`,
-      "invalid_cursor",
-    );
-  }
-  return boundaryOf(entry);
-}
 
 /**
  * Resolve a channel-messages cursor: the composite pair for an empty page, or
@@ -1520,7 +1551,7 @@ export function threadsRoutes(
       `${store.codec.namespace}.client`,
     ]);
     for (const row of found) {
-      const entry = await store.entryById(row.issue.id);
+      const entry = messageOf(store, row);
       if (entry === null || entry.meta.client !== clientId) continue;
       const author = authorOf(entry);
       const samePlace =
@@ -1602,14 +1633,29 @@ export function threadsRoutes(
             attachments: input.attachments,
             schedule: input.schedule,
           });
-    await addBdLabel(store, issueId, channelLabel(input.channel), input.actor);
-    if (input.kind === "root") {
-      await addBdLabel(store, issueId, rootLabel(), input.actor);
+    const ns = store.codec.namespace;
+    try {
+      await addBdLabel(
+        store,
+        issueId,
+        channelLabel(ns, input.channel),
+        input.actor,
+      );
+      if (input.kind === "root") {
+        await addBdLabel(store, issueId, rootLabel(ns), input.actor);
+      }
+      for (const [name, value] of input.labels) {
+        await addBdLabel(store, issueId, bdLabelOf(name, value), input.actor);
+      }
+      await writeMeta(store, issueId, meta, seq, input.actor);
+    } catch (error) {
+      // The caller hears the post failed, so nothing of it stays: without
+      // its metadata the issue is no message, only its text in the tracker.
+      await store
+        .run(["delete", issueId, "--force"], input.actor)
+        .catch(() => undefined);
+      throw error;
     }
-    for (const [name, value] of input.labels) {
-      await addBdLabel(store, issueId, bdLabelOf(name, value), input.actor);
-    }
-    await writeMeta(store, issueId, meta, seq, input.actor);
     const entry = await store.entryById(issueId);
     if (entry === null) {
       throw new HttpError(
@@ -1733,7 +1779,7 @@ export function threadsRoutes(
         const existing = await store.rows([
           "list",
           "--label",
-          channelLabel(channel),
+          channelLabel(store.codec.namespace, channel),
         ]);
         if (existing.length > 0) return false;
         // The marker is never a message: its bare create stays off the feed.
@@ -1743,7 +1789,12 @@ export function threadsRoutes(
           actor,
           withoutJournal: true,
         });
-        await addBdLabel(store, issueId, channelLabel(channel), actor);
+        await addBdLabel(
+          store,
+          issueId,
+          channelLabel(store.codec.namespace, channel),
+          actor,
+        );
         return true;
       });
       return { channel: { path: channel }, created };
@@ -1863,7 +1914,7 @@ export function threadsRoutes(
           `${store.codec.namespace}.role`,
         ]);
         for (const row of found) {
-          const entry = await store.entryById(row.issue.id);
+          const entry = messageOf(store, row);
           if (entry === null) continue;
           if (identity.access.readable(entry.meta.channel)) {
             const creator = entry.row.issue.created_by ?? "";
@@ -1960,7 +2011,7 @@ export function threadsRoutes(
       }
       const channel = ensureChannel(query.channel);
       if (!identity.access.readable(channel)) {
-        return { messages: [], cursor: EMPTY_CURSOR };
+        return { messages: [], cursor: query.after ?? EMPTY_CURSOR };
       }
       const entries = await store.channelEntries(channel);
       const limit = clampLimit(
@@ -1984,8 +2035,10 @@ export function threadsRoutes(
       return {
         messages,
         cursor:
+          // An empty page after a cursor stays there: any earlier position
+          // would replay the channel as new.
           last === undefined
-            ? EMPTY_CURSOR
+            ? (query.after ?? EMPTY_CURSOR)
             : encodeMessageCursor(last.row.issue.id),
       };
     },
@@ -2004,150 +2057,26 @@ export function threadsRoutes(
         THREADS_LIMIT_DEFAULT,
         THREADS_LIMIT_MAX,
       );
-      // Text, mentions, author, origin, a pattern, or every channel: the
-      // search path reads its whole scope in one bd list.
-      if (isSearchRead(query)) {
-        if (query.channel !== undefined) {
-          ensureChannel(
-            query.channel.endsWith("/")
-              ? query.channel.slice(0, -1)
-              : query.channel,
-          );
-        }
-        const target =
-          query.re === undefined
-            ? null
-            : await readableEntry(identity, query.re);
-        return searchThreads(
-          store,
-          {
-            actorId: identity.actorId,
-            handle: identity.card.handle,
-            access: identity.access,
-          },
-          query,
-          { limit, target },
+      // A pattern names its channel without the trailing slash.
+      if (query.channel !== undefined) {
+        ensureChannel(
+          query.channel.endsWith("/")
+            ? query.channel.slice(0, -1)
+            : query.channel,
         );
       }
-
-      // The channel the read answers, and the one thread a `re` read is held to.
-      let channel: string;
-      let onlyThread: string | null = null;
-      if (query.re !== undefined) {
-        const target = await readableEntry(identity, query.re);
-        channel = target.meta.channel;
-        onlyThread = target.meta.thread;
-        if (query.channel !== undefined && query.channel !== channel) {
-          return { threads: [], cursor: EMPTY_CURSOR, older: null };
-        }
-      } else {
-        channel = ensureChannel(query.channel ?? "");
-      }
-      if (!identity.access.readable(channel)) {
-        return { threads: [], cursor: EMPTY_CURSOR, older: null };
-      }
-
-      const entries = await store.channelEntries(channel);
-      const threads = new Map<string, MessageEntry[]>();
-      for (const entry of entries) {
-        const members = threads.get(entry.meta.thread);
-        if (members === undefined) threads.set(entry.meta.thread, [entry]);
-        else members.push(entry);
-      }
-
-      const wanted = query.label ?? [];
-      const summaries: {
-        boundary: ThreadBoundary;
-        summary: {
-          root: MessageEntry;
-          replies: number;
-          last: MessageEntry | null;
-        };
-      }[] = [];
-      for (const [rootId, members] of threads) {
-        if (onlyThread !== null && rootId !== onlyThread) continue;
-        const root = members.find((entry) => entry.row.issue.id === rootId);
-        if (root === undefined) continue;
-        const replies = members
-          .filter((entry) => entry.row.issue.id !== rootId)
-          .sort((a, b) => bySeq(a.row, b.row));
-        const alive = replies.filter((entry) => !entry.meta.deleted);
-        // A thread is in when any of its messages matches every label condition.
-        if (wanted.length > 0) {
-          const matched = [root, ...replies].some((entry) =>
-            wanted.every(([name, want]) => {
-              const have = entryLabels(store, entry)[name];
-              return want === null ? have === undefined : want.includes(have);
-            }),
-          );
-          if (!matched) continue;
-        }
-        const last = alive.at(-1) ?? null;
-        summaries.push({
-          boundary: boundaryOf(last ?? root),
-          summary: { root, replies: alive.length, last },
-        });
-      }
-      summaries.sort((a, b) => compareThreadBoundary(a.boundary, b.boundary));
-
-      let windowed = summaries;
-      if (query.after !== undefined) {
-        const since = await resolveThreadBoundary(store, query.after, channel);
-        windowed = summaries
-          .filter((one) => compareThreadBoundary(one.boundary, since) > 0)
-          .slice(0, limit);
-      } else if (query.before !== undefined) {
-        const boundary = decodeOlderCursor(query.before);
-        if (!boundary.ok) {
-          throw badRequest(
-            `${JSON.stringify(query.before)} isn't a page of threads on this board`,
-            "invalid_cursor",
-          );
-        }
-        const older = summaries.filter(
-          (one) => compareThreadBoundary(one.boundary, boundary.value) < 0,
-        );
-        windowed = older.slice(-limit);
-      } else {
-        windowed = summaries.slice(-limit);
-      }
-
-      const views: ThreadSummaryView[] = [];
-      for (const one of windowed) {
-        const root = store.view(one.summary.root);
-        if (!root.ok) continue;
-        const last =
-          one.summary.last === null ? null : store.view(one.summary.last);
-        views.push({
-          message: root.value,
-          replies: one.summary.replies,
-          last: last !== null && last.ok ? last.value : null,
-        });
-      }
-      const newest = windowed.at(-1);
-      const cursor =
-        newest === undefined
-          ? EMPTY_CURSOR
-          : encodeMessageCursor(
-              (newest.summary.last ?? newest.summary.root).row.issue.id,
-            );
-      if (query.after !== undefined) {
-        return { threads: views, cursor };
-      }
-      const oldest = windowed[0];
-      const hasOlder =
-        oldest !== undefined &&
-        summaries.some(
-          (one) => compareThreadBoundary(one.boundary, oldest.boundary) < 0,
-        );
-      return {
-        threads: views,
-        cursor,
-        older:
-          oldest !== undefined && hasOlder
-            ? encodeOlderCursor(oldest.boundary)
-            : null,
-      };
+      const target =
+        query.re === undefined ? null : await readableEntry(identity, query.re);
+      return searchThreads(
+        store,
+        {
+          actorId: identity.actorId,
+          handle: identity.card.handle,
+          access: identity.access,
+        },
+        query,
+        { limit, target },
+      );
     },
 
     /** The thread around any message: its root, and its replies in order. */
@@ -2200,11 +2129,14 @@ export function threadsRoutes(
         const view = store.view(one);
         if (view.ok) replyViews.push(view.value);
       }
-      const last = page.at(-1) ?? root;
+      const last = page.at(-1);
       return {
         message: rootView.value,
         replies: replyViews,
-        cursor: encodeMessageCursor(last.row.issue.id),
+        cursor:
+          last === undefined
+            ? (query.after ?? encodeMessageCursor(root.row.issue.id))
+            : encodeMessageCursor(last.row.issue.id),
       };
     },
 
@@ -2218,7 +2150,7 @@ export function threadsRoutes(
         `${store.codec.namespace}.client`,
       ]);
       for (const row of found) {
-        const entry = await store.entryById(row.issue.id);
+        const entry = messageOf(store, row);
         if (entry === null || entry.meta.client !== body.id) continue;
         const author = authorOf(entry);
         if (author === null || !wroteAs(author, identity)) continue;
@@ -2256,13 +2188,7 @@ export function threadsRoutes(
               id: `s${caller.origin.schedule.id}`,
               n: caller.origin.schedule.n,
             };
-      const labelGuard = createLabels({
-        namespace: store.codec.namespace,
-      }).guardCallerLabels(input.labels ?? {});
-      if (!labelGuard.ok) throw labelRefusal(labelGuard.error);
-      for (const [name, value] of Object.entries(input.labels ?? {})) {
-        ensureLabelCarryable(name, value);
-      }
+      ensureLabelWrite(store.labels, { set: input.labels });
       const actor = await store.mapIdentity(identity);
 
       // A reply lands in its root's thread, never where a request says.
@@ -2516,11 +2442,9 @@ export function threadsRoutes(
         const fence = checkRevisionFence(entry.meta, input.revision);
         if (fence !== null) throw revisionConflictAt(fence.revision);
         // The tombstone: flagged, blank, unlabeled — but still readable, so
-        // its thread keeps its place and its id keeps answering.
-        await store.run(
-          ["update", input.id, "--description=", "--json"],
-          actor,
-        );
+        // its thread keeps its place and its id keeps answering. The labels
+        // go first and the rest lands in one write, so a delete cut short
+        // leaves a message its author can delete again, never a blank one.
         for (const label of entry.row.labels) {
           const at = label.indexOf("=");
           const name = at === -1 ? label : label.slice(0, at);
@@ -2534,6 +2458,8 @@ export function threadsRoutes(
           applyDelete(entry.meta),
           entry.row.seq,
           actor,
+          // The title is cut from the text, so it goes with it.
+          [`--title=${DELETED_TITLE}`, "--description="],
         );
       });
       return { ok: true };
@@ -2557,18 +2483,15 @@ export function threadsRoutes(
         ensurePermission(identity.access, "react", entry.meta.channel);
         if (entry.meta.deleted)
           throw badRequest("message was deleted", "message_deleted");
-        await writeMeta(
-          store,
-          input.id,
-          applyReaction(
-            entry.meta,
-            input.emoji,
-            identity.actorId,
-            input.remove ?? false,
-          ),
-          entry.row.seq,
-          actor,
+        const next = applyReaction(
+          entry.meta,
+          input.emoji,
+          identity.actorId,
+          input.remove ?? false,
         );
+        // Already as asked: nothing changed, so nothing is written.
+        if (next === entry.meta) return;
+        await writeMeta(store, input.id, next, entry.row.seq, actor);
       });
       return { ok: true };
     },
@@ -2578,19 +2501,9 @@ export function threadsRoutes(
       await store.ensureReady();
       const identity = identityOf(caller);
       const actor = await store.mapIdentity(identity);
-      const api = createLabels({ namespace: store.codec.namespace });
       const setEntries = Object.entries(input.set ?? {});
       const unset = input.unset ?? [];
-      for (const [name, value] of setEntries) {
-        const refusal = api.guardCallerLabel(name);
-        if (refusal !== null) throw labelRefusal(refusal);
-        ensureLabelCarryable(name, value);
-      }
-      for (const name of unset) {
-        const refusal = api.guardCallerLabel(name);
-        if (refusal !== null) throw labelRefusal(refusal);
-        ensureLabelCarryable(name, undefined);
-      }
+      ensureLabelWrite(store.labels, { set: input.set, unset });
       const conditions = Object.entries(input.if ?? {});
       if (conditions.length > LABEL_CONDITIONS_MAX) {
         throw badRequest(
@@ -2635,6 +2548,15 @@ export function threadsRoutes(
                 : `${name} isn't ${want}`,
           );
         }
+        // The version first: a write cut short after it still meets its own
+        // `if` when it is tried again, where labels landed first would not.
+        await writeMeta(
+          store,
+          input.id,
+          applyLabelsChanged(entry.meta),
+          entry.row.seq,
+          actor,
+        );
         await applyBdLabels(
           store,
           input.id,
@@ -2642,13 +2564,6 @@ export function threadsRoutes(
           setEntries,
           unset,
           entry.row.labels,
-        );
-        await writeMeta(
-          store,
-          input.id,
-          applyLabelsChanged(entry.meta),
-          entry.row.seq,
-          actor,
         );
       });
       return { ok: true };

@@ -388,4 +388,82 @@ describe("grants routes (real bd)", () => {
     ]);
     for (const one of [...grants].reverse()) await app.revokeGrant(one.id);
   }, 180_000);
+
+  test("grants that don't decode refuse, and never fall back to the open starting ones", async () => {
+    const own = await createBdFixture();
+    try {
+      const before = mount(own.dir);
+      await before.createGrant({
+        principals: [project()],
+        can: { "ci/": ["post"] },
+      });
+      const found = await own.run([
+        "list",
+        "--all",
+        "--limit",
+        "0",
+        "--json",
+        "--has-metadata-key",
+        "bb.records",
+      ]);
+      const id = /"id":\s*"([^"]+)"/.exec(found.stdout)?.[1];
+      if (id === undefined) throw new Error("no grants issue");
+      const wrote = await own.run([
+        "update",
+        id,
+        `--metadata=${JSON.stringify({ "bb.records": "torn" })}`,
+        "--json",
+      ]);
+      expect(wrote.code).toBe(0);
+
+      const answer = await asPerson(mount(own.dir), "ada", "GET", "/grants");
+      expect(answer.status).toBeGreaterThanOrEqual(400);
+    } finally {
+      own.close();
+    }
+  }, 120_000);
+
+  test("a slow first read never brings back a grant revoked meanwhile", async () => {
+    const own = await createBdFixture();
+    try {
+      const store = createBoardStore({ dir: own.dir, timeoutMs: 120_000 });
+      let release = (): void => {};
+      const held = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      let reads = 0;
+      const grants = createGrantRoutes({
+        store: {
+          ...store,
+          rows: async (args, options) => {
+            reads += 1;
+            const first = reads === 1;
+            const rows = await store.rows(args, options);
+            if (first) await held;
+            return rows;
+          },
+        },
+      });
+      const app = board({
+        backend: {
+          keeps: true,
+          routes: [],
+          ...grants.routes,
+          trust: grants.trust,
+          bind: (binding: BoardBinding) => store.bind(binding),
+        } as unknown as Backend,
+      });
+      const slow = grants.trust.grants();
+      while (reads === 0) await new Promise((r) => setTimeout(r, 5));
+      expect((await app.revokeGrant("g3", { lockMeOut: true })).revoked).toBe(
+        true,
+      );
+      release();
+      await slow;
+      const now = await grants.trust.grants();
+      expect(now.map((grant) => grant.id)).not.toContain("g3");
+    } finally {
+      own.close();
+    }
+  }, 120_000);
 });

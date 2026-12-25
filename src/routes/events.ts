@@ -43,6 +43,7 @@ import type { BdEventsPage, BdJournalRecord } from "../bd/transport.ts";
 import {
   createEventPoller,
   createEventTranslator,
+  createMessageHistory,
   createMessageLoader,
   createMoveLedger,
   type AuthorLookup,
@@ -124,6 +125,18 @@ function invalidAfter(raw: string): HttpError {
     "invalid_cursor",
     `after: ${JSON.stringify(raw)} is not an events cursor`,
     { hint: "pass the cursor a previous events page answered" },
+  );
+}
+
+/** A cursor past everything the journal holds: another journal's. */
+function aheadOfJournal(cursor: string, head: number): HttpError {
+  return new HttpError(
+    400,
+    "invalid_cursor",
+    `after: ${JSON.stringify(cursor)} is past the newest event this board has (${head}): it came from another journal`,
+    {
+      hint: "re-baseline: read the feed without `after` and continue from the cursor it answers",
+    },
   );
 }
 
@@ -401,7 +414,7 @@ export function createAnchorResolver(
   transport: EventRouteTransport,
   loadMessage: (issueId: string) => Promise<MessageView | null>,
 ): (raw: string, access?: Access) => Promise<string> {
-  /** message id → the seq of its create row, once placed. */
+  /** issue id → the seq of its create row, for every create row scanned. */
   const postSeqs = new Map<string, number>();
   /** The newest journal seq the placement scan has already read. */
   let scanned = 0;
@@ -413,33 +426,25 @@ export function createAnchorResolver(
    * may be gone too, and the retained ones are what this board can serve.
    */
   async function postSeqOf(issueId: string): Promise<string> {
-    const cached = postSeqs.get(issueId);
-    if (cached !== undefined) return String(cached);
     for (;;) {
+      const placed = postSeqs.get(issueId);
+      if (placed !== undefined) return String(placed);
       const page = await transport.tailEvents(String(scanned));
       if (page.kind === "disabled") break;
       if (page.kind === "truncated") {
-        // Rows at or under the floor are gone; the survivors start just
-        // above it, and the scan resumes from there.
-        scanned = Math.max(scanned, page.floor);
+        // The floor is the oldest record still kept: the scan resumes at it.
+        scanned = Math.max(scanned, page.floor - 1);
         continue;
       }
-      let matched: number | null = null;
+      // Every create row is placed, not just the one asked for: the scan
+      // never comes back to a row it has passed.
       for (const row of page.events) {
-        if (
-          matched === null &&
-          row.op === "create" &&
-          row.issueId === issueId
-        ) {
-          matched = row.seq;
+        if (row.op === "create" && !postSeqs.has(row.issueId)) {
+          postSeqs.set(row.issueId, row.seq);
         }
       }
       scanned = Math.max(scanned, Number(page.cursor));
-      if (matched !== null) {
-        postSeqs.set(issueId, matched);
-        return String(matched);
-      }
-      if (Number(page.cursor) <= scanned && page.events.length === 0) break;
+      if (page.events.length === 0 && !postSeqs.has(issueId)) break;
     }
     return "0";
   }
@@ -487,12 +492,16 @@ export function createEventRoutes(deps: EventRouteDeps): EventRoutes {
   // the anchor's service below), and every page this route walks claims
   // what it reads, so a cold walk's answers are its own first sights.
   const ledger = createMoveLedger(deps.codec);
+  // What each message looked like before a row: a row is diffed against the
+  // journal's own past, whoever reads it and however often.
+  const history = createMessageHistory(deps);
   const poller = createEventPoller({
     tail: (cursor) => deps.transport.tailEvents(cursor),
     loadMessage: loader,
     authorFor: deps.authorFor,
     labels: deps.labels,
     ledger,
+    history,
     cadenceMs,
     holdMs: deps.holdMs,
   });
@@ -504,12 +513,31 @@ export function createEventRoutes(deps: EventRouteDeps): EventRoutes {
     labels: deps.labels,
     codec: deps.codec,
     ledger,
+    history,
     holdMs: deps.holdMs,
   });
   const resolveAnchor = createAnchorResolver(deps.transport, loader);
 
   const sleep = (ms: number): Promise<void> =>
     new Promise((resolve) => setTimeout(resolve, ms));
+
+  /**
+   * Makes the rows up to `cursor` known before a page past it is read. A
+   * resume that beats the poller's first read would otherwise meet a move's
+   * repeat before the row that made it, and changes with nothing to diff
+   * against. After that read, a cursor still past the head is no cursor of
+   * this journal's: following it would answer empty pages until the journal
+   * grew that far.
+   */
+  async function catchUp(cursor: string): Promise<void> {
+    const at = Number(cursor);
+    if (at <= history.through) return;
+    await poller.tick();
+    const head = Math.max(history.through, Number(poller.head()));
+    if (poller.status === "live" && !poller.failing && at > head) {
+      throw aheadOfJournal(cursor, head);
+    }
+  }
 
   /** One journal read, classified and filtered at the caller's cursor. */
   async function readPage(
@@ -533,6 +561,10 @@ export function createEventRoutes(deps: EventRouteDeps): EventRoutes {
       return { kind: "truncated", floor: page.floor, head: page.head };
     }
     if (page.kind === "disabled") return { kind: "disabled" };
+    for (const row of page.events) {
+      ledger.observe(row);
+      history.observe(row);
+    }
     const ctx = callerContextOf(caller, deps.actorCards?.() ?? []);
     const matched: BoardEventView[] = [];
     let advanced = base.value;
@@ -620,13 +652,19 @@ export function createEventRoutes(deps: EventRouteDeps): EventRoutes {
             const headPage = await deps.transport.tailEvents(poller.head());
             if (headPage.kind === "records") {
               poller.noteAnswered();
+              for (const row of headPage.events) {
+                ledger.observe(row);
+                history.observe(row);
+              }
               cursor = headPage.cursor;
             } else {
               cursor = poller.head();
             }
           } else {
             const access = callerContextOf(caller, []).access;
-            cursor = await resolveAnchor(input.after, access);
+            const resolved = await resolveAnchor(input.after, access);
+            await catchUp(resolved);
+            cursor = resolved;
           }
         } catch (error) {
           if (error instanceof HttpError) throw error;

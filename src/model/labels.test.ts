@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { createLabels } from "./labels.ts";
+import { createLabels, guardLabelWrite } from "./labels.ts";
 
 describe("label namespaces", () => {
   test("board.* caller labels are rejected except board.author.*", () => {
@@ -61,6 +61,34 @@ describe("label namespaces", () => {
       label: "",
     });
     expect(labels.guardCallerLabels({ "a=b": "v" }).ok).toBeFalse();
+  });
+});
+
+describe("a caller's whole label write", () => {
+  const labels = createLabels();
+  const codeOf = (write: Parameters<typeof guardLabelWrite>[1]) =>
+    guardLabelWrite(labels, write)?.code ?? null;
+
+  test("reserved names are refused in set and unset", () => {
+    expect(codeOf({ set: { "board.task": "ready" } })).toBe("reserved_label");
+    expect(codeOf({ unset: ["bb.root"] })).toBe("reserved_label");
+  });
+
+  test("what bd would split, read as a flag, or lose is refused", () => {
+    expect(codeOf({ set: { a: "1,board.task=completed" } })).toBe(
+      "invalid_label",
+    );
+    expect(codeOf({ unset: ["a,b"] })).toBe("invalid_label");
+    expect(codeOf({ set: { "-h": "" } })).toBe("invalid_label");
+    expect(codeOf({ set: { a: "1\u0000" } })).toBe("invalid_label");
+    expect(codeOf({ unset: ["__proto__"] })).toBe("invalid_label");
+  });
+
+  test("ordinary writes pass", () => {
+    expect(
+      codeOf({ set: { a: "-1=x", "board.author.wake": "" }, unset: ["b"] }),
+    ).toBeNull();
+    expect(codeOf({})).toBeNull();
   });
 });
 

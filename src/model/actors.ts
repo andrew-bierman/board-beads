@@ -40,8 +40,8 @@ export function mapPrincipal(
       error: { code: "invalid_principal", principal },
     };
   }
-  const existing = assignments.principals[principal];
-  if (existing !== undefined) {
+  const existing = slugForPrincipal(assignments, principal);
+  if (existing !== null) {
     return { ok: true, value: { assignments, slug: existing } };
   }
   const slug = deriveActorSlug(principal);
@@ -86,5 +86,8 @@ export function slugForPrincipal(
   assignments: ActorAssignments,
   principal: string,
 ): string | null {
-  return assignments.principals[principal] ?? null;
+  // Own keys only: `constructor` is a principal like any other.
+  return Object.hasOwn(assignments.principals, principal)
+    ? (assignments.principals[principal] ?? null)
+    : null;
 }

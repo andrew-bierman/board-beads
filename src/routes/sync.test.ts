@@ -751,7 +751,7 @@ describe("sync record routes (real bd, mounted through board())", () => {
       "bb.v": 1,
       "bb.role": "state",
       "bb.kind": "inbox",
-      "bb.data": "not-an-object",
+      "bb.records": "not-an-object",
     });
     const created = await fixture.run([
       "create",
@@ -767,7 +767,8 @@ describe("sync record routes (real bd, mounted through board())", () => {
         ? String((row as Record<string, unknown>).id)
         : "";
     await fixture.run(["label", "add", id, "bb.state=inbox"]);
-    expect(await state.list("inbox")).toBeDefined();
+    const before = (await state.list("inbox")).map((one) => one.data.id);
+    expect(before).toContain("conformance-inbox-syncrun-restart");
     const thread = "conformance:syncrun:corrupt";
     await team.inboxPush("conformance", [
       {
@@ -791,4 +792,239 @@ describe("sync record routes (real bd, mounted through board())", () => {
     );
     expect(items).toHaveLength(1);
   }, 60_000);
+
+  /** An import into a platform thread of its own, and the message it became. */
+  const importInto = async (
+    thread: string,
+    more: { message: string; re?: string; labels?: Record<string, string> },
+  ) => {
+    const { message, re, labels } = more;
+    return team.syncImport({
+      op: "post",
+      author,
+      from: "conformance",
+      ...(re === undefined ? { channel: "dev" } : { re }),
+      text: `import ${thread} ${message}`,
+      ...(labels !== undefined && { labels }),
+      origin: {
+        channel: "conformance:syncrun",
+        thread: `conformance:syncrun:${thread}`,
+        subthread: null,
+        message,
+        context: null,
+      },
+      id: `import-${thread}-${message}`,
+    });
+  };
+
+  test("reactions, edits, and labels that land at once each keep the others'", async () => {
+    const made = await importInto("race", { message: "1" });
+    const id = made.message ?? "";
+    const origin = { thread: "conformance:syncrun:race", message: "1" };
+    const base = { from: "conformance", origin };
+    await Promise.all([
+      team.syncImport({ ...base, op: "react", author, emoji: "eyes" }),
+      team.syncImport({ ...base, op: "react", author: cc, emoji: "eyes" }),
+      team.syncImport({ ...base, op: "edit", author, text: "edited" }),
+      team.syncImport({ ...base, op: "labels", author, set: { state: "on" } }),
+    ]);
+    const { message } = await team.thread(id);
+    expect(message.text).toBe("edited");
+    expect(message.labels.state).toBe("on");
+    const store = createBoardStore({ dir: fixture.dir });
+    const entry = await store.entryById(id);
+    expect([...(entry?.meta.reactions.eyes ?? [])].sort()).toEqual(
+      [`${principal}+${author.id}`, `${principal}+${cc.id}`].sort(),
+    );
+    expect(entry?.meta.version).toBe(5);
+  }, 180_000);
+
+  test("a label write replaces the value, unsets by name, and refuses what bd would split", async () => {
+    const made = await importInto("labels", {
+      message: "1",
+      labels: { state: "open", kind: "bug" },
+    });
+    const id = made.message ?? "";
+    const base = {
+      op: "labels" as const,
+      from: "conformance",
+      author,
+      origin: { thread: "conformance:syncrun:labels", message: "1" },
+    };
+    await team.syncImport({ ...base, set: { state: "closed" } });
+    expect((await team.thread(id)).message.labels).toEqual({
+      state: "closed",
+      kind: "bug",
+    });
+    const store = createBoardStore({ dir: fixture.dir });
+    const stored = (await store.entryById(id))?.row.labels ?? [];
+    expect(stored.filter((one) => one.startsWith("state"))).toEqual([
+      "state=closed",
+    ]);
+    await team.syncImport({ ...base, unset: ["state"] });
+    expect((await team.thread(id)).message.labels).toEqual({ kind: "bug" });
+    const split = { state: "1,board.task=completed" };
+    for (const attempt of [
+      errorOf(team.syncImport({ ...base, set: split })),
+      errorOf(importInto("split", { message: "1", labels: split })),
+    ]) {
+      const error = await attempt;
+      expect(error.status).toBe(400);
+      expect(error.code).toBe("invalid_label");
+    }
+    expect((await team.thread(id)).message.labels).toEqual({ kind: "bug" });
+  }, 180_000);
+
+  test("an import delete takes the text and the labels with it", async () => {
+    const made = await importInto("gone", {
+      message: "1",
+      labels: { state: "open" },
+    });
+    await team.syncImport({
+      op: "delete",
+      from: "conformance",
+      author,
+      origin: { thread: "conformance:syncrun:gone", message: "1" },
+    });
+    const store = createBoardStore({ dir: fixture.dir });
+    const entry = await store.entryById(made.message ?? "");
+    expect(entry?.meta.deleted).toBeTrue();
+    expect(entry?.row.issue.description ?? "").toBe("");
+    expect(entry?.row.issue.title).not.toContain("import");
+    expect(entry?.row.labels).not.toContain("state=open");
+  }, 180_000);
+
+  test("a retry mends the mapping its first try lost", async () => {
+    const made = await importInto("mend", { message: "1" });
+    const state = createPersistedStore(createBoardStore({ dir: fixture.dir }));
+    await state.drop("map", "thread:conformance:syncrun:mend");
+    await state.drop("map", "message:conformance:syncrun:mend|1");
+    expect(await importInto("mend", { message: "1" })).toEqual(made);
+    expect(
+      await team.syncFind({ thread: "conformance:syncrun:mend", message: "1" }),
+    ).toEqual({ thread: made.message, message: made.message });
+    const reply = await importInto("mend", {
+      message: "2",
+      re: made.message ?? "",
+    });
+    expect((await team.thread(made.message ?? "")).replies).toHaveLength(1);
+    expect(reply.message).not.toBe(made.message);
+  }, 180_000);
+
+  test("a retry that races its first try is the same message", async () => {
+    const root = await importInto("twice", { message: "1" });
+    const re = root.message ?? "";
+    const replies = await Promise.all([
+      importInto("twice", { message: "2", re }),
+      importInto("twice", { message: "2", re }),
+    ]);
+    expect(replies[0]).toEqual(replies[1]);
+    expect((await team.thread(re)).replies).toHaveLength(1);
+    const roots = await Promise.all([
+      importInto("twice-root", { message: "1" }),
+      importInto("twice-root", { message: "1" }),
+    ]);
+    expect(roots[0]).toEqual(roots[1]);
+  }, 180_000);
+
+  /** An inbox event of `key`'s platform. */
+  const inboxEvent = (key: string, id: string, message = "1") => ({
+    id,
+    event: {
+      kind: "message" as const,
+      channel: `${key}:c`,
+      thread: `${key}:c:1`,
+      subthread: null,
+      message,
+      isRoot: false,
+      text: `${key} ${id}`,
+      context: null,
+      author: { ...author, id: `${key}:user:u` },
+    },
+    raw: null,
+  });
+
+  test("each sync key has an inbox of its own", async () => {
+    await team.inboxPush("ka", [inboxEvent("ka", "same-id")]);
+    await team.inboxPush("kb", [inboxEvent("kb", "same-id")]);
+    const [a, ...restA] = await team.inboxNext("ka");
+    expect(restA).toEqual([]);
+    expect([a?.id, a?.key, a?.thread]).toEqual(["same-id", "ka", "ka:c:1"]);
+    const wrong = await errorOf(
+      team.inboxAck("kb", "same-id", { lease: a?.lease ?? "" }),
+    );
+    expect(wrong.code).toBe("stale_lease");
+    const [b] = await team.inboxNext("kb");
+    expect([b?.id, b?.key, b?.thread]).toEqual(["same-id", "kb", "kb:c:1"]);
+    await team.inboxAck("ka", "same-id", { lease: a?.lease ?? "" });
+    await team.inboxAck("kb", "same-id", { lease: b?.lease ?? "" });
+    const again = await errorOf(
+      team.inboxAck("ka", "same-id", { lease: a?.lease ?? "" }),
+    );
+    expect([again.status, again.code]).toEqual([404, "no_item"]);
+    const raw = await team.sourceEvents("ka", { channel: "ka:c" });
+    expect(raw.map((one) => [one.id, one.channel, one.sync])).toEqual([
+      ["same-id", "ka:c", "ka"],
+    ]);
+    expect(Number.isNaN(Date.parse(raw[0]?.createdAt ?? ""))).toBeFalse();
+    expect(await team.sourceEvents("ka", { channel: "ka:other" })).toEqual([]);
+  }, 180_000);
+
+  test("an event an earlier version queued is leased, acked, and not queued twice", async () => {
+    const state = createPersistedStore(createBoardStore({ dir: fixture.dir }));
+    const { event } = inboxEvent("kold", "old");
+    await state.put("inbox", `${principal}|old`, {
+      owner: principal,
+      inbox: "kold",
+      thread: event.thread,
+      seq: 1,
+      lease: "",
+      until: null,
+      attempt: 0,
+      done: false,
+      event,
+      rawText: "null",
+    });
+    await team.inboxPush("kold", [inboxEvent("kold", "old")]);
+    const items = await team.inboxNext("kold");
+    expect(items.map((one) => one.id)).toEqual(["old"]);
+    await team.inboxAck("kold", "old", { lease: items[0]?.lease ?? "" });
+    expect(await team.inboxNext("kold")).toEqual([]);
+  }, 180_000);
+
+  test("a leased event holds back its thread, and pulls at once never share one", async () => {
+    await team.inboxPush("lane", [
+      inboxEvent("lane", "one"),
+      inboxEvent("lane", "two", "2"),
+    ]);
+    const pulls = await Promise.all([
+      team.inboxNext("lane"),
+      team.inboxNext("lane"),
+    ]);
+    pulls.push(await team.inboxNext("lane"));
+    const [one, ...rest] = pulls.flat();
+    expect(rest).toEqual([]);
+    expect(one?.id).toBe("one");
+    await team.inboxAck("lane", "one", { lease: one?.lease ?? "" });
+    expect((await team.inboxNext("lane")).map((item) => item.id)).toEqual([
+      "two",
+    ]);
+  }, 180_000);
+
+  test("an inbox lease that runs out is a try, and the fifth is the last", async () => {
+    await team.inboxPush("tries", [inboxEvent("tries", "crashes")]);
+    const state = createPersistedStore(createBoardStore({ dir: fixture.dir }));
+    const attempts: number[] = [];
+    for (let i = 0; i < 6; i++) {
+      for (const item of await team.inboxNext("tries")) {
+        attempts.push(item.attempt);
+      }
+      await state.rewrite("inbox", (records) =>
+        records
+          .filter((one) => one.data.inbox === "tries" && !one.data.done)
+          .map(({ key, data }) => ({ key, data: { ...data, until: 1 } })),
+      );
+    }
+    expect(attempts).toEqual([0, 1, 2, 3, 4]);
+  }, 180_000);
 });

@@ -1,7 +1,10 @@
-import { afterAll, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import {
   board,
   BoardError,
+  type Caller,
   type Backend,
   type Board,
   type BoardBinding,
@@ -9,11 +12,17 @@ import {
 import {
   type BdFixture,
   createBdFixture,
+  fixtureEngine,
 } from "../../test/helpers/bd-fixture.ts";
 import { createEventRoutes } from "./events.ts";
 import { createBoardStore, threadsRoutes } from "./threads.ts";
-import { createWatcherRoutes } from "./watchers.ts";
+import {
+  createWatcherRoutes,
+  MATCH_LEASE_MS,
+  type WatcherRouteTable,
+} from "./watchers.ts";
 import { createSyncRoutes } from "./sync.ts";
+import { FULL_ACCESS, parseCan } from "@vercel/board/access";
 import { createLabels } from "../model/labels.ts";
 import { createPersistedStore } from "../state/persisted.ts";
 
@@ -42,11 +51,12 @@ async function errorOf(promise: Promise<unknown>): Promise<BoardError> {
 
 interface Mount {
   board: Board;
+  routes: WatcherRouteTable;
   stop: () => void;
 }
 
 /** One backend process over the fixture: threads + events + watchers + sync. */
-function mount(dir: string): Mount {
+function mount(dir: string, cadenceMs?: number): Mount {
   const store = createBoardStore({ dir });
   const events = createEventRoutes({
     transport: store.transport,
@@ -55,7 +65,7 @@ function mount(dir: string): Mount {
     authorFor: (slug) => store.authorForSlug(slug),
   });
   events.poller.start();
-  const watchers = createWatcherRoutes({ store });
+  const watchers = createWatcherRoutes({ store, cadenceMs });
   const sync = createSyncRoutes({ store });
   const backend = {
     keeps: true,
@@ -79,6 +89,7 @@ function mount(dir: string): Mount {
   } as unknown as Backend;
   return {
     board: board({ backend }),
+    routes: watchers.routes,
     stop: () => {
       watchers.stop();
       void events.poller.stop();
@@ -328,10 +339,13 @@ describe("watchers routes (real bd, mounted through board())", () => {
   }, 120_000);
 
   test("corrupt persisted state is skipped and poisons nothing", async () => {
-    const store = createBoardStore({ dir: fixture.dir });
-    const state = createPersistedStore(store);
     // A match record whose metadata is garbage, and a registration record likewise.
-    const garbage = JSON.stringify({ "bb.v": "not-a-number" });
+    const garbage = JSON.stringify({
+      "bb.v": 1,
+      "bb.role": "state",
+      "bb.kind": "match",
+      "bb.records": "not-an-object",
+    });
     const created = await fixture.run([
       "create",
       "--title=planted corrupt state",
@@ -352,11 +366,274 @@ describe("watchers routes (real bd, mounted through board())", () => {
 
     const listed = await team.watchers();
     expect(listed.find((one) => one.owner === "board:client")).toBeTruthy();
-    const matches = await team.matches();
-    expect(Array.isArray(matches)).toBeTrue();
-    await team.register({
-      watch: { conformance: { tail: "dev --label watch=yes" } },
+    // Matching goes on past it: a new post is still handed out.
+    const posted = await team.post("dev", {
+      text: "after corruption",
+      labels: { watch: "yes" },
     });
-    expect(listed.length).toBeGreaterThan(0);
+    let match: Awaited<ReturnType<Board["matches"]>>[number] | undefined;
+    const deadline = Date.now() + 25_000;
+    while (!match && Date.now() < deadline) {
+      match = (await team.matches({ wait: 2 })).find(
+        (one) => one.event.message?.id === posted.id,
+      );
+    }
+    expect(match?.watcher).toBe("conformance");
+    await team.ack(match?.id ?? "", { lease: match?.lease ?? "" });
   }, 90_000);
+});
+
+describe("matching and leases (its own tracker)", () => {
+  type Match = Awaited<ReturnType<Board["matches"]>>[number];
+  let fixture: BdFixture;
+  let app: Mount;
+  let team: Board;
+
+  beforeAll(async () => {
+    fixture = await createBdFixture();
+    // No cadence of its own: a cycle runs only as a pull drives it.
+    app = mount(fixture.dir, 3_600_000);
+    team = app.board;
+  }, 180_000);
+
+  afterAll(() => {
+    app?.stop();
+    fixture?.close();
+  });
+
+  /** Register one set of watchers, with nothing left over from another test. */
+  const watch = async (tails: Record<string, string>): Promise<void> => {
+    const state = createPersistedStore(createBoardStore({ dir: fixture.dir }));
+    for (const one of await state.list("match")) {
+      await state.drop("match", one.key);
+    }
+    await team.register({
+      watch: Object.fromEntries(
+        Object.entries(tails).map(([id, tail]) => [id, { tail }]),
+      ),
+    });
+  };
+
+  /** Pull and ack until nothing has come for two pulls. */
+  const drain = async (): Promise<Match[]> => {
+    const all: Match[] = [];
+    for (let quiet = 0; quiet < 2;) {
+      const pulled = await team.matches({ limit: 50 });
+      quiet = pulled.length === 0 ? quiet + 1 : 0;
+      for (const one of pulled) await team.ack(one.id, { lease: one.lease });
+      all.push(...pulled);
+    }
+    return all;
+  };
+
+  /** Age every lease held now past its end. */
+  const expireLeases = async (): Promise<void> => {
+    const state = createPersistedStore(createBoardStore({ dir: fixture.dir }));
+    await state.rewrite("match", (records) =>
+      records
+        .filter((one) => one.data.lease !== "")
+        .map(({ key, data }) => ({
+          key,
+          data: { ...data, until: Number(data.until) - MATCH_LEASE_MS - 1 },
+        })),
+    );
+  };
+
+  test("a bare --label has any value, | is either value, and a root's labels are its thread's", async () => {
+    await watch({
+      has: "labels --label wake",
+      either: "labels --label state=open|draft",
+    });
+    const root = await team.post("labels", {
+      text: "asks to be woken",
+      labels: { wake: "session-1" },
+    });
+    const draft = await team.post("labels", {
+      text: "a draft",
+      labels: { state: "draft" },
+    });
+    await team.post("labels", { text: "plain", labels: { state: "closed" } });
+    const reply = await team.reply(root.id, "wakes it");
+    const seen = (await drain()).map(
+      (one) => `${one.watcher} ${one.event.message?.id}`,
+    );
+    expect(seen.sort()).toEqual(
+      [`has ${root.id}`, `either ${draft.id}`, `has ${reply.id}`].sort(),
+    );
+  }, 180_000);
+
+  test("matches of long messages keep coming, whole and in order", async () => {
+    await watch({ long: "long" });
+    const text = "長".repeat(9_000);
+    const root = await team.post("long", text);
+    const ids = [root.id];
+    for (let i = 0; i < 3; i++) ids.push((await team.reply(root.id, text)).id);
+    const matches = await drain();
+    expect(matches.map((one) => one.event.message?.id)).toEqual(ids);
+    for (const { event } of matches) {
+      expect(event.message?.text).toBe(text);
+      expect((event.payload as { text?: string }).text).toBe(text);
+    }
+    // Settled, they take no room.
+    const state = createPersistedStore(createBoardStore({ dir: fixture.dir }));
+    expect(await state.list("match")).toEqual([]);
+  }, 180_000);
+
+  test("a watcher's own writes never wake it, and do wake another", async () => {
+    await watch({ "bot:self": "own", other: "own" });
+    const { message } = await team.syncImport({
+      op: "post",
+      author: {
+        id: "bot:self",
+        handle: "self",
+        name: "Self",
+        avatar: null,
+        isBot: true,
+      },
+      from: "bot",
+      channel: "own",
+      text: "written as the watcher",
+      origin: {
+        channel: "bot:c",
+        thread: "bot:c:1",
+        subthread: null,
+        message: "1",
+        context: null,
+      },
+    });
+    const matches = await drain();
+    expect(matches.length).toBeGreaterThan(0);
+    for (const one of matches) {
+      expect(one.watcher).toBe("other");
+      expect(one.event.message?.id).toBe(message ?? "");
+    }
+  }, 180_000);
+
+  test("a registration made while the list is being read is not lost to it", async () => {
+    await watch({ before: "race" });
+    // A fresh backend has read no registrations yet: every read below may
+    // start before the write lands and end after it.
+    const fresh = mount(fixture.dir, 3_600_000);
+    try {
+      let done = false;
+      const registering = fresh.board
+        .register({ watch: { after: { tail: "race" } } })
+        .finally(() => {
+          done = true;
+        });
+      const reads: Promise<unknown>[] = [];
+      // A few reads spread over the write; each is a bd process of its own.
+      while (!done && reads.length < 8) {
+        reads.push(fresh.board.watchers());
+        await new Promise((resolve) => setTimeout(resolve, 400));
+      }
+      await registering;
+      await Promise.all(reads);
+      const [mine] = (await fresh.board.watchers()).filter(
+        (one) => one.owner === "board:client",
+      );
+      expect(Object.keys(mine?.watch ?? {})).toEqual(["after"]);
+    } finally {
+      fresh.stop();
+    }
+  }, 120_000);
+
+  test("a held match holds back what follows in its thread, and two pulls never share one", async () => {
+    await watch({ lane: "lane" });
+    const root = await team.post("lane", "first");
+    const reply = await team.reply(root.id, "second");
+    const pulls = await Promise.all([
+      team.matches({ limit: 50 }),
+      team.matches({ limit: 50 }),
+      team.matches({ limit: 50 }),
+    ]);
+    pulls.push(await team.matches({ limit: 50 }));
+    const handed = pulls.flat();
+    expect(handed.map((one) => one.event.message?.id)).toEqual([root.id]);
+    const [first] = handed;
+    await team.ack(first?.id ?? "", { lease: first?.lease ?? "" });
+    expect((await drain()).map((one) => one.event.message?.id)).toEqual([
+      reply.id,
+    ]);
+  }, 180_000);
+
+  test("a lease that runs out is a try, and the fifth is the last", async () => {
+    await watch({ tries: "tries" });
+    await team.post("tries", "never answered");
+    const attempts: number[] = [];
+    for (let i = 0; i < 6; i++) {
+      for (const one of await team.matches()) attempts.push(one.attempt);
+      await expireLeases();
+    }
+    expect(attempts).toEqual([0, 1, 2, 3, 4]);
+  }, 180_000);
+
+  test("a pull hands out only what its caller can still read", async () => {
+    const callerWith = (can: string): Caller =>
+      ({
+        identity: {
+          principal: {
+            id: "test:reader",
+            access: FULL_ACCESS.narrow(parseCan(can)),
+          },
+          author: {
+            actor: "test:reader",
+            principal: "test:reader",
+            profile: null,
+          },
+          actor: { kind: "user", handle: "reader", name: "Reader" },
+        },
+      }) as unknown as Caller;
+    const reader = callerWith("open/=all");
+    const signal = new AbortController().signal;
+    await app.routes.register(
+      reader,
+      { watch: { all: { tail: "" } } } as never,
+      signal,
+    );
+    await team.post("secret", "not for them");
+    const shown = await team.post("open/one", "for them");
+    const seen: (string | undefined)[] = [];
+    for (let i = 0; i < 3; i++) {
+      const { matches } = await app.routes.matches(reader, {}, signal);
+      seen.push(...matches.map((one) => one.event.message?.id));
+    }
+    expect(seen).toEqual([shown.id]);
+  }, 180_000);
+
+  test("after a restart, a reaction on an edited message wakes a watcher as a reaction", async () => {
+    await watch({ changes: "changes" });
+    const { id } = await team.post("changes", "first");
+    await team.edit(id, "second");
+    await drain();
+    app.stop();
+    app = mount(fixture.dir, 3_600_000);
+    team = app.board;
+    // The new process starts at the head: nothing it matched before comes back.
+    expect(await drain()).toEqual([]);
+    await team.react(id, "eyes");
+    expect((await drain()).map((one) => one.event.type)).toEqual([
+      "reaction.added",
+    ]);
+  }, 180_000);
+
+  // Only bd has a freeze to fail the match's write with.
+  test.skipIf(fixtureEngine() === "br")(
+    "a match whose write failed is written once the tracker takes it",
+    async () => {
+      await watch({ owed: "owed" });
+      const posted = await team.post("owed", "while frozen");
+      const marker = join(fixture.dir, ".beads", "MIGRATION-FREEZE");
+      writeFileSync(marker, "freeze for test\n");
+      try {
+        expect(await team.matches()).toEqual([]);
+      } finally {
+        rmSync(marker);
+      }
+      expect((await drain()).map((one) => one.event.message?.id)).toEqual([
+        posted.id,
+      ]);
+    },
+    180_000,
+  );
 });

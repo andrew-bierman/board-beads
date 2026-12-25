@@ -1,6 +1,16 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { board, BoardError, type Board } from "@vercel/board";
+import {
+  board,
+  BoardError,
+  type Backend,
+  type Board,
+  type BoardBinding,
+  type Caller,
+} from "@vercel/board";
+import { createPersistedStore, routeCallerOf } from "../state/persisted.ts";
 import { beads } from "../backend.ts";
+import { createInboxRoutes } from "./inbox.ts";
+import { createBoardStore, threadsRoutes } from "./threads.ts";
 import {
   createBdFixture,
   type BdFixture,
@@ -198,5 +208,105 @@ describe("inbox routes (real bd)", () => {
     // Marking read clears unreadTask.
     const cleared = await watcher.inbox.mark(waiting.id);
     expect(cleared.unreadTask).toBeNull();
+  }, 120_000);
+
+  test("a mention nobody has read yet survives a restart", async () => {
+    const root = await team
+      .as("writer-r")
+      .post("inbox-restart", "hey @[board:client:reader-r] before the restart");
+    // No inbox is read here: the news is written on its own.
+    await new Promise((resolve) => setTimeout(resolve, 2_000));
+    const until = Date.now() + 60_000;
+    let found = false;
+    while (!found && Date.now() < until) {
+      await new Promise((resolve) => setTimeout(resolve, 1_000));
+      const restarted = board({
+        backend: beads({ dir: fixture.dir, timeoutMs: 120_000 }),
+      });
+      const page = await restarted.as("reader-r").inbox.items({ limit: 50 });
+      found = page.items.some((item) => item.thread === root.id);
+    }
+    expect(found).toBeTrue();
+  }, 120_000);
+
+  test("one full inbox never stops everyone's, and keeps its newest news", async () => {
+    const own = await createBdFixture();
+    try {
+      const store = createBoardStore({ dir: own.dir, timeoutMs: 120_000 });
+      const inbox = createInboxRoutes({ store });
+      const caller = { self: "reader-full", origin: {} } as unknown as Caller;
+      const reader = routeCallerOf(caller).actorId;
+      const at = Date.now();
+      for (let n = 1; n <= 600; n += 1) {
+        inbox.onTaskNews({
+          kind: "assigned",
+          thread: `full-${n}`,
+          channel: "inbox-full",
+          for: reader,
+          by: "someone",
+          at: new Date(at + n * 1000).toISOString(),
+          seq: n,
+        });
+      }
+      const { follow } = await inbox.routes.follow(
+        caller,
+        { channel: "inbox-full" },
+        new AbortController().signal,
+      );
+      expect(follow).toMatchObject({ channel: "inbox-full" });
+
+      const [stored] = await createPersistedStore(store).list("reader_inbox");
+      const items = Object.keys(stored?.data.items ?? {});
+      expect(items).toContain("t:full-600");
+      expect(items).not.toContain("t:full-1");
+    } finally {
+      own.close();
+    }
+  }, 120_000);
+
+  test("an old events cursor still hears of every item that changed since", async () => {
+    const store = createBoardStore({ dir: fixture.dir, timeoutMs: 120_000 });
+    const inbox = createInboxRoutes({ store });
+    const app = board({
+      backend: {
+        keeps: true,
+        routes: [],
+        ...threadsRoutes(store),
+        ...inbox.routes,
+        trust: {
+          grants: async () => [
+            {
+              id: "bb-open",
+              principals: [{ kind: "everyone" }],
+              can: { "*": "all" },
+            },
+          ],
+        },
+        bind: (binding: BoardBinding) => store.bind(binding),
+      } as unknown as Backend,
+    });
+    const owner = app.as("events-writer");
+    const reader = app.as("events-reader");
+    const quiet = await owner.post("inbox-events", "quiet");
+    const busy = await owner.post("inbox-events", "busy");
+    const start = (await reader.inbox.items({ limit: 1 })).cursor;
+    // More changes to one item than the log keeps, after one to another.
+    for (let n = 0; n <= 120; n += 1) {
+      inbox.onTaskNews({
+        kind: "assigned",
+        thread: n === 0 ? quiet.id : busy.id,
+        channel: "inbox-events",
+        for: "board:client:events-reader",
+        by: "board:client:events-writer",
+        at: new Date().toISOString(),
+        seq: 1000 + n,
+      });
+    }
+    const page = await reader.inbox.poll({ after: start });
+    const heard = page.events.flatMap((event) =>
+      event.type === "inbox.item" ? [event.item.thread] : [],
+    );
+    expect(heard.sort()).toEqual([busy.id, quiet.id].sort());
+    inbox.stop();
   }, 120_000);
 });

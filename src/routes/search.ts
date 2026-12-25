@@ -1,5 +1,5 @@
 /**
- * The `threads` read when it searches: by text, mentions, author (`by`),
+ * The `threads` read: one channel's listing, or a search by text, mentions, author (`by`),
  * origin (`from`), across a channel pattern (`team/`), or across every
  * channel at once. A thread is listed once when any one of its messages
  * matches every filter; a label matches on that message or on its thread's
@@ -47,18 +47,6 @@ export interface Searcher {
   actorId: string;
   handle: string;
   access: Access;
-}
-
-/** Whether a `threads` read needs the search path rather than one channel's listing. */
-export function isSearchRead(query: ThreadsInput): boolean {
-  return (
-    query.by !== undefined ||
-    query.mentions !== undefined ||
-    query.text !== undefined ||
-    query.from !== undefined ||
-    (query.channel === undefined && query.re === undefined) ||
-    (query.channel !== undefined && query.channel.endsWith("/"))
-  );
 }
 
 /** A thread's position in activity order: its newest live message's sequence, then its root. */
@@ -142,6 +130,10 @@ async function scopeEntries(
   for (const row of rows) {
     const decoded = store.codec.decode(row.issue.metadata);
     if (!decoded.ok || decoded.value.role !== "message") continue;
+    // The br engine lists the whole tracker for a metadata filter.
+    if (scope.kind === "thread" && decoded.value.thread !== scope.root) {
+      continue;
+    }
     entries.push({ row, meta: decoded.value });
   }
   return entries;

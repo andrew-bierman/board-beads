@@ -33,7 +33,16 @@ export function fileState(path: string): BridgeState {
     if (loading !== null) return loading;
     loading = (async () => {
       try {
-        const parsed: unknown = JSON.parse(await readFile(path, "utf8"));
+        const text = await readFile(path, "utf8");
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(text);
+        } catch {
+          throw new Error(
+            `${path} isn't the bridge's cursors: it doesn't parse as JSON. ` +
+              "Remove it to start over; nothing is delivered twice.",
+          );
+        }
         const loaded: Record<string, string> = {};
         if (typeof parsed === "object" && parsed !== null) {
           for (const [key, value] of Object.entries(parsed)) {
@@ -60,11 +69,15 @@ export function fileState(path: string): BridgeState {
       const done = writing.then(async () => {
         const cursors = await load();
         if (cursors[key] === value) return;
-        cursors[key] = value;
         await mkdir(dirname(path), { recursive: true });
         const scratch = `${path}.${process.pid}.tmp`;
-        await writeFile(scratch, JSON.stringify(cursors, null, 2));
+        await writeFile(
+          scratch,
+          JSON.stringify({ ...cursors, [key]: value }, null, 2),
+        );
         await rename(scratch, path);
+        // Only once it's on disk: a failed write is tried again, not skipped as done.
+        cursors[key] = value;
       });
       writing = done.then(
         () => undefined,
