@@ -45,6 +45,24 @@ const MENTIONS_PER_POST_MAX = 50;
 const ACTOR_ID_SHAPE = /^[a-z][a-z0-9_-]*:[^\s]{1,200}$/i;
 const WAIT_CAP_S = 300;
 const TIMER_MAX_MS = 2 ** 31 - 1;
+/**
+ * How long the news must be quiet before it is written to the tracker unasked,
+ * and the longest any of it waits: a write in the middle of a busy spell holds
+ * up whoever is reading or posting then.
+ */
+const SETTLE_MS = 10_000;
+const SETTLE_MAX_MS = 30_000;
+/**
+ * What all readers' inboxes, or all readers' follows, may take together. Each
+ * kind is one state document, which refuses to grow past 56,000: over this,
+ * the oldest entries go, so one full inbox never stops everyone's.
+ */
+const DOCUMENT_BUDGET = 50_000;
+/** Trimming goes this far under the budget, so it isn't every write's work. */
+const DOCUMENT_TRIMMED = 45_000;
+/** What a full document keeps of each reader's log, and of each item's unread messages. */
+const TRIMMED_LOG = 10;
+const TRIMMED_UNREAD = 100;
 
 const REASONS: readonly InboxReason[] = [
   "mention",
@@ -405,6 +423,86 @@ function encodeFollowState(
   };
 }
 
+/** What a value takes in a state document, its key and separators included. */
+function storedSize(key: string, value: JsonValue): number {
+  return Buffer.byteLength(JSON.stringify([key, value]));
+}
+
+/** What readers' records take together; each is stored under its key, and carries it. */
+function documentSize<T>(
+  states: ReadonlyMap<string, T>,
+  encode: (state: T) => Record<string, JsonValue>,
+): number {
+  let total = 200;
+  for (const [reader, state] of states) {
+    total += storedSize(reader, { ...encode(state), key: reader, gone: null });
+  }
+  return total;
+}
+
+/** Trims inboxes to the budget, what was read longest ago first. Answers whose changed. */
+function trimInboxes(inboxes: ReadonlyMap<string, ReaderInboxState>): string[] {
+  if (documentSize(inboxes, encodeInboxState) <= DOCUMENT_BUDGET) return [];
+  const items: { state: ReaderInboxState; key: string; kept: boolean }[] = [];
+  for (const state of inboxes.values()) {
+    state.log = state.log.slice(-TRIMMED_LOG);
+    for (const [key, item] of Object.entries(state.items)) {
+      item.unread = item.unread.slice(-TRIMMED_UNREAD);
+      items.push({ state, key, kept: isUnread(item) || item.snoozed !== null });
+    }
+  }
+  const at = (one: (typeof items)[number]): number =>
+    one.state.items[one.key]?.at ?? 0;
+  items.sort((a, b) => Number(a.kept) - Number(b.kept) || at(a) - at(b));
+  let size = documentSize(inboxes, encodeInboxState);
+  for (const { state, key } of items) {
+    if (size <= DOCUMENT_TRIMMED) break;
+    const encoded = asObject(encodeInboxState(state).items)?.[key];
+    size -= storedSize(key, encoded as JsonValue);
+    delete state.items[key];
+  }
+  return [...inboxes.keys()];
+}
+
+/** Trims follows to the budget: the oldest the board made itself first, never a channel's. */
+function trimFollows(
+  followsMap: ReadonlyMap<string, ReaderFollowState>,
+): string[] {
+  let size = documentSize(followsMap, encodeFollowState);
+  if (size <= DOCUMENT_BUDGET) return [];
+  const entries: {
+    rank: number;
+    at: number;
+    size: number;
+    drop: () => void;
+  }[] = [];
+  for (const state of followsMap.values()) {
+    for (const [thread, one] of Object.entries(state.threads)) {
+      entries.push({
+        rank: one.by === "asked" ? 2 : 0,
+        at: one.at,
+        size: storedSize(thread, { ...one }),
+        drop: () => delete state.threads[thread],
+      });
+    }
+    for (const thread of Object.keys(state.left)) {
+      entries.push({
+        rank: 1,
+        at: 0,
+        size: storedSize(thread, true),
+        drop: () => delete state.left[thread],
+      });
+    }
+  }
+  entries.sort((a, b) => a.rank - b.rank || a.at - b.at);
+  for (const entry of entries) {
+    if (size <= DOCUMENT_TRIMMED) break;
+    entry.drop();
+    size -= entry.size;
+  }
+  return [...followsMap.keys()];
+}
+
 export function createInboxRoutes(deps: InboxRouteDeps): InboxRoutes {
   const { store } = deps;
   const persisted: PersistedStore = createPersistedStore(store);
@@ -499,27 +597,21 @@ export function createInboxRoutes(deps: InboxRouteDeps): InboxRoutes {
     return state;
   };
 
+  // Marked before it is written: a change whose write failed is still owed.
   const saveInbox = async (reader: string): Promise<void> => {
-    await persisted.put(
-      "reader_inbox",
-      reader,
-      encodeInboxState(inboxOf(reader)),
-    );
-    dirtyInboxes.delete(reader);
+    dirtyInboxes.add(reader);
+    await flushDirty();
   };
 
   const saveFollows = async (reader: string): Promise<void> => {
-    await persisted.put(
-      "reader_follows",
-      reader,
-      encodeFollowState(followsOf(reader)),
-    );
-    dirtyFollows.delete(reader);
+    dirtyFollows.add(reader);
+    await flushDirty();
   };
 
   const flushDirty = async (): Promise<void> => {
     let firstError: unknown;
     if (dirtyInboxes.size > 0) {
+      for (const reader of trimInboxes(inboxes)) dirtyInboxes.add(reader);
       const readers = [...dirtyInboxes];
       try {
         await persisted.putAll(
@@ -535,6 +627,7 @@ export function createInboxRoutes(deps: InboxRouteDeps): InboxRoutes {
       }
     }
     if (dirtyFollows.size > 0) {
+      for (const reader of trimFollows(followsMap)) dirtyFollows.add(reader);
       const readers = [...dirtyFollows];
       try {
         await persisted.putAll(
@@ -898,13 +991,36 @@ export function createInboxRoutes(deps: InboxRouteDeps): InboxRoutes {
     });
   };
 
+  // News is held in memory until it's written, so it is written soon after it
+  // comes whether or not anyone reads an inbox: a restart would lose it.
+  let settling: ReturnType<typeof setTimeout> | null = null;
+  /** When the oldest news still waiting came. */
+  let unsettledSince = 0;
+  const settle = (): void => {
+    const now = Date.now();
+    if (settling === null) unsettledSince = now;
+    else clearTimeout(settling);
+    const wait = Math.min(SETTLE_MS, unsettledSince + SETTLE_MAX_MS - now);
+    settling = setTimeout(
+      () => {
+        settling = null;
+        // What failed to land stays queued or dirty, for the next news or read.
+        flushPending().catch(() => undefined);
+      },
+      Math.max(wait, 0),
+    );
+    settling.unref?.();
+  };
+
   const stopOnPost = store.onMessagePosted((event) => {
     queuedEvents.push({ kind: "post", ...event });
+    settle();
     wakeAllWaiters();
   });
 
   const stopOnRename = store.onChannelRenamed((event) => {
     queuedEvents.push({ kind: "rename", ...event });
+    settle();
   });
 
   /** Look up a message readable by `who`, or throw 404 `message_not_found`. */
@@ -991,12 +1107,25 @@ export function createInboxRoutes(deps: InboxRouteDeps): InboxRoutes {
   ): Promise<{ events: InboxEventView[]; cursor: number }> => {
     const state = inboxOf(who.actorId);
     const backlog = state.log.filter((entry) => entry.version > from);
-    const cursor = backlog.at(-1)?.version ?? from;
+    const cursor = Math.max(from, state.version);
     const latest = new Map<string, StoredLogEntry>();
     for (const entry of backlog) {
       const key = keyOf(entry.thread, entry.message);
       latest.delete(key);
       latest.set(key, entry);
+    }
+    // The log is short: an item that changed since but whose entry has gone
+    // from it still says so itself.
+    for (const [key, item] of Object.entries(state.items)) {
+      if (item.version <= from || latest.has(key)) continue;
+      latest.set(key, {
+        version: item.version,
+        type: "item",
+        thread: item.thread,
+        message: item.message,
+        channel: item.channel,
+        change: item.change,
+      });
     }
     const told: { at: number; event: InboxEventView }[] = [];
     for (const entry of latest.values()) {
@@ -1644,11 +1773,14 @@ export function createInboxRoutes(deps: InboxRouteDeps): InboxRoutes {
     routes: guardBdRoutes(routes),
     onTaskNews: (event) => {
       queuedEvents.push({ kind: "task", event });
+      settle();
       wakeAllWaiters();
     },
     stop: () => {
       stopOnPost();
       stopOnRename();
+      if (settling !== null) clearTimeout(settling);
+      settling = null;
       for (const set of waiters.values()) {
         for (const done of [...set]) done();
       }

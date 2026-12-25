@@ -250,9 +250,6 @@ describe("tasks routes (real bd, mounted through board())", () => {
     const waiterEvent = page2.events.find(
       (event) => event.message?.id === review.task.id,
     );
-    if (waiterEvent === undefined) {
-      console.log("DEBUG page2:", JSON.stringify(page2).slice(0, 4000));
-    }
     expect(waiterEvent).toBeTruthy();
     expect(waiterEvent?.message?.labels["board.task"]).toBe("ready");
     // A failed prerequisite readies nothing.
@@ -531,12 +528,16 @@ describe("tasks routes (real bd, mounted through board())", () => {
       after: anchor,
       wait: 5,
     });
-    const flips = page.events.filter(
-      (event) => event.message?.id === made.task.id,
-    );
-    expect(
-      flips.some((event) => event.message?.labels["board.task"] === "ready"),
-    ).toBeTrue();
+    const moves = page.events
+      .filter((event) => event.message?.id === made.task.id)
+      .map((event) => event.type)
+      .filter((type) => type.startsWith("task."));
+    expect(moves).toEqual([
+      "task.created",
+      "task.claimed",
+      "task.expired",
+      "task.claimed",
+    ]);
     await second.release();
   }, 180_000);
 

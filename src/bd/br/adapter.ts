@@ -188,7 +188,12 @@ export function bdIssueOf(row: Row): Row {
   if (out.dependent_count === undefined && Array.isArray(row.dependents)) {
     out.dependent_count = row.dependents.length;
   }
-  if (kept.lease !== null && typeof row.assignee === "string") {
+  // A lease is the held claim's: bd drops it when the issue leaves in_progress.
+  if (
+    kept.lease !== null &&
+    typeof row.assignee === "string" &&
+    row.status === "in_progress"
+  ) {
     out.started_at = kept.lease.started_at;
     out.heartbeat_at = kept.lease.heartbeat_at;
     out.lease_expires_at = kept.lease.lease_expires_at;
@@ -213,6 +218,24 @@ const SWITCHES = new Set([
   "--quiet",
   "--hard",
   "--cascade",
+]);
+
+/** The value flags of `bd list` the engine answers. */
+const LIST_FLAGS = new Set([
+  "--id",
+  "--status",
+  "-s",
+  "--type",
+  "-t",
+  "--assignee",
+  "-a",
+  "--label",
+  "-l",
+  "--label-regex",
+  "--metadata-field",
+  "--has-metadata-key",
+  "--limit",
+  "-n",
 ]);
 
 function parseArgs(args: readonly string[]): ParsedArgs {
@@ -333,8 +356,12 @@ export class BrEngine {
     }
     const rows = Array.isArray(answer.value) ? answer.value : [answer.value];
     const row = asRecord(rows[0]);
-    return row === null
-      ? { missing: fail(1, `br show ${id} answered no issue`) }
+    if (row === null) {
+      return { missing: fail(1, `br show ${id} answered no issue`) };
+    }
+    // br keeps a deleted issue as a tombstone; to bd it is gone.
+    return row.status === "tombstone"
+      ? { missing: fail(1, `no issue found matching "${id}"`) }
       : { row };
   }
 
@@ -388,6 +415,7 @@ export class BrEngine {
           return this.#label(sub, parseArgs(args.slice(2)));
         }
         if (sub === "list-all") return this.#labelsAll();
+        if (sub === "list") return this.#labels(parseArgs(args.slice(2)));
         break;
       case "events":
         if (sub === "tail") return this.#tail(parseArgs(args.slice(2)));
@@ -423,14 +451,16 @@ export class BrEngine {
 
   async #create(parsed: ParsedArgs): Promise<BrOutcome> {
     const title = one(parsed, "--title") ?? parsed.positional[0] ?? "";
-    const brArgs = ["create", "--title", title];
+    // Values that hold a caller's text travel as `--flag=value`: br reads a
+    // separate word that starts with a dash as another flag.
+    const brArgs = ["create", `--title=${title}`];
     const type = one(parsed, "--type", "-t");
     if (type !== undefined) brArgs.push("--type", type);
     const priority = one(parsed, "--priority", "-p");
     if (priority !== undefined) brArgs.push("--priority", priority);
     const description = one(parsed, "--description", "-d");
     if (description !== undefined && description !== "") {
-      brArgs.push("--description", description);
+      brArgs.push(`--description=${description}`);
     }
     const labels = all(parsed, "--labels", "-l")
       .flatMap((list) => list.split(","))
@@ -502,6 +532,12 @@ export class BrEngine {
   }
 
   async #list(parsed: ParsedArgs): Promise<BrOutcome> {
+    // An ignored filter answers issues the read excluded: refuse it instead.
+    for (const flag of parsed.values.keys()) {
+      if (!LIST_FLAGS.has(flag)) {
+        return fail(1, `the br engine doesn't answer \`bd list ${flag}\``);
+      }
+    }
     const brArgs = ["list", "--limit", "0"];
     const ids = all(parsed, "--id")
       .flatMap((list) => list.split(","))
@@ -543,6 +579,34 @@ export class BrEngine {
       rows = rows.filter(
         (row) => Array.isArray(row.labels) && row.labels.includes(label),
       );
+    }
+    for (const source of all(parsed, "--label-regex")) {
+      let pattern: RegExp;
+      try {
+        pattern = new RegExp(source);
+      } catch {
+        return fail(1, `invalid --label-regex ${JSON.stringify(source)}`);
+      }
+      rows = rows.filter(
+        (row) =>
+          Array.isArray(row.labels) &&
+          row.labels.some((label) => pattern.test(String(label))),
+      );
+    }
+    for (const field of all(parsed, "--metadata-field")) {
+      const eq = field.indexOf("=");
+      if (eq <= 0) {
+        return fail(1, "invalid --metadata-field: expected key=value");
+      }
+      const key = field.slice(0, eq);
+      const value = field.slice(eq + 1);
+      rows = rows.filter((row) => {
+        const held = asRecord(row.metadata)?.[key];
+        return (
+          held !== undefined &&
+          (typeof held === "string" ? held : JSON.stringify(held)) === value
+        );
+      });
     }
     for (const key of all(parsed, "--has-metadata-key")) {
       rows = rows.filter((row) => {
@@ -651,6 +715,9 @@ export class BrEngine {
         if (holder !== "" && holder !== actor && row.status !== "closed") {
           return fail(1, `issue ${id} already claimed by ${holder}`);
         }
+        if (row.status !== "open" && row.status !== "in_progress") {
+          return fail(1, `issue not claimable: status ${String(row.status)}`);
+        }
         const now = Date.now();
         next = {
           ...next,
@@ -701,8 +768,10 @@ export class BrEngine {
         touchedDesign = true;
       }
       if (touchedDesign) brArgs.push("--design", writeEnvelope(next));
-      if (title !== undefined) brArgs.push("--title", title);
-      if (description !== undefined) brArgs.push("--description", description);
+      if (title !== undefined) brArgs.push(`--title=${title}`);
+      if (description !== undefined) {
+        brArgs.push(`--description=${description}`);
+      }
       if (status !== undefined && !claim) {
         brArgs.push("--status", status);
       }
@@ -735,10 +804,18 @@ export class BrEngine {
     for (const id of parsed.positional) {
       const brArgs = ["close", id];
       const reason = one(parsed, "--reason", "-r");
-      if (reason !== undefined) brArgs.push("--reason", reason);
+      if (reason !== undefined) brArgs.push(`--reason=${reason}`);
       if (parsed.switches.has("--force")) brArgs.push("--force");
       const closed = await this.#json(brArgs);
-      if (!closed.ok) return closed.outcome;
+      if (!closed.ok) {
+        // br refuses a second close; bd answers the closed issue again.
+        const shown = await this.#show(id);
+        if ("row" in shown && shown.row.status === "closed") {
+          rows.push(bdIssueOf(shown.row));
+          continue;
+        }
+        return closed.outcome;
+      }
       const issue = await this.#journalIssue("close", id);
       if (issue !== null) rows.push(issue);
     }
@@ -776,7 +853,12 @@ export class BrEngine {
     const [id, ...words] = parsed.positional;
     if (id === undefined) return fail(1, "comment requires an issue id");
     const text = words.join(" ");
-    const added = await this.#json(["comments", "add", id, "--message", text]);
+    const added = await this.#json([
+      "comments",
+      "add",
+      id,
+      `--message=${text}`,
+    ]);
     if (!added.ok) return added.outcome;
     const row = asRecord(added.value) ?? {};
     await this.#journalIssue("comment", id);
@@ -901,6 +983,14 @@ export class BrEngine {
         })),
       ),
     );
+  }
+
+  async #labels(parsed: ParsedArgs): Promise<BrOutcome> {
+    const id = parsed.positional[0];
+    if (id === undefined) return fail(1, "label list requires an issue id");
+    const shown = await this.#show(id);
+    if (!("row" in shown)) return shown.missing;
+    return ok(envelope(bdIssueOf(shown.row).labels ?? []));
   }
 
   async #labelsAll(): Promise<BrOutcome> {

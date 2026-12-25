@@ -12,9 +12,14 @@
  * feed live; and every read or write is one bd call against a known issue
  * instead of a scan.
  *
+ * A kind that outgrows one issue's metadata continues in further issues under
+ * the same label: a new record goes to the first with room, and every read
+ * takes them all.
+ *
  * Corruption never poisons: a state issue whose metadata doesn't decode is
- * skipped by scans and answered as a typed error by direct gets, and every
- * write is gated per kind so concurrent writers serialize.
+ * skipped by scans and answered as a typed error by direct gets, a record
+ * that doesn't decode costs only itself, and every write is gated per kind so
+ * concurrent writers serialize.
  */
 import { HttpError, type Caller } from "@vercel/board";
 import { canonical } from "@vercel/board/schemas";
@@ -46,7 +51,11 @@ export interface StateRecord {
 }
 
 export interface PersistedStore {
-  /** Every live record of one kind, by key order. Corrupt documents are skipped. */
+  /**
+   * Every live record of one kind, by key order. Corrupt documents are
+   * skipped, but for readers' inboxes and follows, where nothing healthy
+   * beside a corrupt one is a typed error.
+   */
   list(kind: StateKind): Promise<StateRecord[]>;
   /** One record by kind and key, or null. A corrupt document is a typed error. */
   get(kind: StateKind, key: string): Promise<StateRecord | null>;
@@ -75,18 +84,71 @@ export interface PersistedStore {
       mutate: (data: Record<string, JsonValue>) => Record<string, JsonValue>;
     }[],
   ): Promise<StateRecord[]>;
-  /** Retire a record: kept as a tombstone, gone from every read. */
+  /**
+   * Choose and rewrite records of one kind in one gated section: `choose` sees
+   * every live record and answers the ones to replace, so what it read is
+   * still so when its answer lands.
+   */
+  rewrite(
+    kind: StateKind,
+    choose: (
+      records: StateRecord[],
+    ) => readonly { key: string; data: Record<string, JsonValue> }[],
+  ): Promise<StateRecord[]>;
+  /** Remove a record. */
   drop(kind: StateKind, key: string): Promise<void>;
 }
 
+type StateRows = Record<string, Record<string, JsonValue>>;
+
 /** What a state document's metadata blob carries, at what version. */
 const STATE_VERSION = 1;
-/** bd carries metadata as one argv element; past this a document can't be stored. */
+/** bd carries metadata as one argv element; past this many bytes a document can't be stored. */
 const STATE_BYTES_MAX = 56_000;
+/** A document takes no new record past this, so the ones it has can grow in place. */
+const STATE_BYTES_FILL = 40_000;
+/** How many unsettled matches one registrant may have waiting: past it, the oldest go. */
+const MATCHES_WAITING_MAX = 1_000;
+/** Settled inbox events kept whole for debugging reads, and kept at all so a platform's retry lands once. */
+const INBOX_WHOLE_MAX = 200;
+const INBOX_SETTLED_MAX = 1_000;
+/** How far past those bounds the inbox runs before it is trimmed, so an ack rarely writes twice. */
+const INBOX_SLACK = 50;
 
 interface StateDocument {
   issueId: string;
-  records: Record<string, Record<string, JsonValue>>;
+  records: StateRows;
+  /** Records that don't decode, kept as they were read. */
+  unreadable: Record<string, unknown>;
+  /** The document's size as stored. */
+  bytes: number;
+}
+
+/** Every healthy document of one kind, and whether a corrupt one sits beside them. */
+interface StateDocuments {
+  documents: StateDocument[];
+  /** The live records of them all; a key two documents hold is the first's. */
+  records: StateRows;
+  corrupt: boolean;
+}
+
+function emptyRows(): StateRows {
+  return Object.create(null) as StateRows;
+}
+
+/** Own-property write: a caller's key may be `__proto__`. */
+function setRow<T>(rows: Record<string, T>, key: string, row: T): void {
+  Object.defineProperty(rows, key, {
+    value: row,
+    enumerable: true,
+    writable: true,
+    configurable: true,
+  });
+}
+
+/** Whether a stored record is over: retired, or a match nothing reads once it is settled. */
+function isSpent(kind: StateKind, row: Record<string, JsonValue>): boolean {
+  return row.gone === true || (kind === "match" && row.done === true);
 }
 
 // The document primitives, at module scope so a second state API (the schema
@@ -120,28 +182,43 @@ function decodeStateDocument(
   ) {
     return "corrupt";
   }
-  const decoded: Record<string, Record<string, JsonValue>> = {};
+  const decoded = emptyRows();
+  const unreadable = Object.create(null) as Record<string, unknown>;
   for (const [key, entry] of Object.entries(
     records as Record<string, unknown>,
   )) {
-    if (entry === null || typeof entry !== "object" || Array.isArray(entry))
-      return "corrupt";
+    if (
+      entry === null ||
+      typeof entry !== "object" ||
+      Array.isArray(entry) ||
+      (entry as Record<string, unknown>).key !== key
+    ) {
+      setRow(unreadable, key, entry);
+      continue;
+    }
     const row = entry as Record<string, JsonValue>;
-    if (row.key !== key) return "corrupt";
-    decoded[key] = row;
+    if (!isSpent(kind, row)) setRow(decoded, key, row);
   }
-  return { issueId, records: decoded };
+  return {
+    issueId,
+    records: decoded,
+    unreadable,
+    bytes: Buffer.byteLength(JSON.stringify(metadata), "utf8"),
+  };
 }
 
-/** The live state document of one kind: its issue and records. */
-async function loadStateDocument(
+/** The live state documents of one kind. */
+async function loadStateDocuments(
   store: BoardStore,
   ns: string,
   kind: StateKind,
-  onCorrupt: "skip" | "throw",
-): Promise<StateDocument | null> {
+): Promise<StateDocuments> {
   const found = await store.rows(["list", "--label", stateLabel(ns, kind)]);
-  let corrupt = false;
+  const loaded: StateDocuments = {
+    documents: [],
+    records: emptyRows(),
+    corrupt: false,
+  };
   for (const row of found) {
     const decoded = decodeStateDocument(
       ns,
@@ -151,150 +228,226 @@ async function loadStateDocument(
     );
     if (decoded === null) continue;
     if (decoded === "corrupt") {
-      corrupt = true;
+      loaded.corrupt = true;
       continue;
     }
-    return decoded;
+    loaded.documents.push(decoded);
+    for (const [key, entry] of Object.entries(decoded.records)) {
+      if (!(key in loaded.records)) setRow(loaded.records, key, entry);
+    }
   }
-  // Nothing healthy serves this kind, and something of ours is unreadable:
-  // a typed corrupt, never a silent empty.
-  if (corrupt && onCorrupt === "throw") {
+  return loaded;
+}
+
+/**
+ * Hold a direct read of a key that isn't there to what is known: when its
+ * record is unreadable, or nothing healthy serves its kind and something of
+ * ours is unreadable, that is a typed corrupt, never a silent empty.
+ */
+function refuseCorrupt(
+  loaded: StateDocuments,
+  kind: StateKind,
+  key?: string,
+): void {
+  if (
+    (loaded.corrupt && loaded.documents.length === 0) ||
+    (key !== undefined && loaded.documents.some((one) => key in one.unreadable))
+  ) {
     throw new HttpError(
       500,
       "state_corrupt",
       `the ${kind} state issue doesn't decode; it needs an operator's eye`,
     );
   }
-  return null;
 }
 
-/** Encode a document's blob, size-guarded. */
+/** Encode a document's blob, and hold it to what bd can carry. */
 function encodeStateDocument(
   ns: string,
   kind: StateKind,
-  records: Record<string, Record<string, JsonValue>>,
-): Record<string, JsonValue> {
-  return {
+  records: Record<string, unknown>,
+  storedBytes = 0,
+): string {
+  const json = JSON.stringify({
     [`${ns}.v`]: STATE_VERSION,
     [`${ns}.role`]: "state",
     [`${ns}.kind`]: kind,
     [`${ns}.records`]: records,
-  };
-}
-
-/** Write one kind's document blob, size-guarded and off the events journal. */
-async function writeStateDocument(
-  store: BoardStore,
-  ns: string,
-  kind: StateKind,
-  issueId: string,
-  records: Record<string, Record<string, JsonValue>>,
-): Promise<void> {
-  const json = JSON.stringify(encodeStateDocument(ns, kind, records));
-  if (json.length > STATE_BYTES_MAX) {
+  });
+  const bytes = Buffer.byteLength(json, "utf8");
+  // One stored larger than the bound may still shrink.
+  if (bytes > Math.max(STATE_BYTES_MAX, storedBytes)) {
     throw new HttpError(
       400,
       "metadata_too_large",
-      `the ${kind} state has grown too large to keep (${json.length} bytes of metadata)`,
+      `the ${kind} state has grown too large to keep (${bytes} bytes of metadata)`,
     );
   }
-  await store.transport.run(
-    ["update", issueId, `--metadata=${json}`, "--json"],
-    {
-      extraEnv: { BEADS_ACTOR: store.systemActor },
-      omitEnv: ["BD_EVENTS_JOURNAL"],
-    },
-  );
+  return json;
+}
+
+function numberOf(value: JsonValue | undefined): number {
+  const number = typeof value === "string" ? Number(value) : value;
+  return typeof number === "number" && Number.isFinite(number) ? number : 0;
+}
+
+/** Let go of what a queue no longer owes anyone, so it can't grow without end. */
+function trimQueue(kind: StateKind, records: StateRows): StateRows {
+  if (kind !== "match" && kind !== "inbox") return records;
+  const next = emptyRows();
+  for (const [key, row] of Object.entries(records)) {
+    if (!isSpent(kind, row)) setRow(next, key, row);
+  }
+  if (kind === "match") {
+    const waiting = new Map<string, [string, number][]>();
+    for (const [key, row] of Object.entries(next)) {
+      const owner = String(row.owner);
+      const own = waiting.get(owner) ?? [];
+      own.push([key, numberOf(row.cursor)]);
+      waiting.set(owner, own);
+    }
+    for (const own of waiting.values()) {
+      if (own.length <= MATCHES_WAITING_MAX) continue;
+      own.sort((a, b) => b[1] - a[1]);
+      for (const [key] of own.slice(MATCHES_WAITING_MAX)) delete next[key];
+    }
+    return next;
+  }
+  const settled = Object.entries(next)
+    .filter(([, row]) => row.done === true)
+    .sort((a, b) => numberOf(b[1].seq) - numberOf(a[1].seq));
+  if (settled.length > INBOX_SETTLED_MAX + INBOX_SLACK) {
+    for (const [key] of settled.splice(INBOX_SETTLED_MAX)) delete next[key];
+  }
+  const whole = settled.filter(([, row]) => row.event !== undefined);
+  if (whole.length > INBOX_WHOLE_MAX + INBOX_SLACK) {
+    for (const [key, row] of whole.slice(INBOX_WHOLE_MAX)) {
+      const { event: _event, rawText: _rawText, ...marker } = row;
+      setRow(next, key, marker);
+    }
+  }
+  return next;
+}
+
+/** One document as a write leaves it. */
+interface DocumentPlan {
+  /** Null for a document this write creates. */
+  document: StateDocument | null;
+  rows: Record<string, unknown>;
+  changed: boolean;
+  gained: boolean;
+  bytes: number;
 }
 
 /**
- * Mutate one kind's document under its gate; creates the issue when absent. A
- * mutate that throws lands nothing, so a compare-and-refuse reads and writes
- * in the one gated section. State issues stay off the events journal: a bare
- * create row on internal state would pin feed reads until its hold expired.
+ * Mutate one kind's records under its gate, writing only the documents that
+ * changed; creates one when none has room. A mutate that throws lands
+ * nothing, so a compare-and-refuse reads and writes in the one gated section.
+ * State issues stay off the events journal: a bare create row on internal
+ * state would pin feed reads until its hold expired.
  */
 async function mutateStateDocument(
   store: BoardStore,
   ns: string,
   kind: StateKind,
-  mutate: (
-    records: Record<string, Record<string, JsonValue>>,
-  ) => Record<string, Record<string, JsonValue>>,
+  mutate: (records: StateRows, loaded: StateDocuments) => StateRows,
 ): Promise<void> {
   await store.gate.run(`state:${kind}`, async () => {
-    const existing = await loadStateDocument(store, ns, kind, "skip");
-    if (existing !== null) {
-      await writeStateDocument(
-        store,
-        ns,
-        kind,
-        existing.issueId,
-        mutate(existing.records),
-      );
-      return;
+    const loaded = await loadStateDocuments(store, ns, kind);
+    const next = trimQueue(kind, mutate(loaded.records, loaded));
+    const homeless: string[] = [];
+    const placed = new Set<string>();
+    const plans = loaded.documents.map((document): DocumentPlan => {
+      const rows = Object.create(null) as Record<string, unknown>;
+      let changed = false;
+      for (const [key, entry] of Object.entries(document.unreadable)) {
+        // A record written over an unreadable one replaces it.
+        if (Object.hasOwn(next, key)) changed = true;
+        else setRow(rows, key, entry);
+      }
+      const rewritten: string[] = [];
+      for (const [key, before] of Object.entries(document.records)) {
+        const after = Object.hasOwn(next, key) ? next[key] : undefined;
+        if (after === undefined || placed.has(key)) {
+          changed = true;
+          continue;
+        }
+        placed.add(key);
+        setRow(rows, key, after);
+        if (after !== before) {
+          changed = true;
+          rewritten.push(key);
+        }
+      }
+      const sizeOf = (): number => Buffer.byteLength(JSON.stringify(rows));
+      // A record its document no longer has room for moves to another.
+      if (rewritten.length > 0 && Object.keys(rows).length > 1) {
+        while (rewritten.length > 0 && sizeOf() > STATE_BYTES_MAX - 200) {
+          const key = rewritten.pop() ?? "";
+          delete rows[key];
+          homeless.push(key);
+        }
+      }
+      return { document, rows, changed, gained: false, bytes: sizeOf() };
+    });
+    for (const key of Object.keys(next)) {
+      if (!placed.has(key)) homeless.push(key);
     }
-    const withoutJournal = {
-      extraEnv: { BEADS_ACTOR: store.systemActor },
-      omitEnv: ["BD_EVENTS_JOURNAL"],
-    } as const;
-    const created = await store.transport.run(
-      [
-        "create",
-        `--title=board-beads ${kind} state`,
-        "--type=task",
-        `--metadata=${JSON.stringify(encodeStateDocument(ns, kind, mutate({})))}`,
-        "--json",
-      ],
-      withoutJournal,
-    );
-    const row = Array.isArray(created.data) ? created.data[0] : created.data;
-    const issueId =
-      row !== null && typeof row === "object" && !Array.isArray(row)
-        ? (row as Record<string, unknown>).id
-        : undefined;
-    if (typeof issueId !== "string" || issueId === "") {
-      throw new HttpError(
-        500,
-        "internal",
-        "bd create returned no issue id for state",
+    for (const key of homeless) {
+      const row = next[key];
+      const bytes = Buffer.byteLength(JSON.stringify({ [key]: row }));
+      let plan = plans.find(
+        (one) =>
+          Object.keys(one.rows).length === 0 ||
+          one.bytes + bytes <= STATE_BYTES_FILL,
+      );
+      if (plan === undefined) {
+        plan = {
+          document: null,
+          rows: Object.create(null) as Record<string, unknown>,
+          changed: true,
+          gained: true,
+          bytes: 0,
+        };
+        plans.push(plan);
+      }
+      setRow(plan.rows, key, row);
+      plan.changed = true;
+      plan.gained = true;
+      plan.bytes += bytes;
+    }
+    const writes = plans
+      .filter((plan) => plan.changed)
+      // A moved record lands before it leaves: cut short, it is in both.
+      .sort((a, b) => Number(b.gained) - Number(a.gained))
+      .map((plan) => ({
+        issueId: plan.document?.issueId ?? null,
+        // Encoded before any write, so one that can't be stored lands nothing.
+        json: encodeStateDocument(ns, kind, plan.rows, plan.document?.bytes),
+      }));
+    for (const { issueId, json } of writes) {
+      await store.transport.run(
+        issueId !== null
+          ? ["update", issueId, `--metadata=${json}`, "--json"]
+          : [
+              "create",
+              `--title=board-beads ${kind} state`,
+              "--type=task",
+              `--labels=${stateLabel(ns, kind)}`,
+              `--metadata=${json}`,
+              "--json",
+            ],
+        {
+          extraEnv: { BEADS_ACTOR: store.systemActor },
+          omitEnv: ["BD_EVENTS_JOURNAL"],
+        },
       );
     }
-    await store.transport.run(
-      ["label", "add", issueId, stateLabel(ns, kind)],
-      withoutJournal,
-    );
   });
 }
 
 export function createPersistedStore(store: BoardStore): PersistedStore {
   const ns = store.codec.namespace;
-
-  /** Decode one state issue's blob, or say why it isn't one of ours. */
-  const decodeDocument = (
-    kind: StateKind,
-    issueId: string,
-    metadata: unknown,
-  ): StateDocument | null | "corrupt" =>
-    decodeStateDocument(ns, kind, issueId, metadata);
-
-  /** The live state document of one kind: its issue and records. */
-  const loadDocument = async (
-    kind: StateKind,
-    onCorrupt: "skip" | "throw",
-  ): Promise<StateDocument | null> =>
-    loadStateDocument(store, ns, kind, onCorrupt);
-
-  /** Encode a document's blob, size-guarded. */
-  const encodeDocument = (
-    kind: StateKind,
-    records: Record<string, Record<string, JsonValue>>,
-  ): Record<string, JsonValue> => encodeStateDocument(ns, kind, records);
-
-  const writeDocument = async (
-    kind: StateKind,
-    issueId: string,
-    records: Record<string, Record<string, JsonValue>>,
-  ): Promise<void> => writeStateDocument(store, ns, kind, issueId, records);
 
   const asRecord = (
     kind: StateKind,
@@ -305,144 +458,94 @@ export function createPersistedStore(store: BoardStore): PersistedStore {
     data: row,
   });
 
-  /** Mutate one kind's document under its gate; creates the issue when absent. */
-  const mutateDocument = async (
+  const recordsOf = (kind: StateKind, rows: StateRows): StateRecord[] =>
+    Object.values(rows)
+      .map((row) => asRecord(kind, row))
+      .sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+
+  /** Write the records `change` answers over the ones there, in one gated section. */
+  const save = async (
     kind: StateKind,
-    mutate: (
-      records: Record<string, Record<string, JsonValue>>,
-    ) => Record<string, Record<string, JsonValue>>,
-  ): Promise<void> => mutateStateDocument(store, ns, kind, mutate);
+    change: (
+      records: StateRows,
+      loaded: StateDocuments,
+    ) => readonly { key: string; data: Record<string, JsonValue> }[],
+  ): Promise<StateRecord[]> => {
+    let saved: StateRecord[] = [];
+    await mutateStateDocument(store, ns, kind, (records, loaded) => {
+      const next = Object.assign(emptyRows(), records);
+      saved = change(records, loaded).map((entry) => {
+        const row: Record<string, JsonValue> = {
+          ...entry.data,
+          key: entry.key,
+          gone: null,
+        };
+        setRow(next, entry.key, row);
+        return asRecord(kind, row);
+      });
+      return next;
+    });
+    return saved;
+  };
 
   const persisted: PersistedStore = {
     list: async (kind) => {
-      const document = await loadDocument(kind, "skip");
-      if (document === null) return [];
-      return Object.values(document.records)
-        .filter((row) => row.gone !== true)
-        .map((row) => asRecord(kind, row))
-        .sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+      const loaded = await loadStateDocuments(store, ns, kind);
+      // Readers' inboxes and follows are loaded whole and written back from
+      // memory: an empty answer would become what they are.
+      if (kind === "reader_inbox" || kind === "reader_follows") {
+        refuseCorrupt(loaded, kind);
+      }
+      return recordsOf(kind, loaded.records);
     },
 
     get: async (kind, key) => {
-      const document = await loadDocument(kind, "throw");
-      if (document === null) return null;
-      const row = document.records[key];
-      if (row === undefined || row.gone === true) return null;
-      return asRecord(kind, row);
+      const loaded = await loadStateDocuments(store, ns, kind);
+      const row = loaded.records[key];
+      if (row !== undefined) return asRecord(kind, row);
+      refuseCorrupt(loaded, kind, key);
+      return null;
     },
 
     put: async (kind, key, data) => {
-      const saved: { record: StateRecord | null } = { record: null };
-      await mutateDocument(kind, (records) => {
-        const next: Record<string, Record<string, JsonValue>> = Object.assign(
-          Object.create(null) as Record<string, Record<string, JsonValue>>,
-          records,
-        );
-        const row: Record<string, JsonValue> = { ...data, key, gone: null };
-        Object.defineProperty(next, key, {
-          value: row,
-          enumerable: true,
-          writable: true,
-          configurable: true,
-        });
-        saved.record = asRecord(kind, row);
-        return next;
-      });
-      return saved.record ?? { kind, key, data: { ...data, key } };
+      const [record] = await save(kind, () => [{ key, data }]);
+      return record ?? { kind, key, data: { ...data, key } };
     },
 
-    putAll: async (kind, entries) => {
-      if (entries.length === 0) return [];
-      const saved: { records: StateRecord[] } = { records: [] };
-      await mutateDocument(kind, (records) => {
-        const next: Record<string, Record<string, JsonValue>> = Object.assign(
-          Object.create(null) as Record<string, Record<string, JsonValue>>,
-          records,
-        );
-        const out: StateRecord[] = [];
-        for (const entry of entries) {
-          const row: Record<string, JsonValue> = {
-            ...entry.data,
-            key: entry.key,
-            gone: null,
-          };
-          Object.defineProperty(next, entry.key, {
-            value: row,
-            enumerable: true,
-            writable: true,
-            configurable: true,
-          });
-          out.push(asRecord(kind, row));
-        }
-        saved.records = out;
-        return next;
-      });
-      return saved.records;
-    },
+    putAll: async (kind, entries) =>
+      entries.length === 0 ? [] : save(kind, () => entries),
 
     patch: async (kind, key, mutate) => {
-      const saved: { record: StateRecord | null } = { record: null };
-      await store.gate.run(`state:${kind}`, async () => {
-        const document = await loadDocument(kind, "throw");
-        const row = document?.records[key];
-        if (document === null || row === undefined || row.gone === true) {
-          throw new HttpError(
-            404,
-            "not_found",
-            `no ${kind} record ${JSON.stringify(key)}`,
-          );
-        }
-        const next: Record<string, JsonValue> = {
-          ...mutate(row),
-          key,
-          gone: null,
-        };
-        await writeDocument(kind, document.issueId, {
-          ...document.records,
-          [key]: next,
-        });
-        saved.record = asRecord(kind, next);
-      });
-      return saved.record ?? { kind, key, data: { key } };
+      const [record] = await persisted.patchAll(kind, [{ key, mutate }]);
+      return record ?? { kind, key, data: { key } };
     },
 
-    patchAll: async (kind, updates) => {
-      const saved: { records: StateRecord[] } = { records: [] };
-      await store.gate.run(`state:${kind}`, async () => {
-        const document = await loadDocument(kind, "throw");
-        if (document === null) {
-          throw new HttpError(404, "not_found", `no ${kind} records to patch`);
-        }
-        const records = { ...document.records };
-        const out: StateRecord[] = [];
+    patchAll: async (kind, updates) =>
+      save(kind, (records, loaded) => {
+        const changed = emptyRows();
         for (const one of updates) {
-          const row = records[one.key];
-          if (row === undefined || row.gone === true) {
+          const row = changed[one.key] ?? records[one.key];
+          if (row === undefined) {
+            refuseCorrupt(loaded, kind, one.key);
             throw new HttpError(
               404,
               "not_found",
               `no ${kind} record ${JSON.stringify(one.key)}`,
             );
           }
-          const next: Record<string, JsonValue> = {
-            ...one.mutate(row),
-            key: one.key,
-            gone: null,
-          };
-          records[one.key] = next;
-          out.push(asRecord(kind, next));
+          setRow(changed, one.key, one.mutate(row));
         }
-        await writeDocument(kind, document.issueId, records);
-        saved.records = out;
-      });
-      return saved.records;
-    },
+        return Object.entries(changed).map(([key, data]) => ({ key, data }));
+      }),
+
+    rewrite: async (kind, choose) =>
+      save(kind, (records) => choose(recordsOf(kind, records))),
 
     drop: async (kind, key) => {
-      await mutateDocument(kind, (records) => {
-        const row = records[key];
-        if (row === undefined) return records;
-        return { ...records, [key]: { ...row, gone: true } };
+      await mutateStateDocument(store, ns, kind, (records) => {
+        const next = Object.assign(emptyRows(), records);
+        delete next[key];
+        return next;
       });
     },
   };
@@ -620,8 +723,20 @@ export function createSchemaRegistry(store: BoardStore): SchemaRegistry {
         created: false,
         row: null,
       };
-      await mutateStateDocument(store, ns, "schema", (records) => {
+      await mutateStateDocument(store, ns, "schema", (records, loaded) => {
         const kept = decodeSchemaRow(records[key]);
+        // A version never changes, so one that doesn't read is not free to take.
+        if (
+          kept === null &&
+          (records[key] !== undefined ||
+            loaded.documents.some((one) => key in one.unreadable))
+        ) {
+          throw new HttpError(
+            500,
+            "state_corrupt",
+            `${key} is registered but doesn't decode; it needs an operator's eye`,
+          );
+        }
         if (kept !== null) {
           const definitionDiffers =
             canonical(kept.schema) !== canonical(row.schema);

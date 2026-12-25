@@ -112,14 +112,27 @@ const emptyTally = (): Tally => ({
   failures: [],
 });
 
+/** Whether retrying can't help: the event is skipped and the cursor moves past it. */
 function permanent(error: unknown): boolean {
   if (error instanceof Unbridgeable) return true;
   if (!(error instanceof BoardError)) return false;
+  // A board that keeps no such thing won't start to.
+  if (error.status === 501) return true;
   return (
     error.status >= 400 &&
     error.status < 500 &&
+    // An expired token says nothing about the event: skipping would lose it.
+    error.status !== 401 &&
     error.status !== 408 &&
     error.status !== 429
+  );
+}
+
+/** Whether a board refused a feed cursor: from another tracker, or pruned away. */
+function lostCursor(error: unknown): boolean {
+  return (
+    error instanceof BoardError &&
+    (error.code === "invalid_cursor" || error.code === "cursor_expired")
   );
 }
 
@@ -301,7 +314,9 @@ export function bridge(options: BridgeOptions): Bridge {
           type: file.type,
         });
         ids.push(stored.id);
-      } catch {
+      } catch (error) {
+        // A board that's briefly away gets the whole message again, file and all.
+        if (!permanent(error)) throw error;
         notes.push(`[file: ${file.name}]`);
       }
     }
@@ -555,6 +570,34 @@ export function bridge(options: BridgeOptions): Bridge {
       .cursor;
   }
 
+  /**
+   * One read of a lane's feed after `after`. A cursor the board refuses would
+   * be refused forever, so the lane starts over as a first pass would; where
+   * even the start is gone (a pruned journal), it goes on from the feed's end.
+   */
+  async function readFeed(
+    lane: Lane,
+    after: string,
+    wait: number,
+    signal?: AbortSignal,
+  ) {
+    const { channel, from, to } = lane;
+    try {
+      return await from.board.poll({ channel, after, wait }, signal);
+    } catch (error) {
+      if (!lostCursor(error)) throw error;
+      const replay = since === "start" && after !== "0";
+      say(
+        `${from.name}>${to.name} ${channel}: the board refused cursor ${after} (${describe(error)}); ` +
+          (replay
+            ? "reading its feed again from the start"
+            : "events before now are skipped"),
+      );
+      if (replay) return readFeed(lane, "0", wait, signal);
+      return from.board.poll({ channel, wait: 0 }, signal);
+    }
+  }
+
   /** One read of a lane's feed, applied in order. Answers how many events it held. */
   async function pump(
     lane: Lane,
@@ -563,10 +606,7 @@ export function bridge(options: BridgeOptions): Bridge {
     signal?: AbortSignal,
   ): Promise<number> {
     const after = await startOf(lane);
-    const page = await lane.from.board.poll(
-      { channel: lane.channel, after, wait },
-      signal,
-    );
+    const page = await readFeed(lane, after, wait, signal);
     for (const event of page.events) {
       await inTurn(async () => {
         try {

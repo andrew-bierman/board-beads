@@ -14,6 +14,7 @@ import type {
   ReadResult,
   ThreadCapability,
 } from "./types.ts";
+import { creatorOf } from "./metadata.ts";
 import type { MessageView } from "@vercel/board";
 import { findBlocks } from "@vercel/board/schemas";
 import { randomUUID } from "node:crypto";
@@ -97,9 +98,14 @@ export function issueToMessage(
   const meta: MessageMeta = decoded.value;
 
   const isRoot = meta.thread === issue.id;
-  const identity = deps.authorFor(issue.created_by ?? null);
+  const creator = creatorOf(
+    deps.codec.namespace,
+    issue.created_by,
+    issue.metadata,
+  );
+  const identity = deps.authorFor(creator);
   const by: BoardAuthor = identity?.by ?? {
-    actor: issue.created_by ?? "",
+    actor: creator ?? "",
     principal: "",
     profile: null,
   };
@@ -117,7 +123,10 @@ export function issueToMessage(
           : meta.parent,
       thread: meta.thread,
       labels: deps.labels.fromBdLabels(deps.bdLabels ?? []),
-      reactions: meta.reactions,
+      // Blobs written before removals dropped the key can hold an empty list.
+      reactions: Object.fromEntries(
+        Object.entries(meta.reactions).filter(([, who]) => who.length > 0),
+      ),
       by,
       noSync: meta.noSync,
       origin: (meta.origin ?? null) as MessageOrigin,

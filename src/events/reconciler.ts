@@ -12,11 +12,11 @@
  *     assignee, labels, and metadata, nothing that only times it;
  *   - the poller hands it every journal row the backend's own writes made,
  *     with the issue as that write left it; a message whose fingerprint
- *     matches the last journaled one is explained, and becomes the new
- *     baseline;
+ *     matches a journaled one is explained, and becomes the new baseline;
  *   - a message that differs from both is changed out of band — once the
- *     difference has stood for two passes, so a write of the backend's own
- *     whose row the poller hasn't read yet is never mistaken for one.
+ *     difference has stood for two passes, a second at least, and the poller
+ *     has read the journal since, so a write of the backend's own is never
+ *     mistaken for one, however far behind the poller was.
  *
  * What it does about one: a journaled write of its own to the message —
  * the `<ns>.rc` metadata key, `{op, n}` — whose journal row carries the
@@ -42,7 +42,7 @@ export interface ReconcilerDeps {
   /** A read that is never journaled. */
   read: (args: string[]) => Promise<BdResult>;
   codec: MetadataCodec;
-  poller: Pick<EventPoller, "onRecord">;
+  poller: Pick<EventPoller, "onRecord" | "tick" | "failing">;
   systemActor: string;
   /** How often it looks, in ms. */
   intervalMs?: number;
@@ -56,6 +56,14 @@ export interface Reconciler {
 }
 
 const DEFAULT_INTERVAL_MS = 5_000;
+/**
+ * How long a difference must stand, however short the interval: the br
+ * engine journals a write just after making it, so for a moment the tracker
+ * holds a write of the backend's own that no journal explains.
+ */
+const SETTLE_MS = 1_000;
+/** How many of one message's journaled states are kept between passes. */
+const JOURNALED_MAX = 64;
 
 type Row = Record<string, unknown>;
 
@@ -84,10 +92,10 @@ export function createReconciler(deps: ReconcilerDeps): Reconciler {
   const intervalMs = deps.intervalMs ?? DEFAULT_INTERVAL_MS;
   /** id → the fingerprint the feed already accounts for. */
   const baseline = new Map<string, string>();
-  /** id → the fingerprint of the newest journaled write the backend made to it. */
-  const journaled = new Map<string, string>();
-  /** id → an unexplained fingerprint seen on the last pass, waiting for a second. */
-  const pending = new Map<string, string>();
+  /** id → the fingerprints of the backend's journaled writes to it since the baseline, oldest first. */
+  const journaled = new Map<string, string[]>();
+  /** id → an unexplained fingerprint and when it was first seen, waiting to stand. */
+  const pending = new Map<string, { print: string; since: number }>();
   let primed = false;
   let timer: NodeJS.Timeout | null = null;
   let running: Promise<number> | null = null;
@@ -147,52 +155,97 @@ export function createReconciler(deps: ReconcilerDeps): Reconciler {
       ],
       author ?? deps.systemActor,
     );
-    if (op === "created") {
-      // The posted row has been written; no later row may say it again.
-      await deps.run(
-        ["update", id, "--unset-metadata", stampKey, "--json"],
-        deps.systemActor,
-      );
-    }
+  };
+
+  /** Clears a `created` stamp: the posted row is written, and no later row may say it again. */
+  const unstamp = async (id: string): Promise<void> => {
+    await deps.run(
+      ["update", id, "--unset-metadata", stampKey, "--json"],
+      deps.systemActor,
+    );
+  };
+
+  /**
+   * Whether the backend's own journal explains this state. The states before
+   * it are dropped: one of them seen again later is someone else's revert.
+   */
+  const explained = (id: string, print: string): boolean => {
+    const prints = journaled.get(id) ?? [];
+    const at = prints.lastIndexOf(print);
+    if (at < 0) return false;
+    if (at + 1 === prints.length) journaled.delete(id);
+    else journaled.set(id, prints.slice(at + 1));
+    return true;
   };
 
   async function pass(): Promise<number> {
     const rows = await listed();
     const present = new Set<string>();
-    let carried = 0;
+    /** The first refused write: the other messages are carried regardless. */
+    let refused: { error: unknown } | null = null;
+    const changes: { id: string; print: string; row: Row }[] = [];
     for (const row of rows) {
       const id = typeof row.id === "string" ? row.id : null;
       const print = fingerprint(row);
       if (id === null || print === null) continue;
       present.add(id);
+      // A `created` stamp still standing is one whose clearing never landed
+      // (the process died between the two writes, or the second was refused).
+      if (
+        (!primed || baseline.has(id)) &&
+        asRecord(asRecord(row.metadata)?.[stampKey])?.op === "created"
+      ) {
+        await unstamp(id).catch((error: unknown) => {
+          refused ??= { error };
+        });
+      }
       if (!primed) {
         baseline.set(id, print);
         continue;
       }
-      if (baseline.get(id) === print) {
-        pending.delete(id);
-        continue;
-      }
-      if (journaled.get(id) === print) {
+      // Asked first: a journaled state is spent even when it is the baseline.
+      if (explained(id, print) || baseline.get(id) === print) {
         baseline.set(id, print);
         pending.delete(id);
         continue;
       }
-      if (pending.get(id) !== print) {
-        pending.set(id, print);
+      const waiting = pending.get(id);
+      if (waiting?.print !== print) {
+        pending.set(id, { print, since: Date.now() });
+        continue;
+      }
+      if (Date.now() - waiting.since < SETTLE_MS) continue;
+      changes.push({ id, print, row });
+    }
+    let carried = 0;
+    // The list above may hold a write whose row the poller has yet to read.
+    if (changes.length > 0) await deps.poller.tick();
+    // A journal that can't be read explains nothing: the changes wait.
+    if (deps.poller.failing) changes.length = 0;
+    for (const { id, print, row } of changes) {
+      if (explained(id, print)) {
+        baseline.set(id, print);
+        pending.delete(id);
         continue;
       }
       const op = baseline.has(id) ? "changed" : "created";
-      await stamp(
-        id,
-        op,
-        op === "created" && typeof row.created_by === "string"
-          ? row.created_by
-          : undefined,
-      );
-      baseline.set(id, print);
-      pending.delete(id);
-      carried += 1;
+      try {
+        await stamp(
+          id,
+          op,
+          op === "created" && typeof row.created_by === "string"
+            ? row.created_by
+            : undefined,
+        );
+        // Said once the stamp landed: a refused clearing below is retried by
+        // the next pass, and must not say the message was posted again.
+        baseline.set(id, print);
+        pending.delete(id);
+        carried += 1;
+        if (op === "created") await unstamp(id);
+      } catch (error) {
+        refused ??= { error };
+      }
     }
     for (const id of [...baseline.keys()]) {
       if (!present.has(id)) {
@@ -202,6 +255,7 @@ export function createReconciler(deps: ReconcilerDeps): Reconciler {
       }
     }
     primed = true;
+    if (refused !== null) throw (refused as { error: unknown }).error;
     return carried;
   }
 
@@ -217,12 +271,17 @@ export function createReconciler(deps: ReconcilerDeps): Reconciler {
       if (timer !== null) return;
       unsubscribe = deps.poller.onRecord((signal) => {
         const print = fingerprint(signal.issue);
-        if (print !== null) journaled.set(signal.issueId, print);
+        if (print === null) return;
+        const prints = journaled.get(signal.issueId) ?? [];
+        prints.push(print);
+        journaled.set(signal.issueId, prints.slice(-JOURNALED_MAX));
       });
       timer = setInterval(() => {
         tick().catch(() => undefined);
       }, intervalMs);
       timer.unref();
+      // The baseline is taken now: a change made before it reads as history.
+      tick().catch(() => undefined);
     },
     stop(): void {
       if (timer !== null) clearInterval(timer);

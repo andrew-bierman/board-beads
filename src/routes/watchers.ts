@@ -48,6 +48,7 @@ import {
 } from "@vercel/board";
 import type { BoardStore } from "./threads.ts";
 import {
+  createMessageHistory,
   createMessageLoader,
   createEventTranslator,
   postedEvent,
@@ -96,6 +97,8 @@ const MATCHER_HOLD_MS = 4000;
  */
 const PENDING_WINDOW_MS = 60_000;
 const PENDING_MAX = 64;
+/** How many events may wait for a match write that failed to be tried again. */
+const OWED_MAX = 1_000;
 
 /** The route table this group answers. */
 export type WatcherRouteTable = Pick<
@@ -128,7 +131,7 @@ interface CompiledTail {
   mentions?: string;
   from?: string;
   text?: string;
-  /** Each `--label` flag: a name with the values it may carry, or null for "must be unset". */
+  /** Each `--label` flag: a name with the values it may carry, or null for any value. */
   labels: [string, string[] | null][];
 }
 
@@ -208,7 +211,7 @@ function compileTail(expression: string): CompiledTail {
       else
         compiled.labels.push([
           value.slice(0, at),
-          value.slice(at + 1).split(","),
+          value.slice(at + 1).split("|"),
         ]);
     } else if (name === "source") {
       compiled.from = value.replace(/^@/, "");
@@ -229,8 +232,15 @@ function compileTail(expression: string): CompiledTail {
   return compiled;
 }
 
-/** Whether a classified event matches a compiled tail. */
-function tailMatches(tail: CompiledTail, event: BoardEventView): boolean {
+/**
+ * Whether a classified event matches a compiled tail. A label is the
+ * message's or its thread's root's: `rootLabels` are the latter, for a reply.
+ */
+function tailMatches(
+  tail: CompiledTail,
+  event: BoardEventView,
+  rootLabels: Readonly<Record<string, string>>,
+): boolean {
   const message = event.message;
   if (tail.channel !== undefined) {
     if (message === undefined) return false;
@@ -313,18 +323,27 @@ function tailMatches(tail: CompiledTail, event: BoardEventView): boolean {
   if (tail.labels.length > 0) {
     if (message === undefined) return false;
     for (const [name, wanted] of tail.labels) {
-      const carried = message.labels[name];
-      if (wanted === null) {
-        if (carried !== undefined) return false;
-      } else if (!wanted.some((value) => carried === value)) {
-        return false;
-      }
+      const has = (labels: Readonly<Record<string, string>>): boolean =>
+        Object.hasOwn(labels, name) &&
+        (wanted === null || wanted.includes(labels[name] ?? ""));
+      if (!has(message.labels) && !has(rootLabels)) return false;
     }
   }
   return true;
 }
 
 type MessageViewBy = NonNullable<BoardEventView["message"]>["by"];
+
+/**
+ * Whether the watcher `id` of `owner` wrote the event itself: it writes as
+ * `<owner>+<id>`, and its own writes never wake it. A message it scheduled
+ * does, since that is how it asks to be woken later.
+ */
+function isOwnWrite(owner: string, id: string, event: BoardEventView): boolean {
+  if (event.type === "message.posted" && event.message?.schedule) return false;
+  const by = (event.payload as { by?: MessageViewBy }).by ?? null;
+  return by !== null && by.principal === owner && by.profile === id;
+}
 
 /** Every classified event type is a message change; a sync hears them all. */
 const MESSAGE_EVENT_TYPES = new Set([
@@ -427,9 +446,6 @@ function asRegistration(
     data.watch === null ||
     typeof data.watch !== "object" ||
     Array.isArray(data.watch) ||
-    data.compiled === null ||
-    typeof data.compiled !== "object" ||
-    Array.isArray(data.compiled) ||
     !Array.isArray(data.sync) ||
     typeof data.hash !== "string" ||
     typeof data.since !== "string"
@@ -445,10 +461,22 @@ function asRegistration(
       return null;
     sync.push({ key: row.key, platform: row.platform });
   }
+  // Compiled again from the tails: what is stored was compiled by whichever
+  // version registered it.
+  const watch = data.watch as unknown as RegistrationData["watch"];
+  const compiled: RegistrationData["compiled"] = {};
+  for (const [id, spec] of Object.entries(watch)) {
+    if (typeof spec?.tail !== "string") return null;
+    try {
+      compiled[id] = compileTail(spec.tail);
+    } catch {
+      return null;
+    }
+  }
   return {
     owner: data.owner,
-    watch: data.watch as unknown as RegistrationData["watch"],
-    compiled: data.compiled as unknown as RegistrationData["compiled"],
+    watch,
+    compiled,
     sync,
     hash: data.hash,
     since: data.since,
@@ -459,6 +487,30 @@ function asMatchEvent(value: JsonValue): BoardEventView | null {
   if (value === null || typeof value !== "object" || Array.isArray(value))
     return null;
   return value as unknown as BoardEventView;
+}
+
+/**
+ * An event as a match stores it: a posted message's text is in its payload
+ * and its message both, and is kept once.
+ */
+function packEvent(event: BoardEventView): JsonValue {
+  const payload = event.payload as { text?: unknown };
+  const packed =
+    event.message !== undefined && payload.text === event.message.text
+      ? { ...event, payload: { ...event.payload, text: null } }
+      : event;
+  return packed as unknown as JsonValue;
+}
+
+function unpackEvent(value: JsonValue): BoardEventView | null {
+  const event = asMatchEvent(value);
+  if (event === null) return null;
+  const payload = event.payload as { text?: unknown };
+  if (payload.text !== null || event.message === undefined) return event;
+  return {
+    ...event,
+    payload: { ...event.payload, text: event.message.text },
+  } as BoardEventView;
 }
 
 /** The registration view a caller sees: nothing of the compiled internals. */
@@ -483,20 +535,36 @@ export function createWatcherRoutes(deps: WatcherRouteDeps): WatcherRoutes {
    * Every live registration. Cached in memory between reads: this process
    * is the tracker's only writer (the README's single-writer contract) and
    * registrations change only through this bundle's own register, which
-   * invalidates. The matcher reads this once per classified event — a
+   * keeps the list current. The matcher reads this once per classified event — a
    * fresh bd read per event would put the match behind a serial backlog
    * exactly when the box is busiest.
    */
   let registrationCache: { data: RegistrationData }[] | null = null;
+  /** Registrations written so far: a list read across one may lack it. */
+  let registrationWrites = 0;
   const registrations = async (): Promise<{ data: RegistrationData }[]> => {
-    if (registrationCache !== null) return registrationCache;
-    const out: { data: RegistrationData }[] = [];
-    for (const record of await state.list("registration")) {
-      const data = asRegistration(record.data);
-      if (data !== null) out.push({ data });
+    for (;;) {
+      if (registrationCache !== null) return registrationCache;
+      const writes = registrationWrites;
+      const out: { data: RegistrationData }[] = [];
+      for (const record of await state.list("registration")) {
+        const data = asRegistration(record.data);
+        if (data !== null) out.push({ data });
+      }
+      if (writes === registrationWrites) registrationCache = out;
     }
-    registrationCache = out;
-    return out;
+  };
+  /** Put a registration that was just written in the list, in its owner's place. */
+  const noteRegistration = (data: RegistrationData): void => {
+    registrationWrites += 1;
+    if (registrationCache === null) return;
+    const at = registrationCache.findIndex(
+      (one) => one.data.owner === data.owner,
+    );
+    registrationCache =
+      at < 0
+        ? [...registrationCache, { data }]
+        : registrationCache.with(at, { data });
   };
 
   /** Matches already created, per (owner|watcher|event cursor): one per event per watcher. */
@@ -512,7 +580,7 @@ export function createWatcherRoutes(deps: WatcherRouteDeps): WatcherRoutes {
   };
 
   const matchView = (data: Record<string, JsonValue>): MatchView | null => {
-    const event = asMatchEvent(data.event);
+    const event = unpackEvent(data.event ?? null);
     if (
       typeof data.key !== "string" ||
       typeof data.watcher !== "string" ||
@@ -540,7 +608,8 @@ export function createWatcherRoutes(deps: WatcherRouteDeps): WatcherRoutes {
     event: BoardEventView,
     dedupe: string,
   ): Promise<void> => {
-    const id = `wm-${randomUUID().replace(/-/g, "").slice(0, 24)}`;
+    // Derived from what it matched, so a write tried again is the same match.
+    const id = `wm-${createHash("sha256").update(dedupe).digest("hex").slice(0, 24)}`;
     await state.put("match", id, {
       owner,
       watcher,
@@ -551,7 +620,7 @@ export function createWatcherRoutes(deps: WatcherRouteDeps): WatcherRoutes {
       cursor: event.cursor,
       done: false,
       dedupe,
-      event: event as unknown as JsonValue,
+      event: packEvent(event),
     });
   };
 
@@ -561,13 +630,18 @@ export function createWatcherRoutes(deps: WatcherRouteDeps): WatcherRoutes {
   // matched, as the watchers doc says), so a fresh backend is matching
   // within a cadence instead of replaying every historical create.
 
+  const labels = createLabels({ namespace: store.codec.namespace });
   const loader = createMessageLoader({
     transport: store.transport,
     codec: store.codec,
-    labels: createLabels({ namespace: store.codec.namespace }),
+    labels,
     authorFor: (slug) => store.authorForSlug(slug),
   });
+  // What each message was before a row, from the rows before it: those a
+  // previous process matched included, so a change reads as what it changed.
+  const history = createMessageHistory({ codec: store.codec, labels });
   const translator = createEventTranslator({
+    history,
     loadMessage: loader,
     authorFor: (slug) => store.authorForSlug(slug),
     holdMs: MATCHER_HOLD_MS,
@@ -594,6 +668,9 @@ export function createWatcherRoutes(deps: WatcherRouteDeps): WatcherRoutes {
   >();
   const authorFor: AuthorLookup = (slug) => store.authorForSlug(slug);
 
+  /** Events whose matches didn't all land, for the next cycle to try again. */
+  const owedEvents: BoardEventView[] = [];
+
   const wake = (): void => {
     for (const fn of [...wakers]) fn();
     wakers.clear();
@@ -610,12 +687,14 @@ export function createWatcherRoutes(deps: WatcherRouteDeps): WatcherRoutes {
     for (let pages = 0; pages < 50; pages += 1) {
       const page = await store.transport.tailEvents(cursor);
       if (page.kind === "truncated") {
-        const next = String(Math.max(0, page.head ?? page.floor));
-        if (next === cursor) return cursor;
-        cursor = next;
+        // Read on from the oldest row left, for the history it holds.
+        const next = Math.max(0, page.floor - 1);
+        if (next <= Number(cursor)) return String(page.head ?? cursor);
+        cursor = String(next);
         continue;
       }
       if (page.kind === "disabled") return cursor;
+      for (const row of page.events) history.observe(row);
       if (page.events.length === 0 || page.cursor === cursor) {
         return page.cursor;
       }
@@ -640,14 +719,17 @@ export function createWatcherRoutes(deps: WatcherRouteDeps): WatcherRoutes {
       checkpoint = Number(await trueHead());
       return;
     }
+    for (const event of owedEvents.splice(0)) await matchAll(event);
     const page = await store.transport.tailEvents(String(checkpoint));
     if (page.kind === "truncated") {
-      checkpoint = Math.max(checkpoint, page.floor);
+      // The floor is the oldest row left: read on from just below it.
+      checkpoint = Math.max(checkpoint, page.floor - 1);
       return;
     }
     if (page.kind === "disabled") return;
     for (const row of page.events) {
       if (row.seq <= checkpoint) continue;
+      history.observe(row);
       // This backend's own state documents are creates that will never be
       // messages: skip them on the spot instead of spending the hold — and
       // the checkpoint — on each one.
@@ -697,48 +779,69 @@ export function createWatcherRoutes(deps: WatcherRouteDeps): WatcherRoutes {
   const ensureStarted = (): Promise<void> => {
     if (started === null) {
       started = (async () => {
-        await runCycle();
+        // A failed first read is the next tick's to repeat: the matcher
+        // serves registrations no one may touch again.
+        await runCycle().catch(() => undefined);
         if (stopped) return;
         timer = setInterval(() => {
           void runCycle().catch(() => undefined);
         }, cadenceMs);
         timer.unref?.();
       })();
-      started.catch(() => {
-        started = null;
-      });
     }
     return started;
   };
 
-  /** The poller's event handler: match every live registration's tails. */
+  /** Match every live registration's tails; what fails to land is owed. */
   const matchAll = async (event: BoardEventView): Promise<void> => {
+    let owed = false;
     try {
       await loadIssuedKeys();
       const seq = Number(event.cursor);
+      const message = event.message;
+      let rootLabels: Readonly<Record<string, string>> | null = null;
       for (const { data } of await registrations()) {
         if (!Number.isSafeInteger(seq) || seq <= Number(data.since)) continue;
+        const matched: string[] = [];
         for (const [id, tail] of Object.entries(data.compiled)) {
-          const dedupe = `${data.owner}|${id}|${event.cursor}`;
-          if (issuedKeys.has(dedupe)) continue;
-          if (tailMatches(tail, event)) {
-            issuedKeys.add(dedupe);
-            await createMatch(data.owner, id, event, dedupe);
+          if (isOwnWrite(data.owner, id, event)) continue;
+          if (
+            rootLabels === null &&
+            tail.labels.length > 0 &&
+            message !== undefined &&
+            message.thread !== message.id
+          ) {
+            rootLabels = (await loader(message.thread))?.labels ?? {};
           }
+          if (tailMatches(tail, event, rootLabels ?? {})) matched.push(id);
         }
         if (data.sync.length > 0 && MESSAGE_EVENT_TYPES.has(event.type)) {
-          const dedupe = `${data.owner}|@sync|${event.cursor}`;
-          if (!issuedKeys.has(dedupe)) {
-            issuedKeys.add(dedupe);
-            await createMatch(data.owner, "@sync", event, dedupe);
+          matched.push("@sync");
+        }
+        for (const id of matched) {
+          const dedupe = `${data.owner}|${id}|${event.cursor}`;
+          if (issuedKeys.has(dedupe)) continue;
+          try {
+            await createMatch(data.owner, id, event, dedupe);
+          } catch (error) {
+            // One too large to store never will be; anything else may pass.
+            if (!(error instanceof HttpError && error.status === 400)) {
+              owed = true;
+              continue;
+            }
           }
+          issuedKeys.add(dedupe);
         }
       }
-      wake();
     } catch {
-      // A failed match write retries on the event's next classification; the
-      // consumer never crashes on one bad write.
+      owed = true;
     }
+    // The consumer never crashes on one bad write, nor forgets it.
+    if (owed) {
+      owedEvents.push(event);
+      if (owedEvents.length > OWED_MAX) owedEvents.shift();
+    }
+    wake();
   };
 
   const routes: WatcherRouteTable = {
@@ -883,7 +986,7 @@ export function createWatcherRoutes(deps: WatcherRouteDeps): WatcherRoutes {
         principalKeyOf(who),
         data as unknown as Record<string, JsonValue>,
       );
-      registrationCache = null;
+      noteRegistration(data);
       return viewOf(data);
     },
 
@@ -899,8 +1002,10 @@ export function createWatcherRoutes(deps: WatcherRouteDeps): WatcherRoutes {
           "this token is narrowed with x-board-can: registering and running watchers is its project's job",
         );
       }
-      const registration = await state.get("registration", principalKeyOf(who));
-      if (registration === null) {
+      const registered = (await registrations()).some(
+        (one) => one.data.owner === who.principalId,
+      );
+      if (!registered) {
         throw new HttpError(
           404,
           "no_registration",
@@ -919,56 +1024,66 @@ export function createWatcherRoutes(deps: WatcherRouteDeps): WatcherRoutes {
         ) * 1000;
       const deadline = Date.now() + waitMs;
 
-      /** The runnable matches: unleased (or lease spent), one per thread, in order. */
+      /**
+       * The runnable matches: each watcher's oldest in each thread, unless a
+       * pull still holds it. Chosen and leased in one gated section, so two
+       * pulls never hand out the same one.
+       */
       const pull = async (): Promise<MatchView[]> => {
-        // One document read serves the whole pull: the live scan and the
-        // pick walk read the same list.
-        const listed = await state.list("match");
-        const byKey = new Map<string, Record<string, JsonValue>>();
-        const live: { key: string; cursor: number }[] = [];
-        for (const record of listed) {
-          byKey.set(record.key, record.data);
-          const data = record.data;
-          if (data.owner !== who.principalId) continue;
-          if (data.done === true) continue;
-          const until = typeof data.until === "number" ? data.until : 0;
-          if (
-            typeof data.lease === "string" &&
-            data.lease !== "" &&
-            until > Date.now()
-          ) {
-            continue; // leased to the current pull, until it runs out
-          }
-          live.push({
-            key: record.key,
-            cursor: typeof data.cursor === "number" ? data.cursor : 0,
-          });
-        }
-        live.sort((a, b) => a.cursor - b.cursor);
-        // One at a time per thread, oldest first, at most `limit`.
-        const picked: string[] = [];
-        const threads = new Set<string>();
-        for (const one of live) {
-          if (picked.length >= limit) break;
-          const data = byKey.get(one.key);
-          const view = data === undefined ? null : matchView(data);
-          if (view === null) continue;
-          if (threads.has(view.thread)) continue;
-          threads.add(view.thread);
-          picked.push(one.key);
-        }
-        if (picked.length === 0) return [];
-        // One document write leases the whole pull.
         const token = randomUUID().replace(/-/g, "").slice(0, 32);
-        const until = Date.now() + MATCH_LEASE_MS;
-        const leased = await state.patchAll(
-          "match",
-          picked.map((key) => ({
-            key,
-            mutate: (data) => ({ ...data, lease: token, until }),
-          })),
-        );
+        const leased = await state.rewrite("match", (records) => {
+          const now = Date.now();
+          const mine = records
+            .filter((record) => record.data.owner === who.principalId)
+            .map((record) => ({ record, cursor: Number(record.data.cursor) }))
+            .sort((a, b) => a.cursor - b.cursor);
+          const out: { key: string; data: Record<string, JsonValue> }[] = [];
+          const lanes = new Set<string>();
+          let handed = 0;
+          for (const { record } of mine) {
+            if (handed >= limit) break;
+            const { data } = record;
+            const view = matchView(data);
+            if (view === null) continue;
+            const lane = JSON.stringify([view.watcher, view.thread]);
+            if (lanes.has(lane)) continue;
+            const held = view.lease !== "";
+            const until = typeof data.until === "number" ? data.until : 0;
+            if (held && until > now) {
+              lanes.add(lane); // what follows in its thread waits for it
+              continue;
+            }
+            // A lease that ran out was a try that never answered.
+            const attempt = view.attempt + (held ? 1 : 0);
+            const channel = view.event.message?.channel;
+            const seen =
+              view.watcher === "@sync"
+                ? channel === undefined
+                  ? who.access.everywhere("sync")
+                  : who.access.can("sync", channel)
+                : channel === undefined
+                  ? who.access.readsAll
+                  : who.access.readable(channel);
+            if (attempt >= MATCH_TRIES_MAX || !seen) {
+              out.push({ key: record.key, data: { ...data, done: true } });
+              continue;
+            }
+            lanes.add(lane);
+            handed += 1;
+            out.push({
+              key: record.key,
+              data: {
+                ...data,
+                lease: token,
+                until: now + MATCH_LEASE_MS,
+                attempt,
+              },
+            });
+          }
+          return out;
+        });
         return leased
+          .filter((record) => record.data.done !== true)
           .map((record) => matchView(record.data))
           .filter((one): one is MatchView => one !== null);
       };
@@ -1005,8 +1120,8 @@ export function createWatcherRoutes(deps: WatcherRouteDeps): WatcherRoutes {
           "this token is narrowed with x-board-can: registering and running watchers is its project's job",
         );
       }
-      await store.gate.run(`match:${input.id}`, () =>
-        state.patch("match", input.id, (data) => {
+      await state
+        .patch("match", input.id, (data) => {
           if (data.owner !== who.principalId) throw NO_MATCH(input.id);
           if (data.done === true) throw NO_MATCH(input.id);
           const until = typeof data.until === "number" ? data.until : 0;
@@ -1027,8 +1142,14 @@ export function createWatcherRoutes(deps: WatcherRouteDeps): WatcherRoutes {
             return { ...data, lease: "", until: null, attempt: attempt + 1 };
           }
           return { ...data, done: true, lease: "" };
-        }),
-      );
+        })
+        .catch((error: unknown) => {
+          // Settled matches aren't kept, so one acked twice isn't there.
+          if (error instanceof HttpError && error.code === "not_found") {
+            throw NO_MATCH(input.id);
+          }
+          throw error;
+        });
       return { ok: true as const };
     },
   };

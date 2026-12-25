@@ -85,3 +85,33 @@ export function createLabels(options?: { namespace?: string }): LabelsApi {
     fromBdLabels,
   };
 }
+
+/**
+ * A caller's whole label write, checked before any of it lands: reserved and
+ * unencodable names as `guardCallerLabel` refuses them, and what bd can't be
+ * handed. bd splits label arguments on commas, so one in a name or a value
+ * would write a second label (a reserved one, even), and a leading `-` reads
+ * as a flag. `__proto__` can't be read back as a label key.
+ */
+export function guardLabelWrite(
+  labels: LabelsApi,
+  write: { set?: BoardLabels; unset?: readonly string[] },
+): LabelRefusal | null {
+  const check = (name: string, value: string): LabelRefusal | null => {
+    const refusal = labels.guardCallerLabel(name);
+    if (refusal !== null) return refusal;
+    const encoded = value === "" ? name : `${name}=${value}`;
+    return name === "__proto__" || /^-|[,\p{Cc}]/u.test(encoded)
+      ? { code: "invalid_label", label: encoded }
+      : null;
+  };
+  for (const [name, value] of Object.entries(write.set ?? {})) {
+    const refusal = check(name, value);
+    if (refusal !== null) return refusal;
+  }
+  for (const name of write.unset ?? []) {
+    const refusal = check(name, "");
+    if (refusal !== null) return refusal;
+  }
+  return null;
+}

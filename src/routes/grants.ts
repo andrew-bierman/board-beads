@@ -1069,6 +1069,9 @@ async function readState(persisted: PersistedStore): Promise<GrantState> {
     STARTING_GRANTS.map((row) => [row.id, structuredClone(row)]),
   );
   let next = FIRST_FREE_ID;
+  // A list skips a document that doesn't decode; a single read refuses it. The
+  // starting grants let every user in, so unreadable grants must not become them.
+  await persisted.get("grant", grantId(1));
   for (const record of await persisted.list("grant")) {
     const id = indexOf(record.key);
     if (id === null) continue;
@@ -1092,6 +1095,8 @@ export function createGrantRoutes(deps: GrantRouteDeps): GrantRoutes {
   const store = deps.store;
   const persisted = createPersistedStore(store);
   let cached: GrantState | null = null;
+  /** Counts grant writes: a read that began before one may answer without it. */
+  let writes = 0;
 
   const binding = (): BoardBinding => {
     const bound = store.binding();
@@ -1111,9 +1116,11 @@ export function createGrantRoutes(deps: GrantRouteDeps): GrantRoutes {
 
   /** The grants as they are: the in-memory copy, read from bd once. */
   const current = async (): Promise<GrantState> => {
-    if (cached === null) {
+    while (cached === null) {
       await store.ensureReady();
-      cached = await readState(persisted);
+      const began = writes;
+      const read = await readState(persisted);
+      if (began === writes) cached ??= read;
     }
     return cached;
   };
@@ -1134,7 +1141,13 @@ export function createGrantRoutes(deps: GrantRouteDeps): GrantRoutes {
       cached = state;
       const { rows, out } = await decide(state);
       if (rows.length > 0) {
-        await persisted.putAll("grant", rows);
+        try {
+          await persisted.putAll("grant", rows);
+        } finally {
+          // Whatever became of the write, the copy from before it is stale.
+          writes += 1;
+          cached = null;
+        }
         cached = await readState(persisted);
       }
       return out;

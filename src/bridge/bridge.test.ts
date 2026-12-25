@@ -9,7 +9,13 @@ import { beads } from "../backend.ts";
 import { bridge, type BridgeReport } from "./bridge.ts";
 import { boardAt } from "./connect.ts";
 import { fileState, memoryState } from "./state.ts";
-import { mkdirSync, mkdtempSync, rmSync, readFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import { homedir } from "node:os";
 
@@ -416,6 +422,17 @@ describe("bridge between a beads board and a remote board", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   }, 600_000);
+
+  test("a cursor the board refuses starts the feed over instead of stopping it", async () => {
+    const channel = "lost-cursor";
+    await remoteBoard.post(channel, "still arrives");
+    const state = memoryState();
+    await state.set(`bridge|remote>local|${channel}`, "not-a-cursor");
+    const report = await bridgeFor(channel, { state }).once();
+    expect(report.toLocal.delivered).toBe(1);
+    expect(await texts(localBoard, channel)).toEqual(["still arrives"]);
+    expect(moved(await bridgeFor(channel, { state }).once())).toBe(0);
+  }, 600_000);
 });
 
 describe("bridge to a board over HTTP", () => {
@@ -512,6 +529,87 @@ describe("bridge to a board over HTTP", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   }, 600_000);
+
+  test("an expired token stops a pass and loses nothing", async () => {
+    const channel = "expired-token";
+    let expired = false;
+    const gate = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      idleTimeout: 255,
+      fetch: (request) =>
+        // Reads still pass, so the pass reaches the import before it is refused.
+        expired && request.method !== "GET"
+          ? Response.json(
+              { error: { code: "unauthenticated", message: "token expired" } },
+              { status: 401 },
+            )
+          : served.fetch(request),
+    });
+    const saved = process.env.BOARD_TOKEN;
+    process.env.BOARD_TOKEN = "test-token";
+    try {
+      const sync = bridge({
+        local: localBoard,
+        remote: boardAt(`http://127.0.0.1:${gate.port}`),
+        channels: [channel],
+        waitSeconds: 1,
+      });
+      await sync.once();
+      await localBoard.post(channel, "written while the token was expired");
+      expired = true;
+      await expect(sync.once()).rejects.toMatchObject({ status: 401 });
+      expired = false;
+      expect((await sync.once()).toRemote.delivered).toBe(1);
+    } finally {
+      if (saved === undefined) delete process.env.BOARD_TOKEN;
+      else process.env.BOARD_TOKEN = saved;
+      gate.stop(true);
+    }
+  }, 600_000);
+
+  test("a file the board can't take just now is retried, not left out", async () => {
+    const channel = "file-retry";
+    let away = false;
+    const gate = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      idleTimeout: 255,
+      fetch: (request) =>
+        away && new URL(request.url).pathname.includes("attachments")
+          ? Response.json(
+              { error: { code: "forbidden", message: "away" } },
+              { status: 503 },
+            )
+          : served.fetch(request),
+    });
+    try {
+      const sync = bridge({
+        local: localBoard,
+        remote: boardAt(`http://127.0.0.1:${gate.port}`),
+        channels: [channel],
+        waitSeconds: 1,
+      });
+      await sync.once();
+      const file = await localBoard.upload({
+        data: new TextEncoder().encode("bytes"),
+        name: "note.txt",
+        type: "text/plain",
+      });
+      await localBoard.post(channel, {
+        text: "with a file",
+        attachments: [file.id],
+      });
+      away = true;
+      await expect(sync.once()).rejects.toThrow();
+      away = false;
+      expect((await sync.once()).toRemote.delivered).toBe(1);
+      const copy = await messageWith(remoteBoard, channel, "with a file");
+      expect(copy.attachments.map((one) => one.name)).toEqual(["note.txt"]);
+    } finally {
+      gate.stop(true);
+    }
+  }, 600_000);
 });
 
 describe("file state", () => {
@@ -523,6 +621,34 @@ describe("file state", () => {
       await Promise.all([state.set("local", "1"), state.set("remote", "2")]);
       const saved: unknown = JSON.parse(readFileSync(path, "utf8"));
       expect(saved).toEqual({ local: "1", remote: "2" });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("a cursor whose write failed is written the next time", async () => {
+    const dir = scratchDir("board-beads-state-");
+    try {
+      const path = join(dir, "sub", "cursors.json");
+      const state = fileState(path);
+      expect(await state.get("local")).toBeNull();
+      // A file stands where the directory belongs, then doesn't.
+      writeFileSync(join(dir, "sub"), "");
+      await expect(state.set("local", "1")).rejects.toThrow();
+      rmSync(join(dir, "sub"));
+      await state.set("local", "1");
+      expect(JSON.parse(readFileSync(path, "utf8"))).toEqual({ local: "1" });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("a state file that isn't JSON is named in the error", async () => {
+    const dir = scratchDir("board-beads-state-");
+    try {
+      const path = join(dir, "cursors.json");
+      writeFileSync(path, '{"local": "1');
+      await expect(fileState(path).get("local")).rejects.toThrow(path);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

@@ -189,7 +189,7 @@ describe("threads and messages routes (real bd, mounted through board())", () =>
 
     await team.react(made.id, "eyes", { remove: true });
     const removed = await team.thread(made.id);
-    expect(removed.message.reactions["eyes"]).toEqual([]);
+    expect(removed.message.reactions).toEqual({});
   }, 180_000);
 
   test("delete leaves a readable tombstone; deleting again answers ok", async () => {

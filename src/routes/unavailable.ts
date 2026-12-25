@@ -14,7 +14,13 @@
  * guard runs; it answers only what they decline.
  */
 import { HttpError } from "@vercel/board";
-import { BdCorruptOutputError, BdError } from "../bd/errors.ts";
+import {
+  BdArgumentError,
+  BdCorruptOutputError,
+  BdError,
+  BdFrozenError,
+  BdSpawnError,
+} from "../bd/errors.ts";
 import type { BdVersion } from "../bd/version.ts";
 
 /** The documented bd this backend binds (README: `bd >= 1.3.4, < 2`). */
@@ -49,30 +55,54 @@ export function unavailable(message: string): HttpError {
 export function bdUnavailable(error: unknown): HttpError | unknown {
   if (!(error instanceof BdError)) return error;
   const detail = error.message;
-  // A spawn failure (ENOENT, bad path, no exec bit): bd itself is absent.
-  if (error.exitCode === null && /ENOENT|posix_spawn|spawn /i.test(detail)) {
+  // What the caller sent can't be handed to bd at all: theirs to change.
+  if (error instanceof BdArgumentError) {
+    return new HttpError(400, "invalid_request", detail);
+  }
+  // A migration holds the tracker: nothing to fix, only to wait for.
+  if (error instanceof BdFrozenError) {
+    return new HttpError(
+      503,
+      "tracker_frozen",
+      `the tracker is frozen for migration; try again when it lifts: ${detail}`,
+    );
+  }
+  // A spawn failure (ENOENT, bad path, no exec bit): the CLI is absent.
+  if (error instanceof BdSpawnError) {
     return unavailable(
-      `${detail} — bd isn't usable here: install bd (${BD_RANGE}) or point beads({ bdPath }) at the binary`,
+      error.engine === "br"
+        ? `${detail} — br isn't usable here: install br (${BR_RANGE}) or point beads({ brPath }) at the binary`
+        : `${detail} — bd isn't usable here: install bd (${BD_RANGE}) or point beads({ bdPath }) at the binary`,
     );
   }
   // A --version banner that parses to nothing: the install is broken.
   if (
     error instanceof BdCorruptOutputError &&
-    error.command === "bd --version"
+    /^b[dr] --version$/.test(error.command)
   ) {
     return unavailable(
-      `${detail} — install a bd in the documented range (${BD_RANGE})`,
+      error.command === "br --version"
+        ? `${detail} — install a br in the documented range (${BR_RANGE})`
+        : `${detail} — install a bd in the documented range (${BD_RANGE})`,
     );
   }
   // Our own bound killed it: the tracker or the box is wedged.
-  if (/timed out/i.test(detail)) {
+  if (error.exitCode === null && /timed out/i.test(detail)) {
     return unavailable(
       `${detail} — bd is wedged or the tracker is too slow: retry, and inspect the bd process if it recurs`,
     );
   }
+  // Another process kept the lock through every retry.
+  if (/database is locked/i.test(`${error.stdout}\n${error.stderr}`)) {
+    return unavailable(
+      `${detail} — another process holds the tracker: retry, and stop the other writer if it recurs`,
+    );
+  }
   // bd refused the workspace: the directory was never initialized.
   if (
-    /not a beads workspace|no beads (workspace|database)|\.beads/i.test(detail)
+    /not a beads workspace|no beads (workspace|database)|no \.beads/i.test(
+      detail,
+    )
   ) {
     return unavailable(
       `${detail} — run \`bd init\` in the tracker directory to create the tracker`,

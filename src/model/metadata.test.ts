@@ -47,7 +47,16 @@ describe("message metadata counters", () => {
     const removed = applyReaction(withReaction, "👍", "alice", true);
     expect(removed.version).toBe(3);
     expect(removed.revision).toBe(1);
-    expect(removed.reactions["👍"]).toEqual([]);
+    expect(removed.reactions).toEqual({});
+  });
+
+  test("a reaction already as asked answers the same metadata", () => {
+    const withReaction = applyReaction(base(), "👍", "alice");
+    expect(applyReaction(withReaction, "👍", "alice")).toBe(withReaction);
+    expect(applyReaction(withReaction, "👍", "bob", true)).toBe(withReaction);
+    expect(applyReaction(base(), "constructor", "alice").reactions).toEqual({
+      constructor: ["alice"],
+    });
   });
 
   test("label change bumps version only", () => {

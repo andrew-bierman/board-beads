@@ -15,6 +15,7 @@ import {
   type BdRun,
 } from "../../test/helpers/bd-fixture.ts";
 import {
+  BdArgumentError,
   BdClaimRaceError,
   BdCorruptOutputError,
   BdCrashError,
@@ -304,6 +305,147 @@ describe("bd transport (real bd)", () => {
     expect(healthy.title).toBe("after timeout");
   }, 30_000);
 
+  test("input no argument can carry is refused typed, and nothing is written", async () => {
+    const created = await alice.create({ title: "argument canary" });
+    for (const title of ["nul\0byte", "x".repeat(200_000)]) {
+      const error = await rejectionOf(alice.update(created.id, { title }));
+      expect(error).toBeInstanceOf(BdArgumentError);
+      expect((error as Error).message.length).toBeLessThan(200);
+    }
+    expect((await alice.show(created.id)).title).toBe("argument canary");
+  }, 30_000);
+
+  test("text that starts with a dash is kept as text", async () => {
+    const created = await alice.create({
+      title: "--help",
+      description: "- first\n- second",
+    });
+    expect(created.title).toBe("--help");
+    await alice.update(created.id, { title: "-x" });
+    const shown = await alice.show(created.id);
+    expect(shown.title).toBe("-x");
+    expect(shown.description).toBe("- first\n- second");
+    expect((await alice.close(created.id, "-done")).status).toBe("closed");
+  }, 30_000);
+
+  test("a closed issue can't be claimed, and closing it twice answers it closed", async () => {
+    const created = await alice.create({ title: "finished" });
+    await alice.close(created.id);
+    expect(await rejectionOf(alice.claim(created.id))).toBeInstanceOf(
+      BdTransportError,
+    );
+    expect((await alice.close(created.id)).status).toBe("closed");
+  }, 30_000);
+
+  test("a deleted issue is gone to show", async () => {
+    const created = await alice.create({ title: "deleted" });
+    await alice.run(["delete", created.id, "--force"]);
+    expect(await rejectionOf(alice.show(created.id))).toBeInstanceOf(
+      BdTransportError,
+    );
+  }, 30_000);
+
+  test("releasing a claim someone else holds is a lost race", async () => {
+    const created = await alice.create({ title: "held" });
+    await alice.claim(created.id);
+    expect(
+      await rejectionOf(bob.run(["unclaim", created.id, "--json"])),
+    ).toBeInstanceOf(BdLostRaceError);
+    expect(
+      await rejectionOf(
+        bob.run(["unclaim", created.id, "--if-assignee", "bob", "--json"]),
+      ),
+    ).toBeInstanceOf(BdLostGuardError);
+  }, 30_000);
+
+  test("list filters by label pattern and metadata field; label list reads one issue", async () => {
+    const made = await alice.run([
+      "create",
+      "--title=filtered",
+      "--labels=zone=eu,plain",
+      '--metadata={"bb.thread":"t-1"}',
+      "--json",
+    ]);
+    const id = (made.data as { id: string }).id;
+    const found = async (...filter: string[]): Promise<string[]> =>
+      (
+        (await alice.run(["list", "--all", ...filter, "--json"])).data as {
+          id: string;
+        }[]
+      ).map((row) => row.id);
+    expect(await found("--label-regex", "^zone=")).toEqual([id]);
+    expect(await found("--label-regex", "^nowhere=")).toEqual([]);
+    expect(await found("--metadata-field", "bb.thread=t-1")).toEqual([id]);
+    expect(await found("--metadata-field", "bb.thread=t-2")).toEqual([]);
+    const labels = await alice.run(["label", "list", id, "--json"]);
+    expect([...(labels.data as string[])].sort()).toEqual(["plain", "zone=eu"]);
+  }, 30_000);
+
+  test("a missing tracker directory is named, not blamed on the binary", async () => {
+    const lost = new BdTransport({
+      dir: join(fixture.root, "nowhere"),
+      actor: "x",
+    });
+    const error = await rejectionOf(lost.run(["list", "--json"]));
+    expect(error).toBeInstanceOf(BdTransportError);
+    expect((error as Error).message).toContain("directory does not exist");
+  }, 30_000);
+
+  test("a list that prints no JSON is a corrupt answer, not an empty tracker", async () => {
+    const bin = join(fixture.root, "chatty-bd");
+    writeFileSync(bin, "#!/bin/sh\necho 'No issues, private words'\n", {
+      mode: 0o700,
+    });
+    const chatty = new BdTransport({
+      dir: fixture.dir,
+      actor: "x",
+      engine: "bd",
+      bin,
+    });
+    const error = await rejectionOf(chatty.run(["list", "--json"]));
+    expect(error).toBeInstanceOf(BdCorruptOutputError);
+    expect((error as Error).message).not.toContain("private words");
+  }, 30_000);
+
+  test("only bd's own lock refusal is retried, never a killed call that quotes one", async () => {
+    const runs = join(fixture.root, "runs");
+    const phrase = "database is locked by another dolt process";
+    const stub = (name: string, body: string): string => {
+      const bin = join(fixture.root, name);
+      writeFileSync(bin, `#!/bin/sh\necho run >> '${runs}'\n${body}\n`, {
+        mode: 0o700,
+      });
+      return bin;
+    };
+    const count = async (): Promise<number> =>
+      (await Bun.file(runs).text()).trim().split("\n").length;
+    const hung = new BdTransport({
+      dir: fixture.dir,
+      actor: "x",
+      engine: "bd",
+      bin: stub("hung-bd", "exec sleep 30"),
+      timeoutMs: 300,
+    });
+    const error = await rejectionOf(
+      hung.run(["create", `--description=${phrase}`]),
+    );
+    expect((error as Error).message).toContain("timed out");
+    expect(await count()).toBe(1);
+
+    rmSync(runs);
+    const busy = new BdTransport({
+      dir: fixture.dir,
+      actor: "x",
+      engine: "bd",
+      bin: stub(
+        "busy-bd",
+        `[ "$(wc -l < '${runs}')" -gt 1 ] && echo '[]' && exit 0\necho 'Error: ${phrase}' >&2\nexit 1`,
+      ),
+    });
+    expect((await busy.run(["list", "--json"])).data).toEqual([]);
+    expect(await count()).toBe(2);
+  }, 30_000);
+
   test("a newline in a batch token refuses up front instead of corrupting the batch", async () => {
     // bd's batch grammar is line-oriented: a token carrying a newline would
     // split its line, and bd would answer by rolling the whole transaction
@@ -445,9 +587,27 @@ describe("bd events journal (real bd)", () => {
     30_000,
   );
 
+  bdOnly(
+    "a pruned journal's floor is the lowest retained seq, from any cursor below it",
+    async () => {
+      for (const title of ["third", "fourth"])
+        await journaled.create({ title });
+      const pruned = await fixture.run(["events", "prune", "--before", "4"]);
+      expect(pruned.code).toBe(0);
+      const page = await journaled.tailEvents("1");
+      expect(page).toEqual({ kind: "truncated", floor: 4, head: 4 });
+      // The survivors read from the cursor just below the floor.
+      const rest = await journaled.tailEvents("3");
+      expect(rest.kind).toBe("records");
+      if (rest.kind !== "records") return;
+      expect(rest.events.map((event) => event.seq)).toEqual([4]);
+    },
+    30_000,
+  );
+
   test("the gapless-sequence contract flags a hole below the window", () => {
     const hole = truncationFromGap(5, [{ seq: 7 }, { seq: 8 }]);
-    expect(hole).toEqual({ floor: 6, head: 8 });
+    expect(hole).toEqual({ floor: 7, head: 8 });
     const contiguous = truncationFromGap(5, [{ seq: 6 }, { seq: 7 }]);
     expect(contiguous).toBeNull();
     const empty = truncationFromGap(5, []);

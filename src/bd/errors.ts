@@ -11,6 +11,8 @@
  *   - exit 14: the workspace is frozen for migration; writes must retry
  *     later. The backoff cadence is the caller's decision.
  *   - exit 1 with "already claimed by" in the body: a plain claim race.
+ *   - exit 1 on an `unclaim --if-assignee`: its guard failed; bd uses exit 13
+ *     only for update's guards.
  *   - exit 1 on a heartbeat: bd distinguishes heartbeat loss ONLY by
  *     message text (the exit code is a plain 1), so the loss texts are
  *     matched here.
@@ -56,7 +58,10 @@ export class BdError extends Error {
  */
 export class BdLostRaceError extends BdError {}
 
-/** The guarded arm of a claim race: exit 13, the guard precondition no longer holds. */
+/**
+ * The guarded arm of a claim race: the guard precondition no longer holds.
+ * Exit 13 on an update, a plain exit 1 on an unclaim.
+ */
 export class BdLostGuardError extends BdLostRaceError {}
 
 /** The plain arm of a claim race: exit 1 with bd's "already claimed by" body. */
@@ -117,6 +122,24 @@ export class BdJournalTruncatedError extends BdError {
 /** Everything else bd can fail with: unknown exits, spawn failures, timeouts. */
 export class BdTransportError extends BdError {}
 
+/** The engine's binary could not be started: absent, or not executable. */
+export class BdSpawnError extends BdTransportError {
+  /** Which CLI was meant to run. */
+  readonly engine: "bd" | "br";
+
+  constructor(fields: BdErrorFields & { engine: "bd" | "br" }) {
+    super(fields);
+    this.engine = fields.engine;
+  }
+}
+
+/**
+ * The invocation could not be made because of what it carried: a NUL byte,
+ * or an argument past the kernel's size limit. No process ran and nothing
+ * was written, and sending the same input again fails the same way.
+ */
+export class BdArgumentError extends BdTransportError {}
+
 /** Narrow an unknown value to a plain object record, or null. */
 function asRecord(value: unknown): Record<string, unknown> | null {
   if (value === null || typeof value !== "object" || Array.isArray(value)) {
@@ -138,7 +161,7 @@ export function unwrapEnvelope(raw: string): {
 } {
   const text = raw.trim();
   const unparseable = { data: undefined, raw, envelope: false };
-  if (!text.startsWith("{")) return unparseable;
+  if (!text.startsWith("{") && !text.startsWith("[")) return unparseable;
   let parsed: unknown;
   try {
     parsed = JSON.parse(text);
@@ -152,13 +175,52 @@ export function unwrapEnvelope(raw: string): {
   return { data: parsed, raw, envelope: false };
 }
 
-/** First nonempty line of a body, for error messages. */
-function firstLine(body: string): string {
-  const line = body
+/** Verbs whose second word is part of the command's name. */
+const VERB_GROUPS: ReadonlySet<string> = new Set([
+  "config",
+  "dep",
+  "events",
+  "label",
+]);
+
+/**
+ * An invocation's name for error messages: the verb and the issue it names,
+ * never the values it carries. Messages reach callers and are matched for
+ * hints, so a post's text or a metadata blob must not be in them; the whole
+ * argv stays on the error's `command`.
+ */
+export function commandLabel(args: readonly string[]): string {
+  const words = args.slice(0, VERB_GROUPS.has(args[0] ?? "") ? 2 : 1);
+  const target = args[words.length];
+  if (
+    words[0] !== "create" &&
+    target !== undefined &&
+    /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/.test(target)
+  ) {
+    words.push(target);
+  }
+  return ["bd", ...words].join(" ");
+}
+
+/**
+ * What bd said went wrong, in one line: the error its JSON answer carries,
+ * else its first line that isn't an operator warning (bd prints those ahead
+ * of the failure).
+ */
+function failureText(stdout: string, stderr: string): string {
+  const error = asRecord(unwrapEnvelope(stdout).data)?.error;
+  if (typeof error === "string") return error;
+  const nested = asRecord(error)?.message;
+  if (typeof nested === "string") return nested;
+  const lines = `${stderr}\n${stdout}`
     .split("\n")
     .map((entry) => entry.trim())
-    .find((entry) => entry !== "");
-  return line ?? "";
+    .filter((entry) => entry !== "");
+  return (
+    lines.find((entry) => /^error\b/i.test(entry)) ??
+    lines.find((entry) => !/^(warning|fix|or):/i.test(entry)) ??
+    ""
+  );
 }
 
 /**
@@ -179,8 +241,19 @@ function truncationEnvelope(stdout: string): {
   };
 }
 
-/** The heartbeat-loss message texts bd uses (it has no exit code for them). */
-const HEARTBEAT_LOSS_PATTERN = /(claim|lease|not owner|no longer held)/i;
+/**
+ * The heartbeat-loss sentences (there is no exit code for them): bd's two,
+ * and the br engine's. Whole phrases, because bd puts the issue id in every
+ * heartbeat failure and an id like `release-1` is not a lost lease.
+ */
+const HEARTBEAT_LOSS_PATTERN =
+  /issue already claimed|issue not claimable|claim is no longer held/i;
+
+/** bd's refusals of a claim or unclaim another actor's hold defeats. */
+const CLAIM_RACE_PATTERN =
+  /already claimed by|issue already claimed: already assigned to|issue claimed by a different actor/;
+/** `unclaim --if-assignee` whose guard failed: a plain exit 1, unlike update's 13. */
+const UNCLAIM_GUARD_PATTERN = /assignee mismatch: /;
 
 /**
  * Classify one failed bd invocation into a typed error. `args` is the argv
@@ -195,6 +268,8 @@ export function classifyBdExit(
 ): BdError {
   const verb = args[0] ?? "";
   const command = ["bd", ...args].join(" ");
+  const label = commandLabel(args);
+  const said = failureText(stdout, stderr);
   const body = `${stdout}\n${stderr}`;
   if (code === 13) {
     return new BdLostGuardError({
@@ -202,7 +277,7 @@ export function classifyBdExit(
       exitCode: code,
       stdout,
       stderr,
-      message: `${command}: guard precondition no longer held (exit 13)`,
+      message: `${label}: guard precondition no longer held (exit 13)`,
     });
   }
   if (code === 14) {
@@ -211,7 +286,7 @@ export function classifyBdExit(
       exitCode: code,
       stdout,
       stderr,
-      message: `${command}: workspace is frozen for migration; retry later (exit 14): ${firstLine(body)}`,
+      message: `${label}: workspace is frozen for migration; retry later (exit 14): ${said}`,
     });
   }
   if (code === 1) {
@@ -224,26 +299,25 @@ export function classifyBdExit(
         stderr,
         floor: truncated.floor,
         head: truncated.head,
-        message: `${command}: events journal truncated: checkpoint is below the retained window (floor ${truncated.floor})`,
+        message: `${label}: events journal truncated: checkpoint is below the retained window (floor ${truncated.floor})`,
       });
     }
-    if (body.includes("already claimed by")) {
-      // bd distinguishes heartbeat loss only by message text.
-      if (verb === "heartbeat") {
-        return new BdNotHolderError({
-          command,
-          exitCode: code,
-          stdout,
-          stderr,
-          message: `${command}: the claim is no longer ours: ${firstLine(body)}`,
-        });
-      }
+    if (verb === "unclaim" && UNCLAIM_GUARD_PATTERN.test(body)) {
+      return new BdLostGuardError({
+        command,
+        exitCode: code,
+        stdout,
+        stderr,
+        message: `${label}: guard precondition no longer held: ${said}`,
+      });
+    }
+    if (verb !== "heartbeat" && CLAIM_RACE_PATTERN.test(body)) {
       return new BdClaimRaceError({
         command,
         exitCode: code,
         stdout,
         stderr,
-        message: `${command}: claim lost to another actor: ${firstLine(body)}`,
+        message: `${label}: claim lost to another actor: ${said}`,
       });
     }
     if (verb === "heartbeat" && HEARTBEAT_LOSS_PATTERN.test(body)) {
@@ -252,7 +326,7 @@ export function classifyBdExit(
         exitCode: code,
         stdout,
         stderr,
-        message: `${command}: the claim is no longer ours: ${firstLine(body)}`,
+        message: `${label}: the claim is no longer ours: ${said}`,
       });
     }
   }
@@ -261,6 +335,6 @@ export function classifyBdExit(
     exitCode: code,
     stdout,
     stderr,
-    message: `${command} failed with exit code ${code}: ${firstLine(body)}`,
+    message: `${label} failed with exit code ${code}: ${said}`,
   });
 }

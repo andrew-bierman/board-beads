@@ -111,4 +111,10 @@ describe("principal to slug mapping", () => {
       error: { code: "invalid_principal", principal: "   " },
     });
   });
+
+  test("a principal named like an object's built-in maps like any other", () => {
+    expect(slugForPrincipal(emptyActorAssignments, "constructor")).toBeNull();
+    const mapped = mapPrincipal(emptyActorAssignments, "constructor");
+    expect(mapped.ok && mapped.value.slug).toBe(deriveActorSlug("constructor"));
+  });
 });

@@ -164,6 +164,10 @@ const isWho = (value: unknown): value is Who =>
   (value.profile === null || typeof value.profile === "string");
 const isMillisOrNull = (value: unknown): value is number | null =>
   value === null || (typeof value === "number" && Number.isFinite(value));
+/** The furthest from the epoch a `Date` reaches. */
+const DATE_MAX_MS = 8.64e15;
+const isTime = (value: unknown): value is number =>
+  typeof value === "number" && Math.abs(value) <= DATE_MAX_MS;
 
 /** Decode one schedule record, or null when it isn't one (never throws). */
 function decodeRecord(raw: unknown): ScheduleRecord | null {
@@ -176,10 +180,16 @@ function decodeRecord(raw: unknown): ScheduleRecord | null {
   if (!isObject(r.labels)) return null;
   if (!Object.values(r.labels).every((v) => typeof v === "string")) return null;
   if (typeof r.noSync !== "boolean") return null;
-  if (!Array.isArray(r.attachments)) return null;
-  if (typeof r.first !== "number") return null;
-  if (!isMillisOrNull(r.every) || !isMillisOrNull(r.until)) return null;
-  if (!isMillisOrNull(r.times) || !isMillisOrNull(r.next)) return null;
+  if (
+    !Array.isArray(r.attachments) ||
+    !r.attachments.every((one) => isObject(one) && typeof one.id === "string")
+  ) {
+    return null;
+  }
+  if (!isTime(r.first)) return null;
+  if (r.until !== null && !isTime(r.until)) return null;
+  if (r.next !== null && !isTime(r.next)) return null;
+  if (!isMillisOrNull(r.every) || !isMillisOrNull(r.times)) return null;
   if (typeof r.sent !== "number") return null;
   if (r.last !== null && typeof r.last !== "string") return null;
   if (
@@ -650,6 +660,20 @@ export function createScheduleRoutes(deps: ScheduleRouteDeps): ScheduleRoutes {
             400,
             "reserved_label",
             `${name} is a reserved prefix: board.* is Board's, and ${ns}.* is this backend's`,
+          );
+        }
+        // Refused now as a post would refuse it: found out at the send, it
+        // would fail and be retried for as long as the schedule lives.
+        if (
+          name === "" ||
+          name.includes("=") ||
+          name.includes(",") ||
+          labels[name]?.includes(",")
+        ) {
+          throw new HttpError(
+            400,
+            "invalid_label",
+            `${JSON.stringify(`${name}=${labels[name] ?? ""}`)} isn't a label this board can store`,
           );
         }
       }
