@@ -677,6 +677,7 @@ describe("bd transport tracker isolation (real bd)", () => {
     const transport = new BdTransport({
       dir: child,
       actor: "isolation",
+      engine: parent.engine,
     });
     await expect(transport.run(["list", "--json"])).rejects.toThrow(
       /no beads|not a beads/i,
