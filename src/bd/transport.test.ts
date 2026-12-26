@@ -446,6 +446,27 @@ describe("bd transport (real bd)", () => {
     expect(await count()).toBe(2);
   }, 30_000);
 
+  test("a call whose descendant outlives the kill still times out", async () => {
+    // The stub leaves its process group, holding bd's stdout open: only the
+    // pipes keep the call alive once bd itself is dead.
+    const bin = join(fixture.root, "orphaning-bd");
+    writeFileSync(bin, "#!/bin/sh\nsetsid sleep 20 &\nexec sleep 20\n", {
+      mode: 0o700,
+    });
+    const stuck = new BdTransport({
+      dir: fixture.dir,
+      actor: "x",
+      engine: "bd",
+      bin,
+      timeoutMs: 200,
+    });
+    const started = Date.now();
+    const error = await rejectionOf(stuck.run(["list", "--json"]));
+    expect(error).toBeInstanceOf(BdTransportError);
+    expect((error as Error).message).toContain("timed out");
+    expect(Date.now() - started).toBeLessThan(10_000);
+  }, 30_000);
+
   test("a newline in a batch token refuses up front instead of corrupting the batch", async () => {
     // bd's batch grammar is line-oriented: a token carrying a newline would
     // split its line, and bd would answer by rolling the whole transaction
