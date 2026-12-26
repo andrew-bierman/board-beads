@@ -932,13 +932,14 @@ export class BdTransport {
       ...process.env,
       BD_JSON_ENVELOPE: "1",
       BEADS_ACTOR: this.#actor,
+      // Pin BEADS_DIR to this transport's tracker rather than deleting it:
+      // an ambient BEADS_DIR would redirect to another tracker, and leaving it
+      // unset lets bd walk up parent directories to an ancestor `.beads` when
+      // `this.#dir/.beads` is missing or unreadable.
+      BEADS_DIR: join(this.#dir, ".beads"),
       ...(this.#journal ? { BD_EVENTS_JOURNAL: "1" } : {}),
       ...extraEnv,
     };
-    // BEADS_DIR overrides the cwd pinned below: an ambient value would
-    // silently redirect reads and writes to a different tracker. This
-    // transport's `dir` is the sole source of tracker identity.
-    delete env.BEADS_DIR;
     // br's own overrides do the same for a br tracker.
     delete env.BEADS_DB;
     delete env.BD_DB;

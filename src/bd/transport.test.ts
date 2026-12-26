@@ -1,6 +1,7 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import {
   chmodSync,
+  mkdirSync,
   mkdtempSync,
   readdirSync,
   rmSync,
@@ -666,6 +667,21 @@ describe("bd transport tracker isolation (real bd)", () => {
     expect(created.id).not.toBe("");
     expect(await listTitles(bound)).toContain("stays-in-bound-tracker");
     expect(await listTitles(ambient)).not.toContain("stays-in-bound-tracker");
+  }, 60_000);
+
+  test("an uninitialized child directory cannot walk up to a parent tracker", async () => {
+    const parent = bound ?? (bound = await createBdFixture());
+    const child = join(parent.dir, "nested-without-beads");
+    mkdirSync(child, { recursive: true });
+
+    const transport = new BdTransport({
+      dir: child,
+      actor: "isolation",
+      engine: parent.engine,
+    });
+    await expect(transport.run(["list", "--json"])).rejects.toThrow(
+      /no beads|not a beads/i,
+    );
   }, 60_000);
 });
 

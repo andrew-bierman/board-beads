@@ -325,13 +325,15 @@ export class BrEngine {
       return fail(1, `no issue found matching: ${message}`);
     }
     if (
-      /not a beads workspace|no \.beads|workspace/i.test(message) &&
+      /not a beads workspace|no \.beads|workspace|BEADS_DIR not found|not a \.beads directory/i.test(
+        message,
+      ) &&
       code !== ""
     ) {
-      return {
-        ...outcome,
-        stderr: `${outcome.stderr}\nno beads database found: ${message}\n`,
-      };
+      return fail(
+        outcome.code === 0 ? 1 : outcome.code,
+        `no beads database found: ${message}`,
+      );
     }
     return {
       kind: "exit",
