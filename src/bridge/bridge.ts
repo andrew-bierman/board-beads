@@ -161,6 +161,20 @@ export function bridge(options: BridgeOptions): Bridge {
         ([from, to]) => ({ local: from, remote: to }),
       );
   if (pairs.length === 0) throw new Error("bridge: no channels to sync");
+  // A path named twice on one side would share a cursor and a peer between
+  // two pairs: events would be carried to the wrong channel, or twice.
+  for (const side of ["local", "remote"] as const) {
+    const seen = new Set<string>();
+    for (const pair of pairs) {
+      const path = pair[side];
+      if (seen.has(path)) {
+        throw new Error(
+          `bridge: the ${side} channel "${path}" is mapped more than once`,
+        );
+      }
+      seen.add(path);
+    }
+  }
 
   const lanes: Lane[] = pairs.flatMap((pair) => [
     {
@@ -566,8 +580,12 @@ export function bridge(options: BridgeOptions): Bridge {
     const saved = await state.get(lane.cursorKey);
     if (saved !== null) return saved;
     if (since === "start") return "0";
-    return (await lane.from.board.poll({ channel: lane.channel, wait: 0 }))
+    const now = (await lane.from.board.poll({ channel: lane.channel, wait: 0 }))
       .cursor;
+    // Kept at once: if the read after it fails, the retry must start from this
+    // moment, not from a later "now" that skips what was written in between.
+    await state.set(lane.cursorKey, now);
+    return now;
   }
 
   /**

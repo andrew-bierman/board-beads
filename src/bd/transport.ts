@@ -1013,6 +1013,14 @@ export class BdTransport {
         this.#killTree(child, "SIGTERM");
         killTimer = setTimeout(() => {
           this.#killTree(child, "SIGKILL");
+          // A descendant that left the process group (its own session) can
+          // outlive the kill and keep the pipes open, so "close" never
+          // comes. Give up on the pipes rather than hang the caller forever.
+          killTimer = setTimeout(() => {
+            child.stdout.destroy();
+            child.stderr.destroy();
+            finish({ kind: "timeout", stdout, stderr });
+          }, KILL_GRACE_MS);
         }, KILL_GRACE_MS);
       }, this.#timeoutMs);
     });
