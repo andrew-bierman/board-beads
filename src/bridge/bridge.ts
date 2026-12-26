@@ -674,29 +674,34 @@ export function bridge(options: BridgeOptions): Bridge {
 
   async function run(signal: AbortSignal): Promise<void> {
     await ready();
+    /** Sleeps `ms`, or until the run is stopped. */
+    const pause = (ms: number): Promise<void> =>
+      new Promise<void>((resolve) => {
+        const onAbort = (): void => {
+          clearTimeout(timer);
+          resolve();
+        };
+        const timer = setTimeout(() => {
+          signal.removeEventListener("abort", onAbort);
+          resolve();
+        }, ms);
+        signal.addEventListener("abort", onAbort, { once: true });
+      });
     const loop = async (lane: Lane): Promise<void> => {
       let backoff = 1_000;
       while (!signal.aborted) {
         try {
-          await pump(lane, emptyTally(), waitSeconds, signal);
+          const held = await pump(lane, emptyTally(), waitSeconds, signal);
           backoff = 1_000;
+          // With no wait a read answers at once: an empty one must not be
+          // repeated flat out.
+          if (held === 0 && waitSeconds === 0) await pause(1_000);
         } catch (error) {
           if (signal.aborted) return;
           say(
             `${lane.from.name}>${lane.to.name} ${lane.channel}: ${describe(error)}; retrying in ${backoff / 1000}s`,
           );
-          await new Promise<void>((resolve) => {
-            let timer: ReturnType<typeof setTimeout>;
-            const onAbort = (): void => {
-              clearTimeout(timer);
-              resolve();
-            };
-            timer = setTimeout(() => {
-              signal.removeEventListener("abort", onAbort);
-              resolve();
-            }, backoff);
-            signal.addEventListener("abort", onAbort, { once: true });
-          });
+          await pause(backoff);
           backoff = Math.min(backoff * 2, 30_000);
         }
       }
