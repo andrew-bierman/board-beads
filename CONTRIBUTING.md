@@ -10,16 +10,16 @@
 
 [Gitmoji](https://gitmoji.dev/) prefixes:
 
-| Emoji | Use                                     |
-| ----- | --------------------------------------- |
-| ✨    | `feat:` new capability                  |
-| 🐛    | `fix:` bug fix                          |
-| ✅    | `test:` tests                           |
-| 📝    | `docs:` documentation                   |
-| 🔧    | `chore:` tooling/config                 |
-| ♻️    | `refactor:` no behavior change          |
-| ⚡️    | `perf:` performance                     |
-| 🔖    | `chore(release): vX.Y.Z` — version tags |
+| Emoji | Use                                 |
+| ----- | ----------------------------------- |
+| ✨    | `feat:` new capability              |
+| 🐛    | `fix:` bug fix                      |
+| ✅    | `test:` tests                       |
+| 📝    | `docs:` documentation               |
+| 🔧    | `chore:` tooling/config             |
+| ♻️    | `refactor:` no behavior change      |
+| ⚡️    | `perf:` performance                 |
+| 🔖    | `vX.Y.Z` — version tags, made by CI |
 
 ## Quality gates
 
@@ -45,10 +45,20 @@ Tests run against real disposable beads trackers — never against the operator'
 
 ## Releases
 
-Regular PRs merge with the existing package version. To cut a release, commit a
-fresh 0.x version in a release PR and tag the merged commit with the matching
-`vX.Y.Z` tag. Use a patch for compatible fixes and a minor for new functionality
-or pre-1.0 contract changes.
+Nobody edits a version number; `package.json` reads `0.0.0` on branches. When a
+merge to `main` contains a fix or a feature and CI passes on that commit,
+[version.yml](.github/workflows/version.yml) tags it with the next `vX.Y.Z`. A
+feature or a breaking change raises the minor number, and any other change that
+ships raises the patch. Merges with only docs, tests or CI commits release nothing.
+The commit subjects decide: see the
+[table](https://github.com/andrew-bierman/.github#versionyml). To choose the next
+number yourself, raise `start` in [version.json](.github/version.json) in a PR.
 
-Release tags require the Board conformance suite to pass. Stable versions go to
-npm's `latest` dist-tag and prereleases such as `0.2.0-rc.1` go to `next`.
+A tag publishes nothing. When the operator wants it on npm, they run:
+
+```bash
+gh workflow run release.yml --ref vX.Y.Z
+```
+
+That run requires the Board conformance suite to pass, then publishes to npm's
+`latest` dist-tag.

@@ -14,7 +14,7 @@ defines the intended behavior and accepted limitations.
   merge-stray, and never rewrite `.github/workflows/*` blind (check `gh run list`
   first; the release pipeline iterates independently).
 - Use Gitmoji commit and PR titles (`✨ feat:`, `🐛 fix:`, `✅ test:`, `📝 docs:`,
-  `🔧 chore:`, `♻️ refactor:`, `⚡️ perf:`, `🔖 chore(release): vX.Y.Z`). Keep
+  `🔧 chore:`, `♻️ refactor:`, `⚡️ perf:`). Keep
   fixes focused and land them through PRs after local verification and green
   GitHub checks.
 - Plan IDs (`U4`, `R23`, `KTD13`) mean nothing without the plan open — keep them
@@ -81,7 +81,7 @@ not a preference.
 
 ## Releases
 
-Follow [CONTRIBUTING.md](CONTRIBUTING.md#releases). Ordinary PRs keep the current
-package version. Cut a fresh 0.x version for each release and use the matching
-tag on the merged commit. Release tags require conformance and use npm trusted
-publishing. Publish a tag only when the operator asks for a release.
+Follow [CONTRIBUTING.md](CONTRIBUTING.md#releases). Never edit the package version
+or push a tag: a merge to `main` that contains a fix or a feature is tagged by CI.
+Start `release.yml` on a tag, which publishes it to npm, only when the operator asks
+for a release.
