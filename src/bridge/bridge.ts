@@ -161,6 +161,20 @@ export function bridge(options: BridgeOptions): Bridge {
         ([from, to]) => ({ local: from, remote: to }),
       );
   if (pairs.length === 0) throw new Error("bridge: no channels to sync");
+  // A path named twice on one side would share a cursor and a peer between
+  // two pairs: events would be carried to the wrong channel, or twice.
+  for (const side of ["local", "remote"] as const) {
+    const seen = new Set<string>();
+    for (const pair of pairs) {
+      const path = pair[side];
+      if (seen.has(path)) {
+        throw new Error(
+          `bridge: the ${side} channel "${path}" is mapped more than once`,
+        );
+      }
+      seen.add(path);
+    }
+  }
 
   const lanes: Lane[] = pairs.flatMap((pair) => [
     {
@@ -566,8 +580,12 @@ export function bridge(options: BridgeOptions): Bridge {
     const saved = await state.get(lane.cursorKey);
     if (saved !== null) return saved;
     if (since === "start") return "0";
-    return (await lane.from.board.poll({ channel: lane.channel, wait: 0 }))
+    const now = (await lane.from.board.poll({ channel: lane.channel, wait: 0 }))
       .cursor;
+    // Kept at once: if the read after it fails, the retry must start from this
+    // moment, not from a later "now" that skips what was written in between.
+    await state.set(lane.cursorKey, now);
+    return now;
   }
 
   /**
@@ -656,29 +674,34 @@ export function bridge(options: BridgeOptions): Bridge {
 
   async function run(signal: AbortSignal): Promise<void> {
     await ready();
+    /** Sleeps `ms`, or until the run is stopped. */
+    const pause = (ms: number): Promise<void> =>
+      new Promise<void>((resolve) => {
+        const onAbort = (): void => {
+          clearTimeout(timer);
+          resolve();
+        };
+        const timer = setTimeout(() => {
+          signal.removeEventListener("abort", onAbort);
+          resolve();
+        }, ms);
+        signal.addEventListener("abort", onAbort, { once: true });
+      });
     const loop = async (lane: Lane): Promise<void> => {
       let backoff = 1_000;
       while (!signal.aborted) {
         try {
-          await pump(lane, emptyTally(), waitSeconds, signal);
+          const held = await pump(lane, emptyTally(), waitSeconds, signal);
           backoff = 1_000;
+          // With no wait a read answers at once: an empty one must not be
+          // repeated flat out.
+          if (held === 0 && waitSeconds === 0) await pause(1_000);
         } catch (error) {
           if (signal.aborted) return;
           say(
             `${lane.from.name}>${lane.to.name} ${lane.channel}: ${describe(error)}; retrying in ${backoff / 1000}s`,
           );
-          await new Promise<void>((resolve) => {
-            let timer: ReturnType<typeof setTimeout>;
-            const onAbort = (): void => {
-              clearTimeout(timer);
-              resolve();
-            };
-            timer = setTimeout(() => {
-              signal.removeEventListener("abort", onAbort);
-              resolve();
-            }, backoff);
-            signal.addEventListener("abort", onAbort, { once: true });
-          });
+          await pause(backoff);
           backoff = Math.min(backoff * 2, 30_000);
         }
       }

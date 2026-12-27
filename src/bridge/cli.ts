@@ -76,10 +76,17 @@ async function sync(argv: string[]): Promise<void> {
     return;
   }
 
-  const channels: Record<string, string> = {};
+  const channels: Record<string, string> = Object.create(null);
   for (const spec of values.channel ?? []) {
-    const [from, to = from] = spec.split("=");
+    // Split at the first "=": a remote path may carry one of its own.
+    const at = spec.indexOf("=");
+    const from = at < 0 ? spec : spec.slice(0, at);
+    const to = at < 0 ? spec : spec.slice(at + 1);
     if (!from || !to) fail(`bad --channel "${spec}"`);
+    if (from in channels) fail(`--channel names "${from}" more than once`);
+    if (Object.values(channels).includes(to)) {
+      fail(`--channel maps more than one channel to "${to}"`);
+    }
     channels[from] = to;
   }
   if (Object.keys(channels).length === 0) fail("name a channel with --channel");
@@ -88,7 +95,12 @@ async function sync(argv: string[]): Promise<void> {
   if (!remoteUrl) fail("name the remote board with --remote or $BOARD_URL");
   const engine = engineOf(values.engine);
   const since = sinceOf(values.since);
-  const wait = values.wait === undefined ? 20 : Number(values.wait);
+  const wait =
+    values.wait === undefined
+      ? 20
+      : values.wait.trim() === ""
+        ? Number.NaN
+        : Number(values.wait);
   if (!Number.isFinite(wait) || wait < 0 || wait > 300) {
     fail("--wait is 0 to 300 seconds");
   }
