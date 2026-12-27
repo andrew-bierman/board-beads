@@ -636,6 +636,9 @@ export function createBoardStore(options: BoardStoreOptions): BoardStore {
    */
   const gating = new Set<string>();
   const gate: WriteGate = {
+    get size() {
+      return gate0.size;
+    },
     run(key, op) {
       return gate0.run(key, async () => {
         gating.add(key);

@@ -254,6 +254,27 @@ describe("per-issue write gate", () => {
     expect(after).toBe("recovered");
   });
 
+  test("an id with nothing queued leaves the gate", async () => {
+    const gate = createWriteGate();
+    await gate.run("a", async () => "ok");
+    await gate.run("b", async () => "ok").catch(() => undefined);
+    await gate
+      .run("c", async () => {
+        throw new Error("boom");
+      })
+      .catch(() => undefined);
+    // Queued behind each other: the id stays until the last one settles.
+    const first = gate.run("d", async () => {
+      await new Promise((r) => setTimeout(r, 10));
+    });
+    const second = gate.run("d", async () => undefined);
+    await first;
+    expect(gate.size).toBeGreaterThan(0);
+    await second;
+    await new Promise((r) => setTimeout(r, 0));
+    expect(gate.size).toBe(0);
+  });
+
   test("different ids do not serialize behind each other", async () => {
     const gate = createWriteGate();
     const order: string[] = [];

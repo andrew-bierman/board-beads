@@ -1198,6 +1198,8 @@ export interface EventPoller {
   readonly warnings: readonly JournalWarning[];
   /** Whether the newest tail cycle failed to read the journal. */
   readonly failing: boolean;
+  /** How many `waitBeyond` calls are still waiting on the head. */
+  readonly waiting: number;
   /** The newest journal seq seen raw, as a cursor string; "0" before any. */
   head(): string;
   /** Begin the background tail loop. Nothing runs before this. */
@@ -1602,6 +1604,9 @@ export function createEventPoller(deps: EventPollerDeps): EventPoller {
     },
     get failing() {
       return failures > 0;
+    },
+    get waiting() {
+      return waiters.size;
     },
     head,
     noteAnswered,

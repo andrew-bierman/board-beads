@@ -538,6 +538,8 @@ export type { MessageMeta, BackendMeta } from "./types.ts";
  */
 export interface WriteGate {
   run<T>(issueId: string, op: () => Promise<T>): Promise<T>;
+  /** How many ids still have an op queued or running. */
+  readonly size: number;
 }
 
 export function createWriteGate(): WriteGate {
@@ -546,14 +548,22 @@ export function createWriteGate(): WriteGate {
     const tail = chains.get(issueId) ?? Promise.resolve();
     const next = tail.then(op, op);
     // The chain itself never rejects: a thrown op releases the gate for the next one.
-    chains.set(
-      issueId,
-      next.then(
-        () => undefined,
-        () => undefined,
-      ),
+    const settled: Promise<unknown> = next.then(
+      () => undefined,
+      () => undefined,
     );
+    chains.set(issueId, settled);
+    // An id with nothing queued behind it leaves the map: it would otherwise
+    // keep one entry per issue ever written, for the life of the process.
+    void settled.then(() => {
+      if (chains.get(issueId) === settled) chains.delete(issueId);
+    });
     return next;
   };
-  return { run };
+  return {
+    run,
+    get size() {
+      return chains.size;
+    },
+  };
 }
