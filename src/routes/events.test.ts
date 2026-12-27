@@ -54,6 +54,8 @@ const caller: Caller = { self: null, origin: {} };
 async function rig(options?: {
   journalWrites?: boolean;
   holdMs?: number;
+  /** Leave the poller unstarted, so every wait rides the cadence sleep. */
+  idle?: boolean;
 }): Promise<Rig> {
   const fixture = await createBdFixture();
   cleanups.push(() => fixture.close());
@@ -73,7 +75,7 @@ async function rig(options?: {
     cadenceMs: 100,
     holdMs: options?.holdMs ?? 3_000,
   });
-  routes.poller.start();
+  if (options?.idle !== true) routes.poller.start();
   cleanups.push(() => {
     void routes.poller.stop();
   });
@@ -726,6 +728,19 @@ describe("events long-poll", () => {
     expect(page.events).toHaveLength(0);
     expect(r.routes.poller.status).toBe("stopped");
     expect(root.id.length).toBeGreaterThan(0);
+  }, 120_000);
+
+  test("a long-poll that returns leaves no waiter on the poller", async () => {
+    // An unstarted poller reads as idle: each pass of the wait takes the
+    // cadence sleep, and used to leave its waiter behind until the whole
+    // wait's deadline.
+    const r = await rig({ idle: true });
+    const pending = events(r, { after: "0", wait: 30 });
+    await sleep(1_000);
+    await post(r, "dev", "arrives mid-wait");
+    const page = await pending;
+    expect(page.events.length).toBeGreaterThan(0);
+    expect(r.routes.poller.waiting).toBe(0);
   }, 120_000);
 
   test("hostile cursors answer invalid_cursor", async () => {

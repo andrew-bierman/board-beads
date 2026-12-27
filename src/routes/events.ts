@@ -521,6 +521,17 @@ export function createEventRoutes(deps: EventRouteDeps): EventRoutes {
   const sleep = (ms: number): Promise<void> =>
     new Promise((resolve) => setTimeout(resolve, ms));
 
+  /** A timeout that can be taken back: `lapsed` answers false once `ms` pass. */
+  const lapseAfter = (
+    ms: number,
+  ): { lapsed: Promise<false>; cancel: () => void } => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const lapsed = new Promise<false>((resolve) => {
+      timer = setTimeout(() => resolve(false), ms);
+    });
+    return { lapsed, cancel: () => clearTimeout(timer) };
+  };
+
   /**
    * Makes the rows up to `cursor` known before a page past it is read. A
    * resume that beats the poller's first read would otherwise meet a move's
@@ -714,13 +725,23 @@ export function createEventRoutes(deps: EventRouteDeps): EventRoutes {
       // cannot wake anyone for a write that was PRUNED away, so the wait
       // must check for that out-of-band cut itself, once per window.
       const held = page.held || poller.status === "idle";
-      const wake = poller.waitBeyond(cursor, remaining, signal);
-      const woken = await (held
-        ? Promise.race([wake, sleep(Math.min(cadenceMs, remaining))])
-        : Promise.race([
-            wake,
-            sleep(Math.min(SAFETY_QUIET_REPOLL_MS, remaining)),
-          ]));
+      // Whichever side loses the race is let go: a waiter left behind would
+      // sit on the poller (and its timer on the process) until the whole
+      // wait's deadline, once per pass through this loop.
+      const done = new AbortController();
+      const wake = poller.waitBeyond(
+        cursor,
+        remaining,
+        AbortSignal.any([signal, done.signal]),
+      );
+      const lapse = lapseAfter(
+        held
+          ? Math.min(cadenceMs, remaining)
+          : Math.min(SAFETY_QUIET_REPOLL_MS, remaining),
+      );
+      const woken = await Promise.race([wake, lapse.lapsed]);
+      lapse.cancel();
+      done.abort();
       // The safety lapse (not a wake, not a stop) re-checks the caller's
       // own anchor: bd refuses a read below the retained window, and that
       // refusal is this poll's typed re-baseline answer. A real wake skips
