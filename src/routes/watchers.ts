@@ -115,6 +115,8 @@ export interface WatcherRouteDeps {
 export interface WatcherRoutes {
   /** Spread into the backend's method table. */
   routes: WatcherRouteTable;
+  /** Resolves once the matcher's startup head probe has finished. */
+  ready: () => Promise<void>;
   /** Detach from the poller; call when the backend closes. */
   stop: () => void;
 }
@@ -1169,6 +1171,7 @@ export function createWatcherRoutes(deps: WatcherRouteDeps): WatcherRoutes {
 
   return {
     routes: guardBdRoutes(routes),
+    ready: ensureStarted,
     stop: () => {
       stopped = true;
       if (timer !== undefined) {

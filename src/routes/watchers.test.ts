@@ -52,6 +52,7 @@ async function errorOf(promise: Promise<unknown>): Promise<BoardError> {
 interface Mount {
   board: Board;
   routes: WatcherRouteTable;
+  ready: () => Promise<void>;
   stop: () => void;
 }
 
@@ -90,6 +91,7 @@ function mount(dir: string, cadenceMs?: number): Mount {
   return {
     board: board({ backend }),
     routes: watchers.routes,
+    ready: watchers.ready,
     stop: () => {
       watchers.stop();
       void events.poller.stop();
@@ -270,6 +272,7 @@ describe("watchers routes (real bd, mounted through board())", () => {
       second.stop();
     }
     app = mount(fixture.dir);
+    await app.ready();
     team = app.board;
   }, 90_000);
 

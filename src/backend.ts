@@ -122,7 +122,12 @@ function notKept(except: ReadonlySet<string>): ProtocolMethods {
   return out as ProtocolMethods;
 }
 
-export function beads(options: BeadsBackendOptions): Backend {
+export interface BeadsBackend extends Backend {
+  /** Stop the backend's background poller, reconciler, matcher, and schedule sender. */
+  close(): Promise<void>;
+}
+
+export function beads(options: BeadsBackendOptions): BeadsBackend {
   const store = createBoardStore({
     dir: options.dir,
     bdPath: options.bdPath,
@@ -206,7 +211,7 @@ export function beads(options: BeadsBackendOptions): Backend {
     ...schedules.routes,
   };
   const landed = new Set(Object.keys(routes));
-  const backend: Backend = {
+  const backend: BeadsBackend = {
     keeps: true,
     routes: [],
     ...notKept(landed),
@@ -224,6 +229,12 @@ export function beads(options: BeadsBackendOptions): Backend {
       // The schedule sender: an unref'd timer whose first pass reloads the
       // pending schedules from the tracker and sends whatever fell due.
       schedules.start();
+    },
+    async close() {
+      schedules.stop();
+      watchers.stop();
+      reconciler?.stop();
+      await events.poller.stop();
     },
   };
   return backend;
