@@ -91,7 +91,13 @@ async function stateOf(id: string): Promise<string | undefined> {
 
 async function issueCount(): Promise<number> {
   const listed = await fixture.run(["list", "--all", "--limit", "0", "--json"]);
-  return (JSON.parse(listed.stdout) as unknown[]).length;
+  // Exclude background probeLeaseTtl throwaway issues so issue counts stay deterministic.
+  const rows = JSON.parse(listed.stdout) as Array<{ title?: unknown }>;
+  return rows.filter(
+    (row) =>
+      typeof row.title !== "string" ||
+      !row.title.startsWith("board-beads lease probe "),
+  ).length;
 }
 
 async function setMetadata(
