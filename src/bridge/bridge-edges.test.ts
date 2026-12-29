@@ -153,3 +153,139 @@ describe("running with no wait", () => {
     expect(reads).toBeLessThan(10);
   }, 30_000);
 });
+
+describe("bridge sync RPC caching and cursor batching", () => {
+  test("caches thread roots, counterparts, thread receipts, and batches cursor writes across multi-reply threads", async () => {
+    const channel = "perf-cache";
+    const localInner = memoryBoard();
+    const remoteInner = memoryBoard();
+
+    let localThreadReceipts = 0;
+    let localSyncCopies = 0;
+    let remoteSyncThread = 0;
+    let remoteSyncFind = 0;
+
+    const trackedLocal: Board = Object.assign(
+      Object.create(localInner) as Board,
+      {
+        syncReceipt: async (
+          ...args: Parameters<Board["syncReceipt"]>
+        ): ReturnType<Board["syncReceipt"]> => {
+          if (args[0].kind === "thread") localThreadReceipts += 1;
+          return localInner.syncReceipt(...args);
+        },
+        syncCopies: async (
+          ...args: Parameters<Board["syncCopies"]>
+        ): ReturnType<Board["syncCopies"]> => {
+          localSyncCopies += 1;
+          return localInner.syncCopies(...args);
+        },
+      },
+    );
+
+    const trackedRemote: Board = Object.assign(
+      Object.create(remoteInner) as Board,
+      {
+        syncThread: async (
+          ...args: Parameters<Board["syncThread"]>
+        ): ReturnType<Board["syncThread"]> => {
+          remoteSyncThread += 1;
+          return remoteInner.syncThread(...args);
+        },
+        syncFind: async (
+          ...args: Parameters<Board["syncFind"]>
+        ): ReturnType<Board["syncFind"]> => {
+          remoteSyncFind += 1;
+          return remoteInner.syncFind(...args);
+        },
+      },
+    );
+
+    let stateGets = 0;
+    let stateSets = 0;
+    const baseState = memoryState();
+    const trackedState = {
+      get: async (k: string) => {
+        stateGets += 1;
+        return baseState.get(k);
+      },
+      set: async (k: string, v: string) => {
+        stateSets += 1;
+        return baseState.set(k, v);
+      },
+    };
+
+    const sync = bridge({
+      local: trackedLocal,
+      remote: trackedRemote,
+      channels: [channel],
+      waitSeconds: 0,
+      state: trackedState,
+    });
+
+    // Post 1 root + 6 replies + 2 reactions + 1 edit on local, plus 2 files
+    const f1 = await trackedLocal.upload({
+      data: new TextEncoder().encode("file-1"),
+      name: "one.txt",
+      type: "text/plain",
+    });
+    const f2 = await trackedLocal.upload({
+      data: new TextEncoder().encode("file-2"),
+      name: "two.txt",
+      type: "text/plain",
+    });
+    const root = await trackedLocal.post(channel, {
+      text: "root message",
+      attachments: [f1, f2],
+    });
+    const replies = [];
+    for (let i = 1; i <= 6; i += 1) {
+      replies.push(await trackedLocal.reply(root.id, `reply ${i}`));
+    }
+    await trackedLocal.react(replies[0]!.id, "rocket");
+    await trackedLocal.react(replies[1]!.id, "thumbsup");
+    await trackedLocal.edit(replies[2]!.id, "reply 3 edited");
+
+    const first = await sync.once();
+    expect(first.toRemote.delivered).toBe(10); // 1 root + 6 replies + 2 reacts + 1 edit
+
+    // Thread target receipt on local runs ONCE for the whole 7-message thread (not 7x)
+    expect(localThreadReceipts).toBe(1);
+    // Fresh imports skip redundant syncCopies reads completely
+    expect(localSyncCopies).toBe(0);
+    // Thread root resolution on remote is cached from the root import (0 syncThread calls!)
+    expect(remoteSyncThread).toBe(0);
+    // Counterparts for the 2 reactions + 1 edit hit in-memory cache (only the 7 initial post checks call syncFind)
+    expect(remoteSyncFind).toBe(7);
+
+    // Cursor state writes are batched per page (1 write per active lane, not per event)
+    const setsAfterFirst = stateSets;
+    expect(setsAfterFirst).toBeLessThanOrEqual(4);
+
+    // A second idle pass performs 0 state.get and 0 state.set calls when cursors haven't moved
+    const getsBeforeIdle = stateGets;
+    const quiet = await sync.once();
+    expect(quiet.toRemote.delivered + quiet.toLocal.delivered).toBe(0);
+    expect(stateGets).toBe(getsBeforeIdle);
+    expect(stateSets).toBe(setsAfterFirst);
+
+    // Reverse reply on remote into the bridged thread also hits cached thread root & counterpart
+    const remoteMsgs = await trackedRemote
+      .channel(channel)
+      .messages({ limit: 50 });
+    const remoteRoot = remoteMsgs.messages.find(
+      (m) => m.text === "root message",
+    );
+    expect(remoteRoot?.attachments.map((a) => a.name)).toEqual([
+      "one.txt",
+      "two.txt",
+    ]);
+    await trackedRemote.reply(remoteRoot!.id, "reverse reply from remote");
+    await trackedRemote.edit(remoteRoot!.id, "root edited on remote");
+
+    const syncFindsBeforeReverse = remoteSyncFind;
+    const reverseReport = await sync.once();
+    expect(reverseReport.toLocal.delivered).toBe(2);
+    expect(remoteSyncFind).toBe(syncFindsBeforeReverse);
+  });
+});
