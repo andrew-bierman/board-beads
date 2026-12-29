@@ -7,6 +7,7 @@ import {
   createJournalCache,
   journalDir,
   journalRecorded,
+  onJournalAppend,
   readJournalConfig,
   tailJournal,
   writeJournalConfig,
@@ -97,5 +98,31 @@ describe("br events journal", () => {
 
     writeJournalConfig(dir, "events-journal", "false");
     expect(readJournalConfig(dir, "events-journal")).toBe("false");
+  });
+
+  test("notifies in-process listeners on append and serves binary-searched tails", async () => {
+    const dir = makeDir();
+    let wakes = 0;
+    const unsub = onJournalAppend(dir, () => {
+      wakes += 1;
+    });
+    const cache = createJournalCache();
+    await appendJournal(dir, [
+      { op: "create", issue_id: "br-1", actor: "a1", issue: null },
+      { op: "update", issue_id: "br-1", actor: "a1", issue: null },
+      { op: "update", issue_id: "br-2", actor: "a1", issue: null },
+      { op: "close", issue_id: "br-1", actor: "a1", issue: null },
+    ]);
+    expect(wakes).toBe(1);
+    expect(tailJournal(dir, 0, cache).map((l) => l.seq)).toEqual([1, 2, 3, 4]);
+    expect(tailJournal(dir, 2, cache).map((l) => l.seq)).toEqual([3, 4]);
+    expect(tailJournal(dir, 4, cache)).toEqual([]);
+
+    unsub();
+    await appendJournal(dir, [
+      { op: "create", issue_id: "br-3", actor: "a1", issue: null },
+    ]);
+    expect(wakes).toBe(1);
+    expect(tailJournal(dir, 3, cache).map((l) => l.seq)).toEqual([4, 5]);
   });
 });

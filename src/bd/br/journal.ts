@@ -27,7 +27,7 @@ import {
   writeFileSync,
   appendFileSync,
 } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 
 /** One record as bd writes it to its journal. */
 export interface JournalLine {
@@ -151,6 +151,37 @@ function nowSeconds(): string {
   return new Date().toISOString().replace(/\.\d{3}Z$/, "Z");
 }
 
+/** In-process append listeners, keyed by resolved tracker directory. */
+const appendListeners = new Map<string, Set<() => void>>();
+
+/**
+ * Subscribe to in-process appends to `trackerDir`'s br events journal.
+ * Returns an unsubscribe callback. Fires synchronously after each append
+ * commits to disk so in-process pollers wake without waiting for a timer.
+ */
+export function onJournalAppend(
+  trackerDir: string,
+  listener: () => void,
+): () => void {
+  const key = resolve(trackerDir);
+  let set = appendListeners.get(key);
+  if (set === undefined) {
+    set = new Set();
+    appendListeners.set(key, set);
+  }
+  set.add(listener);
+  return () => {
+    set.delete(listener);
+    if (set.size === 0) appendListeners.delete(key);
+  };
+}
+
+function notifyJournalAppend(trackerDir: string): void {
+  const set = appendListeners.get(resolve(trackerDir));
+  if (set === undefined) return;
+  for (const listener of [...set]) listener();
+}
+
 /** Append records in order, each with the next sequence number. */
 export async function appendJournal(
   trackerDir: string,
@@ -174,6 +205,7 @@ export async function appendJournal(
     appendFileSync(at.file, `${tail.torn ? "\n" : ""}${lines.join("\n")}\n`);
     writeFileSync(at.head, `${seq}\n`);
   });
+  notifyJournalAppend(trackerDir);
 }
 
 /** Whether this tracker's journal has ever recorded. */
@@ -189,21 +221,32 @@ export function journalRecorded(trackerDir: string): boolean {
 export interface JournalCache {
   offset: number;
   lines: JournalLine[];
+  /** Last observed inode, to detect atomic file replacement of equal/larger size. */
+  ino?: number;
+  /** Whether `lines` is strictly non-decreasing in `seq` (enables binary search). */
+  sorted?: boolean;
 }
 
 /** How many parsed records one cache keeps: older ones are read again from the file. */
 const CACHE_MAX = 5_000;
+/** Trim slack so steady-state appends amortize array slices to O(1). */
+const CACHE_TRIM_SLACK = 512;
 
 export function createJournalCache(): JournalCache {
-  return { offset: 0, lines: [] };
+  return { offset: 0, lines: [], sorted: true };
 }
 
 function parseLines(text: string): JournalLine[] {
   const out: JournalLine[] = [];
-  for (const line of text.split("\n")) {
-    if (line.trim() === "") continue;
+  let start = 0;
+  while (start < text.length) {
+    let end = text.indexOf("\n", start);
+    if (end === -1) end = text.length;
+    const raw = text.slice(start, end).trim();
+    start = end + 1;
+    if (raw === "") continue;
     try {
-      const parsed = JSON.parse(line) as JournalLine;
+      const parsed = JSON.parse(raw) as JournalLine;
       if (typeof parsed.seq === "number") out.push(parsed);
     } catch {
       // A torn line from a writer killed mid-append: the next line goes on.
@@ -212,41 +255,122 @@ function parseLines(text: string): JournalLine[] {
   return out;
 }
 
+/** First index in a seq-sorted array with `lines[i].seq > since`. */
+function upperBoundSeq(lines: readonly JournalLine[], since: number): number {
+  let lo = 0;
+  let hi = lines.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (lines[mid]!.seq <= since) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+function sliceAfter(
+  lines: readonly JournalLine[],
+  since: number,
+  sorted: boolean,
+): JournalLine[] {
+  if (lines.length === 0) return [];
+  if (sorted) {
+    if (lines[lines.length - 1]!.seq <= since) return [];
+    const from = upperBoundSeq(lines, since);
+    return from === 0 ? lines.slice() : lines.slice(from);
+  }
+  return lines.filter((line) => line.seq > since);
+}
+
 export function tailJournal(
   trackerDir: string,
   since: number,
   cache: JournalCache = createJournalCache(),
 ): JournalLine[] {
   const { file } = paths(trackerDir);
-  if (!existsSync(file)) return [];
-  const fd = openSync(file, "r");
+  let st: ReturnType<typeof statSync>;
   try {
-    const size = fstatSync(fd).size;
-    if (size < cache.offset) {
-      // The file was replaced under us: start over.
-      cache.offset = 0;
-      cache.lines = [];
-    }
-    if (size > cache.offset) {
-      const buffer = Buffer.alloc(size - cache.offset);
-      readSync(fd, buffer, 0, buffer.length, cache.offset);
-      // Only whole lines: a writer may be mid-append past the last newline.
-      const end = buffer.lastIndexOf(0x0a);
-      if (end >= 0) {
-        // concat, not a spread push: a first read can hold more records than
-        // a call can take arguments.
-        cache.lines = cache.lines.concat(
-          parseLines(buffer.subarray(0, end + 1).toString("utf8")),
-        );
-        cache.offset += end + 1;
-        if (cache.lines.length > CACHE_MAX) {
-          cache.lines = cache.lines.slice(-CACHE_MAX);
+    st = statSync(file);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+    throw error;
+  }
+  const replaced =
+    st.size < cache.offset || (cache.ino !== undefined && st.ino !== cache.ino);
+  let fullReadAnswer: JournalLine[] | null = null;
+  if (replaced || st.size > cache.offset) {
+    const fd = openSync(file, "r");
+    try {
+      const live = fstatSync(fd);
+      if (
+        live.size < cache.offset ||
+        (cache.ino !== undefined && live.ino !== cache.ino)
+      ) {
+        // The file was replaced under us: start over.
+        cache.offset = 0;
+        cache.lines = [];
+        cache.sorted = true;
+      }
+      cache.ino = live.ino;
+      const startedFromZero = cache.offset === 0;
+      if (live.size > cache.offset) {
+        const buffer = Buffer.allocUnsafe(live.size - cache.offset);
+        let bytesRead = 0;
+        while (bytesRead < buffer.length) {
+          const n = readSync(
+            fd,
+            buffer,
+            bytesRead,
+            buffer.length - bytesRead,
+            cache.offset + bytesRead,
+          );
+          if (n === 0) break;
+          bytesRead += n;
+        }
+        const chunk =
+          bytesRead === buffer.length ? buffer : buffer.subarray(0, bytesRead);
+        // Only whole lines: a writer may be mid-append past the last newline.
+        const end = chunk.lastIndexOf(0x0a);
+        if (end >= 0) {
+          const parsed = parseLines(
+            chunk.subarray(0, end + 1).toString("utf8"),
+          );
+          let sorted = cache.sorted ?? true;
+          let prevSeq =
+            cache.lines.length > 0
+              ? cache.lines[cache.lines.length - 1]!.seq
+              : -Infinity;
+          for (let i = 0; i < parsed.length; i += 1) {
+            const line = parsed[i]!;
+            if (sorted && line.seq < prevSeq) sorted = false;
+            prevSeq = line.seq;
+            cache.lines.push(line);
+          }
+          cache.sorted = sorted;
+          cache.offset += end + 1;
+          if (cache.lines.length > CACHE_MAX + CACHE_TRIM_SLACK) {
+            // If this read covered from seq 0 (or still contains `since`), slice
+            // the caller's answer before trimming so large cold tails don't re-read
+            // and re-parse the entire file a second time.
+            const firstKept = cache.lines[cache.lines.length - CACHE_MAX];
+            if (
+              firstKept !== undefined &&
+              firstKept.seq > since + 1 &&
+              firstKept.seq > 1 &&
+              (startedFromZero ||
+                (cache.lines[0] !== undefined &&
+                  cache.lines[0].seq <= since + 1))
+            ) {
+              fullReadAnswer = sliceAfter(cache.lines, since, sorted);
+            }
+            cache.lines = cache.lines.slice(-CACHE_MAX);
+          }
         }
       }
+    } finally {
+      closeSync(fd);
     }
-  } finally {
-    closeSync(fd);
   }
+  if (fullReadAnswer !== null) return fullReadAnswer;
   const first = cache.lines[0];
   if (first !== undefined && first.seq > since + 1 && first.seq > 1) {
     // The cache was trimmed past `since`: read the whole file this once.
@@ -254,7 +378,7 @@ export function tailJournal(
       (line) => line.seq > since,
     );
   }
-  return cache.lines.filter((line) => line.seq > since);
+  return sliceAfter(cache.lines, since, cache.sorted ?? true);
 }
 
 /**

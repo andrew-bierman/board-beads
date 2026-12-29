@@ -372,12 +372,67 @@ export class BrEngine {
     await appendJournal(this.#ctx.dir, entries);
   }
 
-  async #journalIssue(op: string, id: string): Promise<Row | null> {
-    const shown = await this.#show(id);
-    if (!("row" in shown)) return null;
-    const issue = bdIssueOf(shown.row);
-    await this.#journal([{ op, issue_id: id, actor: this.#ctx.actor, issue }]);
+  /**
+   * Journal a write for `id` (when journaling is active) and return the
+   * bd-shaped issue row. When `known` is supplied (already synthesized from
+   * `br create` / CAS `br update`), skips the redundant trailing `br show`.
+   * When `needRow` is false and journaling is off, skips `br show` entirely.
+   */
+  async #journalIssue(
+    op: string,
+    id: string,
+    options?: { known?: Row; needRow?: boolean },
+  ): Promise<Row | null> {
+    const needRow = options?.needRow ?? true;
+    if (!this.#ctx.journal && !needRow) return null;
+    let issue: Row;
+    if (options?.known !== undefined) {
+      issue = bdIssueOf(options.known);
+    } else {
+      const shown = await this.#show(id);
+      if (!("row" in shown)) return null;
+      issue = bdIssueOf(shown.row);
+    }
+    if (this.#ctx.journal) {
+      await this.#journal([
+        { op, issue_id: id, actor: this.#ctx.actor, issue },
+      ]);
+    }
     return issue;
+  }
+
+  /** Read several issues in one `br show` spawn; returns null if any id is missing or tombstoned. */
+  async #showMany(
+    ids: readonly string[],
+  ): Promise<{ rows: Row[] } | { missing: BrOutcome }> {
+    if (ids.length === 0) return { rows: [] };
+    if (ids.length === 1) {
+      const shown = await this.#show(ids[0]!);
+      return "row" in shown ? { rows: [shown.row] } : shown;
+    }
+    const answer = await this.#json(["show", ...ids]);
+    if (!answer.ok) return { missing: answer.outcome };
+    const raw = Array.isArray(answer.value) ? answer.value : [answer.value];
+    const byId = new Map<string, Row>();
+    for (const item of raw) {
+      const row = asRecord(item);
+      if (
+        row !== null &&
+        typeof row.id === "string" &&
+        row.status !== "tombstone"
+      ) {
+        byId.set(row.id, row);
+      }
+    }
+    const ordered: Row[] = [];
+    for (const id of ids) {
+      const found = byId.get(id);
+      if (found === undefined) {
+        return { missing: fail(1, `no issue found matching "${id}"`) };
+      }
+      ordered.push(found);
+    }
+    return { rows: ordered };
   }
 
   /** Answer one bd invocation. */
@@ -481,28 +536,46 @@ export class BrEngine {
     }
     const made = await this.#json(brArgs);
     if (!made.ok) return made.outcome;
-    const id = asRecord(made.value)?.id;
+    const madeRow = asRecord(made.value);
+    const id = madeRow?.id;
     if (typeof id !== "string") {
       return fail(1, "br create answered no issue id");
     }
+    let knownRow: Row | undefined =
+      madeRow !== null ? { ...madeRow } : undefined;
     if (blob !== null || long.length > 0) {
+      const design = writeEnvelope({
+        metadata: blob,
+        lease: null,
+        text: null,
+        labels: [...new Set(long)],
+      });
       const wrote = await this.#json([
         "update",
         id,
         "--design",
-        writeEnvelope({
-          metadata: blob,
-          lease: null,
-          text: null,
-          labels: [...new Set(long)],
-        }),
+        design,
         "--force",
       ]);
       if (!wrote.ok) return wrote.outcome;
+      if (knownRow !== undefined) {
+        const updatedRows = Array.isArray(wrote.value)
+          ? wrote.value
+          : [wrote.value];
+        const updatedMeta = asRecord(updatedRows[0]);
+        knownRow = {
+          ...knownRow,
+          design,
+          ...(typeof updatedMeta?.updated_at === "string"
+            ? { updated_at: updatedMeta.updated_at }
+            : {}),
+        };
+      }
     }
-    for (const dep of all(parsed, "--deps")
+    const deps = all(parsed, "--deps")
       .flatMap((list) => list.split(","))
-      .filter((entry) => entry !== "")) {
+      .filter((entry) => entry !== "");
+    for (const dep of deps) {
       const colon = dep.indexOf(":");
       const depType = colon >= 0 ? dep.slice(0, colon) : "blocks";
       const target = colon >= 0 ? dep.slice(colon + 1) : dep;
@@ -518,19 +591,23 @@ export class BrEngine {
       ]);
       if (!linked.ok) return linked.outcome;
     }
-    const issue = await this.#journalIssue("create", id);
-    if (parsed.switches.has("--silent")) return ok(`${id}\n`);
+    if (deps.length > 0) {
+      // Deps change dependency_count/dependencies; fetch fresh row if needed.
+      knownRow = undefined;
+    }
+    const silent = parsed.switches.has("--silent");
+    const issue = await this.#journalIssue("create", id, {
+      known: knownRow,
+      needRow: !silent,
+    });
+    if (silent) return ok(`${id}\n`);
     return ok(envelope(issue ?? { id }));
   }
 
   async #showCommand(parsed: ParsedArgs): Promise<BrOutcome> {
-    const rows: Row[] = [];
-    for (const id of parsed.positional) {
-      const shown = await this.#show(id);
-      if (!("row" in shown)) return shown.missing;
-      rows.push(bdIssueOf(shown.row));
-    }
-    return ok(envelope(rows));
+    const shown = await this.#showMany(parsed.positional);
+    if (!("rows" in shown)) return shown.missing;
+    return ok(envelope(shown.rows.map(bdIssueOf)));
   }
 
   async #list(parsed: ParsedArgs): Promise<BrOutcome> {
@@ -552,6 +629,24 @@ export class BrEngine {
     ) {
       brArgs.push("--all");
     }
+    // Push selective filters down to br's SQLite query so targeted lookups
+    // (--id, short --label, --status, --type, --assignee) don't dump and
+    // parse the entire tracker. Long labels live in design envelopes and are
+    // still filtered below; JS post-filters remain as a defensive invariant.
+    for (const id of ids) brArgs.push("--id", id);
+    if (status !== undefined) {
+      for (const s of status.split(",")) {
+        if (s !== "") brArgs.push("--status", s);
+      }
+    }
+    const type = one(parsed, "--type", "-t");
+    if (type !== undefined) brArgs.push("--type", type);
+    const assignee = one(parsed, "--assignee", "-a");
+    if (assignee !== undefined) brArgs.push("--assignee", assignee);
+    const labelFilters = all(parsed, "--label", "-l");
+    for (const label of labelFilters) {
+      if (fitsBrLabel(label)) brArgs.push("--label", encodeBrLabel(label));
+    }
     const answer = await this.#json(brArgs);
     if (!answer.ok) return answer.outcome;
     const value = answer.value;
@@ -570,14 +665,12 @@ export class BrEngine {
       const statuses = new Set(status.split(","));
       rows = rows.filter((row) => statuses.has(String(row.status)));
     }
-    const type = one(parsed, "--type", "-t");
     if (type !== undefined)
       rows = rows.filter((row) => row.issue_type === type);
-    const assignee = one(parsed, "--assignee", "-a");
     if (assignee !== undefined) {
       rows = rows.filter((row) => row.assignee === assignee);
     }
-    for (const label of all(parsed, "--label", "-l")) {
+    for (const label of labelFilters) {
       rows = rows.filter(
         (row) => Array.isArray(row.labels) && row.labels.includes(label),
       );
@@ -632,23 +725,35 @@ export class BrEngine {
   async #cas(
     id: string,
     plan: (row: Row, kept: Envelope) => string[] | BrOutcome,
-  ): Promise<{ row: Row } | { refused: BrOutcome }> {
+    applyLocal?: (row: Row, updated: Row | null) => Row,
+  ): Promise<{ row: Row; after?: Row } | { refused: BrOutcome }> {
     for (let attempt = 0; attempt < CAS_ATTEMPTS; attempt += 1) {
       const shown = await this.#show(id);
       if (!("row" in shown)) return { refused: shown.missing };
       const row = shown.row;
       const planned = plan(row, readEnvelope(row.design));
       if (!Array.isArray(planned)) return { refused: planned };
-      if (planned.length === 0) return { row };
+      if (planned.length === 0) return { row, after: row };
       const updatedAt = row.updated_at;
+      const guarded = typeof updatedAt === "string";
       const outcome = await this.#br([
         "update",
         id,
         ...planned,
-        ...(typeof updatedAt === "string" ? ["--if-unchanged", updatedAt] : []),
+        ...(guarded ? ["--if-unchanged", updatedAt] : []),
         "--json",
       ]);
-      if (outcome.kind === "exit" && outcome.code === 0) return { row };
+      if (outcome.kind === "exit" && outcome.code === 0) {
+        if (guarded && applyLocal !== undefined) {
+          const parsedOut = safeJson(outcome.stdout);
+          const outRows = Array.isArray(parsedOut) ? parsedOut : [parsedOut];
+          const updatedRow = asRecord(outRows[0]);
+          if (updatedRow !== null) {
+            return { row, after: applyLocal(row, updatedRow) };
+          }
+        }
+        return { row };
+      }
       if (
         outcome.kind === "exit" &&
         outcome.code === BR_PRECONDITION_EXIT &&
@@ -696,108 +801,144 @@ export class BrEngine {
           .filter((label) => label !== "")
       : null;
 
-    const result = await this.#cas(id, (row, kept) => {
-      const holder = typeof row.assignee === "string" ? row.assignee : "";
-      if (ifAssignee !== undefined && holder !== ifAssignee) {
-        return fail(
-          13,
-          `guard failed: ${id} is assigned to ${JSON.stringify(holder)}, not ${JSON.stringify(ifAssignee)}`,
-        );
-      }
-      if (ifStatus !== undefined && row.status !== ifStatus) {
-        return fail(
-          13,
-          `guard failed: ${id} has status ${String(row.status)}, not ${ifStatus}`,
-        );
-      }
-      const brArgs: string[] = [];
-      let next: Envelope = kept;
-      let touchedDesign = false;
-      if (claim) {
-        if (holder !== "" && holder !== actor && row.status !== "closed") {
-          return fail(1, `issue ${id} already claimed by ${holder}`);
+    let writtenDesign: string | null = null;
+    const result = await this.#cas(
+      id,
+      (row, kept) => {
+        writtenDesign = null;
+        const holder = typeof row.assignee === "string" ? row.assignee : "";
+        if (ifAssignee !== undefined && holder !== ifAssignee) {
+          return fail(
+            13,
+            `guard failed: ${id} is assigned to ${JSON.stringify(holder)}, not ${JSON.stringify(ifAssignee)}`,
+          );
         }
-        if (row.status !== "open" && row.status !== "in_progress") {
-          return fail(1, `issue not claimable: status ${String(row.status)}`);
+        if (ifStatus !== undefined && row.status !== ifStatus) {
+          return fail(
+            13,
+            `guard failed: ${id} has status ${String(row.status)}, not ${ifStatus}`,
+          );
         }
-        const now = Date.now();
-        next = {
-          ...next,
-          lease: {
-            started_at:
-              holder === actor && kept.lease !== null
-                ? kept.lease.started_at
-                : stamp(now),
-            heartbeat_at: stamp(now),
-            lease_expires_at: stamp(now + BR_LEASE_MS),
-          },
-        };
-        touchedDesign = true;
-        brArgs.push("--assignee", actor, "--status", "in_progress");
-      }
-      if (patch !== null || unset.length > 0) {
-        const merged: Record<string, unknown> = { ...(kept.metadata ?? {}) };
-        for (const [key, value] of Object.entries(patch ?? {})) {
-          merged[key] = value;
+        const brArgs: string[] = [];
+        let next: Envelope = kept;
+        let touchedDesign = false;
+        if (claim) {
+          if (holder !== "" && holder !== actor && row.status !== "closed") {
+            return fail(1, `issue ${id} already claimed by ${holder}`);
+          }
+          if (row.status !== "open" && row.status !== "in_progress") {
+            return fail(1, `issue not claimable: status ${String(row.status)}`);
+          }
+          const now = Date.now();
+          next = {
+            ...next,
+            lease: {
+              started_at:
+                holder === actor && kept.lease !== null
+                  ? kept.lease.started_at
+                  : stamp(now),
+              heartbeat_at: stamp(now),
+              lease_expires_at: stamp(now + BR_LEASE_MS),
+            },
+          };
+          touchedDesign = true;
+          brArgs.push("--assignee", actor, "--status", "in_progress");
         }
-        for (const key of unset) delete merged[key];
-        next = { ...next, metadata: merged };
-        touchedDesign = true;
-      }
-      if (assignee !== undefined && !claim) {
-        brArgs.push("--assignee", assignee);
-        if (assignee === "" && next.lease !== null) {
-          next = { ...next, lease: null };
+        if (patch !== null || unset.length > 0) {
+          const merged: Record<string, unknown> = { ...(kept.metadata ?? {}) };
+          for (const [key, value] of Object.entries(patch ?? {})) {
+            merged[key] = value;
+          }
+          for (const key of unset) delete merged[key];
+          next = { ...next, metadata: merged };
           touchedDesign = true;
         }
-      }
-      // Labels too long for br live in the envelope; the rest are br's.
-      const longNow = new Set(next.labels);
-      if (setLabels !== null) {
-        longNow.clear();
-        for (const label of setLabels)
+        if (assignee !== undefined && !claim) {
+          brArgs.push("--assignee", assignee);
+          if (assignee === "" && next.lease !== null) {
+            next = { ...next, lease: null };
+            touchedDesign = true;
+          }
+        }
+        // Labels too long for br live in the envelope; the rest are br's.
+        const longNow = new Set(next.labels);
+        if (setLabels !== null) {
+          longNow.clear();
+          for (const label of setLabels)
+            if (!fitsBrLabel(label)) longNow.add(label);
+        }
+        for (const label of addLabels)
           if (!fitsBrLabel(label)) longNow.add(label);
-      }
-      for (const label of addLabels)
-        if (!fitsBrLabel(label)) longNow.add(label);
-      for (const label of removeLabels) longNow.delete(label);
-      const longList = [...longNow];
-      if (
-        longList.length !== next.labels.length ||
-        longList.some((label, i) => label !== next.labels[i])
-      ) {
-        next = { ...next, labels: longList };
-        touchedDesign = true;
-      }
-      if (touchedDesign) brArgs.push("--design", writeEnvelope(next));
-      if (title !== undefined) brArgs.push(`--title=${title}`);
-      if (description !== undefined) {
-        brArgs.push(`--description=${description}`);
-      }
-      if (status !== undefined && !claim) {
-        brArgs.push("--status", status);
-      }
-      if (priority !== undefined) brArgs.push("--priority", priority);
-      for (const label of addLabels.filter(fitsBrLabel)) {
-        brArgs.push("--add-label", encodeBrLabel(label));
-      }
-      for (const label of removeLabels.filter(fitsBrLabel)) {
-        brArgs.push("--remove-label", encodeBrLabel(label));
-      }
-      if (setLabels !== null) {
-        brArgs.push(
-          "--set-labels",
-          setLabels.filter(fitsBrLabel).map(encodeBrLabel).join(","),
-        );
-      }
-      // br refuses to shrink a text field without --force; bd never asks.
-      if (touchedDesign || description !== undefined || title !== undefined) {
-        brArgs.push("--force");
-      }
-      return brArgs;
-    });
+        for (const label of removeLabels) longNow.delete(label);
+        const longList = [...longNow];
+        if (
+          longList.length !== next.labels.length ||
+          longList.some((label, i) => label !== next.labels[i])
+        ) {
+          next = { ...next, labels: longList };
+          touchedDesign = true;
+        }
+        if (touchedDesign) {
+          writtenDesign = writeEnvelope(next);
+          brArgs.push("--design", writtenDesign);
+        }
+        if (title !== undefined) brArgs.push(`--title=${title}`);
+        if (description !== undefined) {
+          brArgs.push(`--description=${description}`);
+        }
+        if (status !== undefined && !claim) {
+          brArgs.push("--status", status);
+        }
+        if (priority !== undefined) brArgs.push("--priority", priority);
+        for (const label of addLabels.filter(fitsBrLabel)) {
+          brArgs.push("--add-label", encodeBrLabel(label));
+        }
+        for (const label of removeLabels.filter(fitsBrLabel)) {
+          brArgs.push("--remove-label", encodeBrLabel(label));
+        }
+        if (setLabels !== null) {
+          brArgs.push(
+            "--set-labels",
+            setLabels.filter(fitsBrLabel).map(encodeBrLabel).join(","),
+          );
+        }
+        // br refuses to shrink a text field without --force; bd never asks.
+        if (touchedDesign || description !== undefined || title !== undefined) {
+          brArgs.push("--force");
+        }
+        return brArgs;
+      },
+      (preRow, updatedRow) => {
+        const nextLabels =
+          setLabels !== null
+            ? new Set(setLabels.filter(fitsBrLabel).map(encodeBrLabel))
+            : new Set(
+                (Array.isArray(preRow.labels) ? preRow.labels : []).filter(
+                  (entry): entry is string => typeof entry === "string",
+                ),
+              );
+        for (const label of addLabels.filter(fitsBrLabel)) {
+          nextLabels.add(encodeBrLabel(label));
+        }
+        for (const label of removeLabels.filter(fitsBrLabel)) {
+          nextLabels.delete(encodeBrLabel(label));
+        }
+        const merged: Row = {
+          ...preRow,
+          ...(updatedRow ?? {}),
+          ...(writtenDesign !== null ? { design: writtenDesign } : {}),
+          ...(description !== undefined ? { description } : {}),
+        };
+        if (nextLabels.size > 0 || Array.isArray(preRow.labels)) {
+          merged.labels = [...nextLabels];
+        }
+        return merged;
+      },
+    );
     if ("refused" in result) return result.refused;
-    const issue = await this.#journalIssue("update", id);
+    const issue = await this.#journalIssue("update", id, {
+      known: result.after,
+    });
     return ok(envelope([issue ?? bdIssueOf(result.row)]));
   }
 
@@ -831,9 +972,21 @@ export class BrEngine {
       return ok(envelope({ preview: ids }));
     }
     const before: Row[] = [];
-    for (const id of ids) {
-      const shown = await this.#show(id);
-      if ("row" in shown) before.push(bdIssueOf(shown.row));
+    if (this.#ctx.journal) {
+      if (ids.length > 1) {
+        const shown = await this.#showMany(ids);
+        if ("rows" in shown) {
+          for (const row of shown.rows) before.push(bdIssueOf(row));
+        } else {
+          for (const id of ids) {
+            const one = await this.#show(id);
+            if ("row" in one) before.push(bdIssueOf(one.row));
+          }
+        }
+      } else {
+        const shown = await this.#show(ids[0]!);
+        if ("row" in shown) before.push(bdIssueOf(shown.row));
+      }
     }
     const brArgs = ["delete", ...ids, "--force"];
     if (parsed.switches.has("--hard")) brArgs.push("--hard");
@@ -863,7 +1016,7 @@ export class BrEngine {
     ]);
     if (!added.ok) return added.outcome;
     const row = asRecord(added.value) ?? {};
-    await this.#journalIssue("comment", id);
+    await this.#journalIssue("comment", id, { needRow: false });
     return ok(
       envelope({
         ...row,
@@ -908,35 +1061,44 @@ export class BrEngine {
     const actor = this.#ctx.actor;
     const ifAssignee = one(parsed, "--if-assignee");
     const force = parsed.switches.has("--force");
-    const result = await this.#cas(id, (row, kept) => {
-      const holder = typeof row.assignee === "string" ? row.assignee : "";
-      if (ifAssignee !== undefined && holder !== ifAssignee) {
-        return fail(
-          13,
-          `guard failed: ${id} is assigned to ${JSON.stringify(holder)}, not ${JSON.stringify(ifAssignee)}`,
-        );
-      }
-      if (
-        ifAssignee === undefined &&
-        !force &&
-        holder !== "" &&
-        holder !== actor
-      ) {
-        return fail(1, `issue ${id} already claimed by ${holder}`);
-      }
-      const brArgs = ["--assignee", ""];
-      if (row.status === "in_progress") brArgs.push("--status", "open");
-      if (kept.lease !== null) {
-        brArgs.push(
-          "--design",
-          writeEnvelope({ ...kept, lease: null }),
-          "--force",
-        );
-      }
-      return brArgs;
-    });
+    let writtenDesign: string | null = null;
+    const result = await this.#cas(
+      id,
+      (row, kept) => {
+        writtenDesign = null;
+        const holder = typeof row.assignee === "string" ? row.assignee : "";
+        if (ifAssignee !== undefined && holder !== ifAssignee) {
+          return fail(
+            13,
+            `guard failed: ${id} is assigned to ${JSON.stringify(holder)}, not ${JSON.stringify(ifAssignee)}`,
+          );
+        }
+        if (
+          ifAssignee === undefined &&
+          !force &&
+          holder !== "" &&
+          holder !== actor
+        ) {
+          return fail(1, `issue ${id} already claimed by ${holder}`);
+        }
+        const brArgs = ["--assignee", ""];
+        if (row.status === "in_progress") brArgs.push("--status", "open");
+        if (kept.lease !== null) {
+          writtenDesign = writeEnvelope({ ...kept, lease: null });
+          brArgs.push("--design", writtenDesign, "--force");
+        }
+        return brArgs;
+      },
+      (preRow, updatedRow) => ({
+        ...preRow,
+        ...(updatedRow ?? {}),
+        ...(writtenDesign !== null ? { design: writtenDesign } : {}),
+      }),
+    );
     if ("refused" in result) return result.refused;
-    const issue = await this.#journalIssue("update", id);
+    const issue = await this.#journalIssue("update", id, {
+      known: result.after,
+    });
     return ok(envelope([issue ?? bdIssueOf(result.row)]));
   }
 
@@ -950,7 +1112,9 @@ export class BrEngine {
     if (verb === "add" && type !== undefined) brArgs.push("--type", type);
     const done = await this.#json(brArgs);
     if (!done.ok) return done.outcome;
-    await this.#journalIssue(verb === "add" ? "dep_add" : "dep_remove", from);
+    await this.#journalIssue(verb === "add" ? "dep_add" : "dep_remove", from, {
+      needRow: false,
+    });
     return ok(envelope(done.value));
   }
 
@@ -964,7 +1128,7 @@ export class BrEngine {
       for (const label of labels) brArgs.push("--label", encodeBrLabel(label));
       const done = await this.#json(brArgs);
       if (!done.ok) return done.outcome;
-      await this.#journalIssue("update", id);
+      await this.#journalIssue("update", id, { needRow: false });
     } else {
       // A label too long for br lives in the envelope: an update writes it.
       const updated = await this.#update({
@@ -996,8 +1160,13 @@ export class BrEngine {
   }
 
   async #labelsAll(): Promise<BrOutcome> {
-    const answer = await this.#json(["label", "list-all"]);
+    // Run the short-label summary and the envelope scan in parallel.
+    const [answer, listed] = await Promise.all([
+      this.#json(["label", "list-all"]),
+      this.#json(["list", "--all", "--limit", "0"]),
+    ]);
     if (!answer.ok) return answer.outcome;
+    if (!listed.ok) return listed.outcome;
     const counts = new Map<string, number>();
     for (const row of (Array.isArray(answer.value) ? answer.value : []).filter(
       isRow,
@@ -1008,8 +1177,6 @@ export class BrEngine {
       counts.set(label, (counts.get(label) ?? 0) + count);
     }
     // Labels too long for br live in each issue's envelope: count them too.
-    const listed = await this.#json(["list", "--all", "--limit", "0"]);
-    if (!listed.ok) return listed.outcome;
     const issues = Array.isArray(listed.value)
       ? listed.value
       : ((asRecord(listed.value)?.issues as unknown[] | undefined) ?? []);
