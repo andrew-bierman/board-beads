@@ -123,7 +123,12 @@ function notKept(except: ReadonlySet<string>): ProtocolMethods {
 }
 
 export interface BeadsBackend extends Backend {
-  /** Stop the backend's background poller, reconciler, matcher, and schedule sender. */
+  /**
+   * Stop everything the backend does on its own: the schedule sender, matcher,
+   * reconciler, lease timers and heartbeats, and the poller. It also writes the
+   * inbox news still held in memory to the tracker, so await it before the
+   * process exits. Safe to call twice.
+   */
   close(): Promise<void>;
 }
 
@@ -172,11 +177,15 @@ export function beads(options: BeadsBackendOptions): BeadsBackend {
   // The task surface: claims, leases, and the batch, with the feed's poller
   // as the waiting claim scans' wake source (any journaled write moves its
   // head; the scans' own safety re-poll bounds out-of-band writers).
+  let stopTasks = (): void => undefined;
   const tasks = createTaskRoutes({
     store,
     poller: events.poller,
     onTaskNews: inbox.onTaskNews,
     attachments: files.attachments,
+    registerStop: (stop) => {
+      stopTasks = stop;
+    },
   });
   const typing = createTypingRoutes({ store });
   // Reconcile mode: changes made around the backend, carried into the feed.
@@ -231,9 +240,16 @@ export function beads(options: BeadsBackendOptions): BeadsBackend {
       schedules.start();
     },
     async close() {
+      // The timers first: the flush below takes tracker calls, and nothing
+      // may fire while it runs.
       schedules.stop();
       watchers.stop();
       reconciler?.stop();
+      stopTasks();
+      typing.stop();
+      // A tracker that refuses the write must not keep the rest running.
+      await inbox.flush().catch(() => undefined);
+      inbox.stop();
       await events.poller.stop();
     },
   };
