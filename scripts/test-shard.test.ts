@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { readdirSync } from "node:fs";
 import { resolve } from "node:path";
 import {
   DEFAULT_WEIGHT,
@@ -6,7 +7,6 @@ import {
   parseShard,
   partition,
   shardFiles,
-  TEST_ROOTS,
   WEIGHTS,
 } from "./test-shard.ts";
 
@@ -117,16 +117,28 @@ describe("the repository's own test files", () => {
     expect(new Set(files).size).toBe(files.length);
   });
 
-  test("all have the .test.ts name the shards look for", () => {
-    // `bun test` also runs .spec, _test and _spec files and other extensions. The shards would
-    // skip one of those without a word, so its name fails here instead.
+  test("are all ones the shards look for", () => {
+    // `bun test` runs every .test, .spec, _test and _spec file it finds, in any directory and
+    // with any script extension. The shards look for `*.test.ts` under the test roots only and
+    // would skip anything else without a word, so a file they miss fails here instead.
     const runnable = /[._](test|spec)\.[cm]?[jt]sx?$/;
+    const sharded = new Set(findTestFiles(ROOT));
     const strays: string[] = [];
-    for (const dir of TEST_ROOTS) {
+    for (const entry of readdirSync(ROOT, { withFileTypes: true })) {
+      if (entry.name.startsWith(".") || entry.name === "node_modules") {
+        continue;
+      }
+      if (!entry.isDirectory()) {
+        if (runnable.test(entry.name)) {
+          strays.push(entry.name);
+        }
+        continue;
+      }
       const glob = new Bun.Glob("**/*");
-      for (const file of glob.scanSync({ cwd: resolve(ROOT, dir) })) {
-        if (runnable.test(file) && !file.endsWith(".test.ts")) {
-          strays.push(`${dir}/${file}`);
+      for (const file of glob.scanSync({ cwd: resolve(ROOT, entry.name) })) {
+        const path = `${entry.name}/${file}`;
+        if (runnable.test(path) && !sharded.has(path)) {
+          strays.push(path);
         }
       }
     }
