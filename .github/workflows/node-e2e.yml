@@ -1,0 +1,78 @@
+# The built package on Node, end to end, against a real tracker: the suite and
+# conformance in ci.yml run the TypeScript sources under Bun.
+name: Node e2e
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: "${{ github.workflow }}-${{ github.ref }}"
+  cancel-in-progress: true
+
+jobs:
+  node-e2e:
+    name: node-e2e (${{ matrix.engine }})
+    runs-on: ubuntu-latest
+    # The script reports a stuck step or a leaked handle itself, well inside this.
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        engine: [br, bd]
+    env:
+      BB_ENGINE: ${{ matrix.engine }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Cache Bun downloads
+        uses: actions/cache@v4
+        with:
+          path: ~/.bun/install/cache
+          key: ${{ runner.os }}-bun-${{ hashFiles('bun.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-bun-
+
+      - name: Install bd
+        if: matrix.engine == 'bd'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd "$RUNNER_TEMP"
+          archive=beads_1.3.4_linux_amd64.tar.gz
+          gh release download v1.3.4 --repo gastownhall/beads --pattern "$archive" --pattern checksums.txt
+          grep -F "  $archive" checksums.txt | sha256sum --check --strict
+          tar -xzf "$archive" bd
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+
+      - name: Install br
+        if: matrix.engine == 'br'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd "$RUNNER_TEMP"
+          archive=br-0.7.6-linux_amd64.tar.gz
+          gh release download v0.7.6 --repo Dicklesworthstone/beads_rust --pattern "$archive" --pattern "$archive.sha256"
+          sha256sum --check --strict "$archive.sha256"
+          tar -xzf "$archive" br
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Build
+        run: bun run build
+
+      - name: End-to-end run on Node
+        run: node scripts/node-e2e.mjs
