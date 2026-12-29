@@ -43,10 +43,14 @@ const createBeads = async (): Promise<{
   close: () => void;
 }> => {
   const fixture = await createBdFixture();
+  const backend = beads({ dir: fixture.dir });
   return {
-    backend: beads({ dir: fixture.dir }),
+    backend,
     bdVersion: `${fixture.version.major}.${fixture.version.minor}.${fixture.version.patch}`,
-    close: fixture.close,
+    close: () => {
+      void backend.close();
+      fixture.close();
+    },
   };
 };
 // --------------------------------------------------------------------------------------------

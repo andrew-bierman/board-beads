@@ -10,7 +10,7 @@ import {
   type BdFixture,
   createBdFixture,
 } from "../../test/helpers/bd-fixture.ts";
-import { beads } from "../backend.ts";
+import { type BeadsBackend, beads } from "../backend.ts";
 import { createScheduleRoutes, type ScheduleRoutes } from "./schedules.ts";
 import { createBoardStore, threadsRoutes } from "./threads.ts";
 
@@ -72,16 +72,19 @@ function quietMount(dir: string): { board: Board; schedules: ScheduleRoutes } {
 
 describe("schedule routes (real bd, mounted through board())", () => {
   let fixture: BdFixture;
+  let teamBackend: BeadsBackend | undefined;
   let team: Board;
   let root: string;
 
-  afterAll(() => {
+  afterAll(async () => {
+    await teamBackend?.close();
     fixture?.close();
   });
 
   test("schedules a reply, lists it, keeps noSync, and cancels it once", async () => {
     fixture = await createBdFixture();
-    team = board({ backend: beads({ dir: fixture.dir, timeoutMs: 120_000 }) });
+    teamBackend = beads({ dir: fixture.dir, timeoutMs: 120_000 });
+    team = board({ backend: teamBackend });
     root = (await team.post("sched", "the thread")).id;
     const reply = (await team.reply(root, "a reply in it")).id;
 
@@ -177,17 +180,12 @@ describe("schedule routes (real bd, mounted through board())", () => {
     const doomed = (await team.post("sched", "a thread to delete")).id;
     const schedule = await team.schedule(
       { re: doomed },
-      { text: "never sent", in: "20s" },
+      { text: "never sent", in: "30s" },
     );
     await team.delete(doomed);
-    // Deleted well before its send is due.
-    expect(
-      Date.parse(
-        (await team.schedules({ all: true })).find(
-          (one) => one.id === schedule.id,
-        )?.next ?? "",
-      ),
-    ).toBeGreaterThan(Date.now());
+    const deletedAt = Date.now();
+    // Deleted before its send is due.
+    expect(Date.parse(schedule.next ?? "")).toBeGreaterThan(deletedAt);
     const ended = await eventually(async () => {
       const all = await team.schedules({ all: true });
       const now = all.find((one) => one.id === schedule.id);
@@ -205,24 +203,33 @@ describe("schedule routes (real bd, mounted through board())", () => {
       { re: thread },
       { text: "after the restart", in: "1s" },
     );
+    expect(
+      (await dead.board.schedules({ re: thread })).map((one) => one.id),
+    ).toContain(schedule.id);
     dead.schedules.stop();
 
     // The next process reads it back from the tracker, and sends it.
-    const next = board({
-      backend: beads({ dir: fixture.dir, timeoutMs: 120_000 }),
-    });
-    expect(
-      (await next.schedules({ re: thread })).map((one) => one.id),
-    ).toContain(schedule.id);
-    const sent = await eventually(async () => {
-      const all = await next.schedules({ re: thread, all: true });
-      const now = all.find((one) => one.id === schedule.id);
-      return now?.state === "done" ? now : null;
-    });
-    const read = await next.thread(thread);
-    expect(read.replies.find((one) => one.id === sent.last)?.text).toBe(
-      "after the restart",
-    );
+    // Its startup tick can fire an already-due schedule immediately, so check
+    // `all: true` to confirm the restarted process sees it whether still
+    // pending or already transitioned to done.
+    const nextBackend = beads({ dir: fixture.dir, timeoutMs: 120_000 });
+    const next = board({ backend: nextBackend });
+    try {
+      expect(
+        (await next.schedules({ re: thread, all: true })).map((one) => one.id),
+      ).toContain(schedule.id);
+      const sent = await eventually(async () => {
+        const all = await next.schedules({ re: thread, all: true });
+        const now = all.find((one) => one.id === schedule.id);
+        return now?.state === "done" ? now : null;
+      });
+      const read = await next.thread(thread);
+      const posted = read.replies.find((one) => one.id === sent.last);
+      expect(posted?.text).toBe("after the restart");
+      expect(posted?.schedule).toEqual({ id: schedule.id, n: 0 });
+    } finally {
+      await nextBackend.close();
+    }
   }, 300_000);
 
   test("refuses a label no send could carry, instead of failing every send", async () => {
@@ -273,4 +280,31 @@ describe("schedule routes (real bd, mounted through board())", () => {
     const left = await team.schedules({ channel: "sched-bad-row" });
     expect(left.map((one) => one.id)).toEqual([good.id]);
   }, 120_000);
+
+  test("beads().close() stops the schedule sender before a due send fires", async () => {
+    await teamBackend?.close();
+    const backend = beads({ dir: fixture.dir, timeoutMs: 120_000 });
+    const app = board({ backend });
+    try {
+      const thread = (await app.post("sched-close", "before close")).id;
+      const pending = await app.schedule(
+        { re: thread },
+        { text: "must not fire after close", in: "2s" },
+      );
+      await backend.close();
+      await new Promise((resolve) => setTimeout(resolve, 2_500));
+      const reader = quietMount(fixture.dir);
+      try {
+        const current = (
+          await reader.board.schedules({ re: thread, all: true })
+        ).find((one) => one.id === pending.id);
+        expect(current?.state).toBe("pending");
+        expect(current?.sent).toBe(0);
+      } finally {
+        reader.schedules.stop();
+      }
+    } finally {
+      await backend.close();
+    }
+  }, 240_000);
 });

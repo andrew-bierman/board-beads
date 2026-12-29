@@ -603,9 +603,11 @@ export function createScheduleRoutes(deps: ScheduleRouteDeps): ScheduleRoutes {
       .filter(([, at]) => at <= now + EARLY_MS)
       .sort((a, b) => a[1] - b[1]);
     for (const [issueId] of ready) {
+      if (!started) return null;
       try {
         await fire(binding, issueId);
       } catch (error) {
+        if (!started) return null;
         console.warn(
           `[board-beads] a scheduled send failed; it is tried again in ${RETRY_MS / 1000}s:`,
           error instanceof Error ? error.message : error,
@@ -620,6 +622,7 @@ export function createScheduleRoutes(deps: ScheduleRouteDeps): ScheduleRoutes {
     if (running !== null) return running;
     running = pass()
       .catch((error: unknown): number => {
+        if (!started) return RETRY_MS;
         console.warn(
           `[board-beads] the schedule sender couldn't read the tracker; it tries again in ${RETRY_MS / 1000}s:`,
           error instanceof Error ? error.message : error,
