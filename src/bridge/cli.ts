@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { parseArgs } from "node:util";
 import { board, type Board } from "@vercel/board";
-import { beads } from "../backend.ts";
+import { beads, type BeadsBackend } from "../backend.ts";
 import type { EngineChoice } from "../bd/engine.ts";
 import { bridge } from "./bridge.ts";
 import { boardAt } from "./connect.ts";
@@ -106,10 +106,11 @@ async function sync(argv: string[]): Promise<void> {
   }
 
   const dir = resolve(values.dir ?? process.cwd());
+  let localBackend: BeadsBackend | null = null;
   const localBoard: Board =
     values.local !== undefined
       ? boardAt(values.local)
-      : board({ backend: beads({ dir, engine }) });
+      : board({ backend: (localBackend = beads({ dir, engine })) });
   // The remote is made last: boardAt reads $BOARD_URL only while it builds.
   const remoteBoard = boardAt(remoteUrl);
 
@@ -127,27 +128,40 @@ async function sync(argv: string[]): Promise<void> {
     log,
   });
 
-  if (values.once) {
-    const report = await sync.once();
-    for (const [direction, tally] of Object.entries(report)) {
-      log(
-        `${direction}: ${tally.delivered} delivered, ${tally.duplicates} already there, ` +
-          `${tally.echoes} echoes left alone, ${tally.superseded} superseded, ` +
-          `${tally.failures.length} failed`,
-      );
+  try {
+    if (values.once) {
+      const report = await sync.once();
+      for (const [direction, tally] of Object.entries(report)) {
+        log(
+          `${direction}: ${tally.delivered} delivered, ${tally.duplicates} already there, ` +
+            `${tally.echoes} echoes left alone, ${tally.superseded} superseded, ` +
+            `${tally.failures.length} failed`,
+        );
+      }
+      if (
+        report.toRemote.failures.length + report.toLocal.failures.length >
+        0
+      ) {
+        process.exitCode = 1;
+      }
+      return;
     }
-    if (report.toRemote.failures.length + report.toLocal.failures.length > 0) {
-      process.exitCode = 1;
-    }
-    process.exit(process.exitCode ?? 0);
-  }
 
-  const stop = new AbortController();
-  for (const signal of ["SIGINT", "SIGTERM"] as const) {
-    process.on(signal, () => stop.abort());
+    const stop = new AbortController();
+    const onSignal = (): void => stop.abort();
+    for (const signal of ["SIGINT", "SIGTERM"] as const) {
+      process.on(signal, onSignal);
+    }
+    try {
+      await sync.run(stop.signal);
+    } finally {
+      for (const signal of ["SIGINT", "SIGTERM"] as const) {
+        process.off(signal, onSignal);
+      }
+    }
+  } finally {
+    await localBackend?.close();
   }
-  await sync.run(stop.signal);
-  process.exit(0);
 }
 
 const [command, ...rest] = process.argv.slice(2);
