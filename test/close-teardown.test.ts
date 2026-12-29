@@ -3,6 +3,9 @@ import { existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { board, type Caller, type ProtocolMethods } from "@vercel/board";
 import { beads, type BeadsBackend } from "../src/backend.ts";
+import { createInboxRoutes } from "../src/routes/inbox.ts";
+import { createBoardStore } from "../src/routes/threads.ts";
+import { createPersistedStore } from "../src/state/persisted.ts";
 import { type BdFixture, createBdFixture } from "./helpers/bd-fixture.ts";
 
 /**
@@ -23,7 +26,8 @@ afterAll(() => fixture?.close());
 const sleep = (ms: number): Promise<void> =>
   new Promise((resolve) => setTimeout(resolve, ms));
 
-function open(launcher = fixture.bdPath): BeadsBackend {
+function open(): BeadsBackend {
+  const launcher = fixture.bdPath;
   return beads({
     dir: fixture.dir,
     timeoutMs: 120_000,
@@ -69,9 +73,17 @@ describe("beads().close()", () => {
     }
   }, 300_000);
 
-  test("makes no tracker call on a board never used, and may be called twice", async () => {
-    const calls = join(fixture.root, "close-calls");
-    const launcher = join(fixture.root, "close-launcher");
+  test("resolves on a board never used, and may be called twice", async () => {
+    const backend = open();
+    await backend.close();
+    await backend.close();
+  }, 120_000);
+
+  test("an inbox holding nothing flushes without a tracker call", async () => {
+    // The inbox alone: a whole backend's matcher reads the tracker from the
+    // moment it is built, which would hide what the flush itself does.
+    const calls = join(fixture.root, "flush-calls");
+    const launcher = join(fixture.root, "flush-launcher");
     writeFileSync(
       launcher,
       [
@@ -82,11 +94,40 @@ describe("beads().close()", () => {
       ].join("\n"),
       { mode: 0o700 },
     );
-    const backend = open(launcher);
-    await backend.close();
-    await backend.close();
-    expect(existsSync(calls)).toBeFalse();
-  }, 120_000);
+    const cli =
+      fixture.engine === "br" ? { brPath: launcher } : { bdPath: launcher };
+    const store = createBoardStore({
+      dir: fixture.dir,
+      timeoutMs: 120_000,
+      ...cli,
+    });
+    const inbox = createInboxRoutes({ store });
+    try {
+      await inbox.flush();
+      expect(existsSync(calls)).toBeFalse();
+
+      // With news held, the same flush goes to the tracker and writes it.
+      const reader = "board:client:reader-flush";
+      inbox.onTaskNews({
+        kind: "assigned",
+        thread: "close-flush-1",
+        channel: "close-flush",
+        for: reader,
+        by: "board:client:writer-flush",
+        at: new Date().toISOString(),
+        seq: 1,
+      });
+      await inbox.flush();
+      expect(existsSync(calls)).toBeTrue();
+      const kept = await createPersistedStore(store).list("reader_inbox");
+      const stored = kept.find((one) => one.key === reader);
+      expect(Object.keys(stored?.data.items ?? {})).toContain(
+        "t:close-flush-1",
+      );
+    } finally {
+      inbox.stop();
+    }
+  }, 300_000);
 
   test("writes no expiry for a claim whose lease ends after it", async () => {
     const backend = open();
