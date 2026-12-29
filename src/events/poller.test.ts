@@ -242,6 +242,10 @@ describe("the poller over a real journal", () => {
   );
 
   test("a journal that can't be read is said once, and the next good read carries on", async () => {
+    // Root ignores permission bits, so chmod 0000 leaves the journal readable
+    // and there is nothing to make unreadable; CI's runner user exercises it.
+    if (typeof process.geteuid === "function" && process.geteuid() === 0)
+      return;
     const { fixture, mount } = await rig();
     await write(fixture, "one");
     const poller = mount();
