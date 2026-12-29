@@ -93,7 +93,12 @@ export interface InboxRoutes {
   routes: InboxRouteTable;
   /** Handle a task `assigned` or `ready` notification. */
   onTaskNews: (event: TaskNewsEvent) => void;
-  /** Detach listeners when closing. */
+  /**
+   * Write the news still held in memory to the tracker now. With nothing
+   * held, it makes no tracker call.
+   */
+  flush: () => Promise<void>;
+  /** Detach listeners when closing. Writes nothing: `flush` first. */
   stop: () => void;
 }
 
@@ -996,7 +1001,10 @@ export function createInboxRoutes(deps: InboxRouteDeps): InboxRoutes {
   let settling: ReturnType<typeof setTimeout> | null = null;
   /** When the oldest news still waiting came. */
   let unsettledSince = 0;
+  let stopped = false;
   const settle = (): void => {
+    // A closed board writes nothing on its own.
+    if (stopped) return;
     const now = Date.now();
     if (settling === null) unsettledSince = now;
     else clearTimeout(settling);
@@ -1776,7 +1784,17 @@ export function createInboxRoutes(deps: InboxRouteDeps): InboxRoutes {
       settle();
       wakeAllWaiters();
     },
+    flush: async () => {
+      if (
+        queuedEvents.length === 0 &&
+        dirtyInboxes.size === 0 &&
+        dirtyFollows.size === 0
+      )
+        return;
+      await flushPending();
+    },
     stop: () => {
+      stopped = true;
       stopOnPost();
       stopOnRename();
       if (settling !== null) clearTimeout(settling);
