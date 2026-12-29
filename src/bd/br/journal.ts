@@ -290,8 +290,8 @@ function readConfig(trackerDir: string): Record<string, string> {
 }
 
 export function readJournalConfig(trackerDir: string, key: string): string {
-  const value = readConfig(trackerDir)[key];
-  if (value !== undefined) return value;
+  const cfg = readConfig(trackerDir);
+  if (Object.hasOwn(cfg, key)) return cfg[key]!;
   if (key === "events-journal") {
     return journalRecorded(trackerDir) ? "true" : "false";
   }
