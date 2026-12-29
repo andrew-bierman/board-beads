@@ -42,6 +42,7 @@
     "conformance": "bun run scripts/conformance.ts",
     "verify:platform": "bun run scripts/verify-platform.ts",
     "build": "tsdown",
+    "e2e:node": "bun run build && node scripts/node-e2e.mjs",
     "prepublishOnly": "bun check && bun test && bun run conformance && bun run build",
     "fmt:check": "bun fmt --check"
   },
