@@ -64,6 +64,11 @@ jobs:
       - name: Build
         run: bun run build
 
+      - name: Node.js dist smoke check
+        run: |
+          node dist/bridge/cli.js --help >/dev/null
+          node -e "import('./dist/index.js').then((m) => { if (typeof m.beads !== 'function') throw new Error('missing beads export'); })"
+
       # Conformance is required everywhere — the real beads backend passes the
       # kept groups; schemas' pinned reserved_schema check is the declared exemption.
       # The kit is timing-sensitive on shared runners (bd spawns run seconds each
