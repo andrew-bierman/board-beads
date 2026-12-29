@@ -142,4 +142,21 @@ describe("bd labels to board labels", () => {
       keep: "",
     });
   });
+
+  test("a __proto__ label planted out-of-band reads back as an own key", () => {
+    // Callers can't write __proto__ (guardLabelWrite refuses it), but a
+    // direct bd write can plant one; a plain assignment would set the
+    // prototype and drop the label from every read.
+    const decoded = labels.fromBdLabels(["__proto__=x", "plain"]);
+    expect(
+      Object.prototype.hasOwnProperty.call(decoded, "__proto__"),
+    ).toBeTrue();
+    expect(decoded["__proto__"]).toBe("x");
+    expect(Object.getPrototypeOf(decoded)).toBe(Object.prototype);
+    // A literal { "__proto__": "x" } would set the prototype, not an own
+    // key, so parse the expected shape instead.
+    expect(decoded).toEqual(JSON.parse('{"__proto__":"x","plain":""}'));
+    // A bare __proto__ (no value) reads back too.
+    expect(labels.fromBdLabels(["__proto__"])["__proto__"]).toBe("");
+  });
 });
