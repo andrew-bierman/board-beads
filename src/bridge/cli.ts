@@ -166,12 +166,17 @@ async function sync(argv: string[]): Promise<void> {
 
 const [command, ...rest] = process.argv.slice(2);
 if (command === "sync") {
-  sync(rest).catch((error: unknown) => {
-    process.stderr.write(
-      `board-beads sync: ${error instanceof Error ? error.message : String(error)}\n`,
-    );
-    process.exit(1);
-  });
+  sync(rest).then(
+    // Exit explicitly once the backend is closed: an open HTTP socket or a
+    // board's timer must not keep a finished sync alive.
+    () => process.exit(process.exitCode ?? 0),
+    (error: unknown) => {
+      process.stderr.write(
+        `board-beads sync: ${error instanceof Error ? error.message : String(error)}\n`,
+      );
+      process.exit(1);
+    },
+  );
 } else if (command === "--help" || command === "-h" || command === undefined) {
   process.stdout.write(USAGE);
 } else {
