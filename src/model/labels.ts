@@ -71,7 +71,17 @@ export function createLabels(options?: { namespace?: string }): LabelsApi {
       const name = eq === -1 ? bdLabel : bdLabel.slice(0, eq);
       const value = eq === -1 ? "" : bdLabel.slice(eq + 1);
       if (isOwnLabel(name)) continue;
-      if (name.length > 0) labels[name] = value;
+      if (name.length > 0) {
+        // Own-property write: a plain assignment to `__proto__` sets the
+        // prototype instead of an own key, so the label would vanish from
+        // every read (and a non-object value is silently ignored).
+        Object.defineProperty(labels, name, {
+          value,
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        });
+      }
     }
     return labels;
   };
