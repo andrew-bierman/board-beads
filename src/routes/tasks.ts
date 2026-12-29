@@ -246,6 +246,11 @@ export interface TaskRoutesDeps {
   onTaskNews?: (event: TaskNewsEvent) => void;
   /** Turns a new task's attachment IDs into the files its root carries. */
   attachments?: AttachmentResolver;
+  /**
+   * Handed the routes' teardown once, as they are built: it ends the lease
+   * timers, the heartbeats, and the waiting claims. For the backend's close.
+   */
+  registerStop?: (stop: () => void) => void;
 }
 
 /** The wake surface a waiting claim scan uses. */
@@ -499,6 +504,9 @@ export function createTaskRoutes(
   const taskKey = `${ns}.task`;
   const batchKeyOf = (id: string): string => `${ns}.batch.${id}`;
 
+  /** Set once the backend closes: nothing here writes on its own after that. */
+  let stopped = false;
+
   /** Board-side expiry timers, one per live claim. */
   const timers: LeaseTimers = createLeaseTimers((id, epoch) => {
     void expireByTimer(id, epoch).catch(() => undefined);
@@ -538,6 +546,7 @@ export function createTaskRoutes(
     untilMs: number,
   ): void {
     stopKeepAlive(id, epoch);
+    if (stopped) return;
     const alive: KeepAlive = { slug, untilMs, ttlMs, timer: undefined };
     keepAlives.set(keepAliveKey(id, epoch), alive);
     const beat = (): void => {
@@ -559,6 +568,17 @@ export function createTaskRoutes(
     alive.timer = setTimeout(beat, Math.max(250, alive.ttlMs / 3));
     alive.timer.unref?.();
   }
+
+  // Claims stay as the tracker has them: the next claim expires a lapsed one.
+  deps.registerStop?.(() => {
+    stopped = true;
+    timers.stop();
+    for (const alive of keepAlives.values()) {
+      if (alive.timer !== undefined) clearTimeout(alive.timer);
+    }
+    // A heartbeat in flight finds itself gone from here, and doesn't re-arm.
+    keepAlives.clear();
+  });
 
   /** The bd lease TTL this backend measures, probed at first use. */
   let measuredTtlMs: number | null = null;
@@ -1016,8 +1036,11 @@ export function createTaskRoutes(
   /** The timer's arm: flip a claim that is still lapsed at its end. */
   async function expireByTimer(id: string, epoch: number): Promise<void> {
     await store.gate.run(`issue:${id}`, async () => {
+      // A write in flight at the close can still arm a timer after it.
+      if (stopped) return;
       const entry = await taskEntryById(id);
-      if (entry === null) return;
+      // The close may have come during the read.
+      if (entry === null || stopped) return;
       const claim = entry.meta.claim;
       if (
         entry.task.state !== "claimed" ||
@@ -2770,6 +2793,8 @@ export function createTaskRoutes(
             : Promise.resolve(false);
         await Promise.race([woken, safety]);
         clearTimeout(safetyTimer);
+        // A stopped poller answers every wait at once: this would spin.
+        if (stopped) return { task: null };
       }
     },
 
