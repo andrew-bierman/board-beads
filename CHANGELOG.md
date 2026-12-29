@@ -23,6 +23,7 @@ is checked when the backend binds).
 ### Fixed
 
 - **Event feed `from`**: `message.edited`, `message.deleted`, and reaction events named the key the message came from, not the key the change came from. A person's edit of a synced message read as the sync's, and a sync's edit of a native message read as the board's. They now name who wrote the change (#26).
+- **`beads().close()`**: writes the inbox news it still holds before it resolves; a restart, or a short `board-beads sync --once`, used to lose mentions and assignments from the last 10 to 30 seconds. It also stops the lease timers, heartbeats, and waiting task claims, so a closed backend no longer starts writes of its own on a tracker the next process owns.
 
 ## 0.3.1 — 2026-12-08
 
