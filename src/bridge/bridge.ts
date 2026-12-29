@@ -85,6 +85,7 @@ export interface Bridge {
 }
 
 const PLATFORM = "board";
+const SYNC_CACHE_MAX = 4_096;
 
 type Delivery = "delivered" | "duplicate" | "superseded";
 
@@ -99,6 +100,38 @@ interface Lane {
   /** The channel on the sending board. */
   channel: string;
   cursorKey: string;
+}
+
+interface BoundedLru<V> {
+  get(key: string): V | undefined;
+  set(key: string, value: V): void;
+  delete(key: string): void;
+}
+
+function createBoundedLru<V>(maxSize = SYNC_CACHE_MAX): BoundedLru<V> {
+  const map = new Map<string, V>();
+  return {
+    get(key) {
+      const val = map.get(key);
+      if (val !== undefined) {
+        map.delete(key);
+        map.set(key, val);
+      }
+      return val;
+    },
+    set(key, value) {
+      if (map.has(key)) {
+        map.delete(key);
+      } else if (map.size >= maxSize) {
+        const oldest = map.keys().next().value;
+        if (oldest !== undefined) map.delete(oldest);
+      }
+      map.set(key, value);
+    },
+    delete(key) {
+      map.delete(key);
+    },
+  };
 }
 
 /** A problem with one event that retrying can't fix. */
@@ -150,6 +183,14 @@ export function bridge(options: BridgeOptions): Bridge {
   const local: Side = { name: "local", board: options.local };
   const remote: Side = { name: "remote", board: options.remote };
 
+  // Bounded session caches for immutable cross-board thread roots, message
+  // counterparts, and already-attached thread receipt targets.
+  const threadRoots = createBoundedLru<string>();
+  const counterparts = createBoundedLru<{ message: string; thread: string }>();
+  const receiptedThreads = createBoundedLru<true>();
+  const laneCursors = new Map<string, string>();
+  const persistedCursors = new Map<string, string>();
+
   const pairs: { local: string; remote: string }[] = Array.isArray(
     options.channels,
   )
@@ -163,17 +204,13 @@ export function bridge(options: BridgeOptions): Bridge {
   if (pairs.length === 0) throw new Error("bridge: no channels to sync");
   // A path named twice on one side would share a cursor and a peer between
   // two pairs: events would be carried to the wrong channel, or twice.
-  for (const side of ["local", "remote"] as const) {
-    const seen = new Set<string>();
-    for (const pair of pairs) {
-      const path = pair[side];
-      if (seen.has(path)) {
-        throw new Error(
-          `bridge: the ${side} channel "${path}" is mapped more than once`,
-        );
-      }
-      seen.add(path);
-    }
+  localPeerMapCheck(pairs);
+
+  const localToRemote = new Map<string, string>();
+  const remoteToLocal = new Map<string, string>();
+  for (const pair of pairs) {
+    localToRemote.set(pair.local, pair.remote);
+    remoteToLocal.set(pair.remote, pair.local);
   }
 
   const lanes: Lane[] = pairs.flatMap((pair) => [
@@ -191,12 +228,9 @@ export function bridge(options: BridgeOptions): Bridge {
     },
   ]);
 
-  const peerChannel = (from: Side, channel: string): string | null => {
-    const pair = pairs.find((one) => one[from.name] === channel);
-    return pair === undefined
-      ? null
-      : pair[from.name === "local" ? "remote" : "local"];
-  };
+  const peerChannel = (from: Side, channel: string): string | null =>
+    (from.name === "local" ? localToRemote : remoteToLocal).get(channel) ??
+    null;
 
   // ---- ids ----------------------------------------------------------------
 
@@ -240,13 +274,39 @@ export function bridge(options: BridgeOptions): Bridge {
     to: Side,
     message: MessageView,
   ): Promise<{ message: string; thread: string } | null> {
+    const cacheKey = `${from.name}:${message.id}`;
+    const cached = counterparts.get(cacheKey);
+    if (cached !== undefined) return cached;
     const found = await to.board.syncFind({
       thread: threadId(from, message.re ?? message.id),
       message: message.id,
     });
-    return found.message === null || found.thread === null
-      ? null
-      : { message: found.message, thread: found.thread };
+    if (found.message === null || found.thread === null) return null;
+    const resolved = { message: found.message, thread: found.thread };
+    counterparts.set(cacheKey, resolved);
+    return resolved;
+  }
+
+  async function resolveCopyRoot(
+    to: Side,
+    from: Side,
+    root: string,
+    knownBoardThread?: string,
+  ): Promise<string | null> {
+    const rootCacheKey = `${from.name}:${root}`;
+    const cachedRoot = threadRoots.get(rootCacheKey);
+    if (cachedRoot !== undefined) return cachedRoot;
+
+    let boardThread = knownBoardThread ?? null;
+    if (boardThread === null) {
+      const found = await to.board.syncFind({ thread: threadId(from, root) });
+      boardThread = found.thread;
+    }
+    if (boardThread === null) return null;
+
+    const copyRoot = (await to.board.syncThread(boardThread)).root;
+    threadRoots.set(rootCacheKey, copyRoot);
+    return copyRoot;
   }
 
   // ---- registration -------------------------------------------------------
@@ -307,32 +367,40 @@ export function bridge(options: BridgeOptions): Bridge {
 
   // ---- one event ----------------------------------------------------------
 
-  /** Files a message carries, copied to the other board; what can't go becomes a note. */
+  /** Files a message carries, copied in parallel; what can't go becomes a note. */
   async function carryFiles(
     from: Side,
     to: Side,
     message: MessageView,
   ): Promise<{ ids: string[]; notes: string[] }> {
+    const slice = message.attachments.slice(0, ATTACHMENTS_PER_MESSAGE_MAX);
+    const results =
+      slice.length === 0
+        ? []
+        : await Promise.all(
+            slice.map(async (file): Promise<{ id?: string; note?: string }> => {
+              try {
+                const response = await from.board.download(file.id);
+                const data = new Uint8Array(await response.arrayBuffer());
+                const stored = await to.board.upload({
+                  data,
+                  name: file.name,
+                  type: file.type,
+                });
+                return { id: stored.id };
+              } catch (error) {
+                // A board that's briefly away gets the whole message again, file and all.
+                if (!permanent(error)) throw error;
+                return { note: `[file: ${file.name}]` };
+              }
+            }),
+          );
+
     const ids: string[] = [];
     const notes: string[] = [];
-    for (const file of message.attachments.slice(
-      0,
-      ATTACHMENTS_PER_MESSAGE_MAX,
-    )) {
-      try {
-        const response = await from.board.download(file.id);
-        const data = new Uint8Array(await response.arrayBuffer());
-        const stored = await to.board.upload({
-          data,
-          name: file.name,
-          type: file.type,
-        });
-        ids.push(stored.id);
-      } catch (error) {
-        // A board that's briefly away gets the whole message again, file and all.
-        if (!permanent(error)) throw error;
-        notes.push(`[file: ${file.name}]`);
-      }
+    for (const res of results) {
+      if (res.id !== undefined) ids.push(res.id);
+      if (res.note !== undefined) notes.push(res.note);
     }
     for (const file of message.attachments.slice(ATTACHMENTS_PER_MESSAGE_MAX)) {
       notes.push(`[file: ${file.name}]`);
@@ -347,17 +415,27 @@ export function bridge(options: BridgeOptions): Bridge {
     message: MessageView,
     copy: string,
     copyRoot: string,
+    isFreshImport = false,
   ): Promise<void> {
+    const root = message.re ?? message.id;
     const target = threadId(to, copyRoot);
-    await from.board.syncReceipt({
-      kind: "thread",
-      message: message.id,
-      target,
-      targetKind: "thread",
-      cause: "request",
-    });
-    const copies = await from.board.syncCopies([message.id]);
-    if (copies[message.id]?.[target] === undefined) {
+    const threadTargetKey = `${from.name}:${root}|${target}`;
+    if (!receiptedThreads.get(threadTargetKey)) {
+      await from.board.syncReceipt({
+        kind: "thread",
+        message: message.id,
+        target,
+        targetKind: "thread",
+        cause: "request",
+      });
+      receiptedThreads.set(threadTargetKey, true);
+    }
+    let needMessageReceipt = isFreshImport;
+    if (!needMessageReceipt) {
+      const copies = await from.board.syncCopies([message.id]);
+      needMessageReceipt = copies[message.id]?.[target] === undefined;
+    }
+    if (needMessageReceipt) {
       await from.board.syncReceipt({
         kind: "message",
         message: message.id,
@@ -365,6 +443,16 @@ export function bridge(options: BridgeOptions): Bridge {
         external: { thread: target, message: copy },
       });
     }
+    threadRoots.set(`${from.name}:${root}`, copyRoot);
+    threadRoots.set(`${to.name}:${copyRoot}`, root);
+    counterparts.set(`${from.name}:${message.id}`, {
+      message: copy,
+      thread: copyRoot,
+    });
+    counterparts.set(`${to.name}:${copy}`, {
+      message: message.id,
+      thread: root,
+    });
   }
 
   async function deliverPost(
@@ -377,8 +465,9 @@ export function bridge(options: BridgeOptions): Bridge {
 
     const known = await counterpart(from, to, message);
     if (known !== null) {
-      const copyRoot = (await to.board.syncThread(known.thread)).root;
-      await receipt(from, to, message, known.message, copyRoot);
+      const copyRoot =
+        (await resolveCopyRoot(to, from, root, known.thread)) ?? known.thread;
+      await receipt(from, to, message, known.message, copyRoot, false);
       return "duplicate";
     }
 
@@ -389,20 +478,20 @@ export function bridge(options: BridgeOptions): Bridge {
 
     let re: string | undefined;
     if (message.re !== null) {
-      let found = await to.board.syncFind({ thread });
-      if (found.thread === null) {
+      let resolvedRoot = await resolveCopyRoot(to, from, root);
+      if (resolvedRoot === null) {
         // A reply whose root never crossed (the bridge began after it): carry the root first.
         const rootMessage = await readMessage(from.board, message.re);
         if (rootMessage === null || rootMessage.deleted) {
           throw new Unbridgeable(`the thread's root ${message.re} is gone`);
         }
         await deliverPost(from, to, rootMessage);
-        found = await to.board.syncFind({ thread });
-        if (found.thread === null) {
+        resolvedRoot = await resolveCopyRoot(to, from, root);
+        if (resolvedRoot === null) {
           throw new Unbridgeable(`the thread's root ${message.re} didn't land`);
         }
       }
-      re = (await to.board.syncThread(found.thread)).root;
+      re = resolvedRoot;
     }
 
     const { ids, notes } = await carryFiles(from, to, message);
@@ -435,7 +524,12 @@ export function bridge(options: BridgeOptions): Bridge {
       );
     }
     const copyRoot = re ?? imported.message;
-    await receipt(from, to, message, imported.message, copyRoot);
+    threadRoots.set(`${from.name}:${root}`, copyRoot);
+    counterparts.set(`${from.name}:${message.id}`, {
+      message: imported.message,
+      thread: copyRoot,
+    });
+    await receipt(from, to, message, imported.message, copyRoot, true);
     return "delivered";
   }
 
@@ -491,11 +585,17 @@ export function bridge(options: BridgeOptions): Bridge {
     const twin = await counterpart(from, to, message);
     if (twin === null) return null;
     const current = await readMessage(to.board, twin.message);
-    if (current === null || current.deleted) return "duplicate";
+    if (current === null || current.deleted) {
+      counterparts.delete(`${from.name}:${message.id}`);
+      counterparts.delete(`${to.name}:${twin.message}`);
+      return "duplicate";
+    }
     await to.board.syncImport({
       op: "delete",
       ...carried(from, message, actor),
     });
+    counterparts.delete(`${from.name}:${message.id}`);
+    counterparts.delete(`${to.name}:${twin.message}`);
     return "delivered";
   }
 
@@ -576,15 +676,37 @@ export function bridge(options: BridgeOptions): Bridge {
     return next;
   };
 
+  async function persistCursor(
+    cursorKey: string,
+    cursor: string,
+  ): Promise<void> {
+    if (persistedCursors.get(cursorKey) === cursor) {
+      laneCursors.set(cursorKey, cursor);
+      return;
+    }
+    await state.set(cursorKey, cursor);
+    persistedCursors.set(cursorKey, cursor);
+    laneCursors.set(cursorKey, cursor);
+  }
+
   async function startOf(lane: Lane): Promise<string> {
+    const cached = laneCursors.get(lane.cursorKey);
+    if (cached !== undefined) return cached;
     const saved = await state.get(lane.cursorKey);
-    if (saved !== null) return saved;
-    if (since === "start") return "0";
+    if (saved !== null) {
+      persistedCursors.set(lane.cursorKey, saved);
+      laneCursors.set(lane.cursorKey, saved);
+      return saved;
+    }
+    if (since === "start") {
+      laneCursors.set(lane.cursorKey, "0");
+      return "0";
+    }
     const now = (await lane.from.board.poll({ channel: lane.channel, wait: 0 }))
       .cursor;
     // Kept at once: if the read after it fails, the retry must start from this
     // moment, not from a later "now" that skips what was written in between.
-    await state.set(lane.cursorKey, now);
+    await persistCursor(lane.cursorKey, now);
     return now;
   }
 
@@ -625,35 +747,45 @@ export function bridge(options: BridgeOptions): Bridge {
   ): Promise<number> {
     const after = await startOf(lane);
     const page = await readFeed(lane, after, wait, signal);
-    for (const event of page.events) {
-      await inTurn(async () => {
-        try {
-          const done = await carry(lane, event);
-          if (done === "echo") tally.echoes += 1;
-          else if (done === "delivered") tally.delivered += 1;
-          else if (done === "duplicate") tally.duplicates += 1;
-          else if (done === "superseded") tally.superseded += 1;
-          if (done === "delivered") {
+    let lastCompletedCursor: string | null = null;
+    try {
+      for (const event of page.events) {
+        await inTurn(async () => {
+          try {
+            const done = await carry(lane, event);
+            if (done === "echo") tally.echoes += 1;
+            else if (done === "delivered") tally.delivered += 1;
+            else if (done === "duplicate") tally.duplicates += 1;
+            else if (done === "superseded") tally.superseded += 1;
+            if (done === "delivered") {
+              say(
+                `${lane.from.name}>${lane.to.name} ${lane.channel} ${event.type} ${event.message?.id ?? ""}`.trim(),
+              );
+            }
+          } catch (error) {
+            if (!permanent(error)) throw error;
+            tally.failures.push({
+              channel: lane.channel,
+              event: event.cursor,
+              type: event.type,
+              error: describe(error),
+            });
             say(
-              `${lane.from.name}>${lane.to.name} ${lane.channel} ${event.type} ${event.message?.id ?? ""}`.trim(),
+              `${lane.from.name}>${lane.to.name} ${lane.channel} ${event.type} skipped: ${describe(error)}`,
             );
           }
-        } catch (error) {
-          if (!permanent(error)) throw error;
-          tally.failures.push({
-            channel: lane.channel,
-            event: event.cursor,
-            type: event.type,
-            error: describe(error),
-          });
-          say(
-            `${lane.from.name}>${lane.to.name} ${lane.channel} ${event.type} skipped: ${describe(error)}`,
-          );
-        }
-      });
-      await state.set(lane.cursorKey, event.cursor);
+        });
+        lastCompletedCursor = event.cursor;
+      }
+    } catch (error) {
+      if (lastCompletedCursor !== null) {
+        await persistCursor(lane.cursorKey, lastCompletedCursor).catch(
+          () => undefined,
+        );
+      }
+      throw error;
     }
-    await state.set(lane.cursorKey, page.cursor);
+    await persistCursor(lane.cursorKey, page.cursor);
     return page.events.length;
   }
 
@@ -710,4 +842,21 @@ export function bridge(options: BridgeOptions): Bridge {
   }
 
   return { ready, once, run };
+}
+
+function localPeerMapCheck(
+  pairs: readonly { local: string; remote: string }[],
+) {
+  for (const side of ["local", "remote"] as const) {
+    const seen = new Set<string>();
+    for (const pair of pairs) {
+      const path = pair[side];
+      if (seen.has(path)) {
+        throw new Error(
+          `bridge: the ${side} channel "${path}" is mapped more than once`,
+        );
+      }
+      seen.add(path);
+    }
+  }
 }
