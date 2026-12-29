@@ -15,7 +15,9 @@
  * with git) are not in it.
  */
 import {
+  accessSync,
   closeSync,
+  constants,
   existsSync,
   mkdirSync,
   openSync,
@@ -369,6 +371,9 @@ export function tailJournal(
     } finally {
       closeSync(fd);
     }
+  } else {
+    // Still verify readability when size/ino are unchanged so chmod 0000 fails.
+    accessSync(file, constants.R_OK);
   }
   if (fullReadAnswer !== null) return fullReadAnswer;
   const first = cache.lines[0];

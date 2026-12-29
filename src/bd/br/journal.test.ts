@@ -1,5 +1,11 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { appendFileSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+  appendFileSync,
+  chmodSync,
+  mkdtempSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -124,5 +130,24 @@ describe("br events journal", () => {
     ]);
     expect(wakes).toBe(1);
     expect(tailJournal(dir, 3, cache).map((l) => l.seq)).toEqual([4, 5]);
+  });
+
+  test("throws when journal becomes unreadable even if size is unchanged", async () => {
+    if (typeof process.geteuid === "function" && process.geteuid() === 0)
+      return;
+    const dir = makeDir();
+    const cache = createJournalCache();
+    await appendJournal(dir, [
+      { op: "create", issue_id: "br-1", actor: "a1", issue: null },
+    ]);
+    expect(tailJournal(dir, 0, cache).map((l) => l.seq)).toEqual([1]);
+
+    const file = join(journalDir(dir), "events.jsonl");
+    chmodSync(file, 0o000);
+    try {
+      expect(() => tailJournal(dir, 1, cache)).toThrow();
+    } finally {
+      chmodSync(file, 0o600);
+    }
   });
 });
