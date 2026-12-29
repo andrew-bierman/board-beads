@@ -342,11 +342,16 @@ async function main() {
   await step("read the thread back over HTTP", async () => {
     const page = await call(200, "GET", `/messages?channel=${CHANNEL}`);
     assert.deepEqual(idsOf(page.messages), [root.id, reply.id]);
-    const { message } = await call(200, "GET", `/messages/${reply.id}`);
-    assert.equal(message.text, REPLY_TEXT);
-    assert.equal(message.revision, 2);
-    assert.deepEqual(Object.keys(message.reactions), ["eyes"]);
-    assert.equal(message.reactions.eyes.length, 1);
+    // Any message's ID answers its thread: the root, then its replies.
+    const thread = await call(200, "GET", `/messages/${reply.id}`);
+    assert.equal(thread.message.id, root.id);
+    assert.equal(thread.message.text, ROOT_TEXT);
+    assert.deepEqual(idsOf(thread.replies), [reply.id]);
+    const [edited] = thread.replies;
+    assert.equal(edited.text, REPLY_TEXT);
+    assert.equal(edited.revision, 2);
+    assert.deepEqual(Object.keys(edited.reactions), ["eyes"]);
+    assert.equal(edited.reactions.eyes.length, 1);
     const { threads } = await call(200, "GET", `/threads?channel=${CHANNEL}`);
     assert.equal(threads[0].replies, 1);
     assert.equal(threads[0].last.id, reply.id);
@@ -377,23 +382,30 @@ async function main() {
   await step("close the server", () => closeServer(server));
 }
 
+/**
+ * Nothing should be left to hold the process open from here on. The timer is
+ * unref'd: it fires only if something else does.
+ */
+function watchTheDrain() {
+  setTimeout(() => {
+    const held = process.getActiveResourcesInfo().join(", ");
+    const seconds = DRAIN_LIMIT_MS / 1000;
+    abandon(`still running ${seconds}s after close, held by ${held}`);
+  }, DRAIN_LIMIT_MS).unref();
+}
+
 try {
   await main();
   console.log(`done  every step held: Node ${process.version}, ${ENGINE}`);
+  watchTheDrain();
 } catch (error) {
   console.error(`FAIL  ${running ?? "run"}: ${error.stack ?? error}`);
   running = null;
   process.exitCode = 1;
+  // Armed before the close below, which a failed run may never see settle.
+  watchTheDrain();
   // Let go of what the story left open, so a failed run ends promptly too.
   await backend?.close().catch(() => undefined);
   server?.close();
   server?.closeAllConnections();
 }
-
-// Nothing should be left to hold the process open. The timer is unref'd: it
-// fires only if something else does.
-setTimeout(() => {
-  const held = process.getActiveResourcesInfo().join(", ");
-  const seconds = DRAIN_LIMIT_MS / 1000;
-  abandon(`still running ${seconds}s after close, held by ${held}`);
-}, DRAIN_LIMIT_MS).unref();
