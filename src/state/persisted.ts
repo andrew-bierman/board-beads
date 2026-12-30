@@ -162,6 +162,7 @@ function decodeStateDocument(
   kind: StateKind,
   issueId: string,
   metadata: unknown,
+  measureBytes: boolean,
 ): StateDocument | null | "corrupt" {
   if (
     metadata === null ||
@@ -184,9 +185,10 @@ function decodeStateDocument(
   }
   const decoded = emptyRows();
   const unreadable = Object.create(null) as Record<string, unknown>;
-  for (const [key, entry] of Object.entries(
-    records as Record<string, unknown>,
-  )) {
+  const rawRecords = records as Record<string, unknown>;
+  for (const key in rawRecords) {
+    if (!Object.hasOwn(rawRecords, key)) continue;
+    const entry = rawRecords[key];
     if (
       entry === null ||
       typeof entry !== "object" ||
@@ -203,7 +205,9 @@ function decodeStateDocument(
     issueId,
     records: decoded,
     unreadable,
-    bytes: Buffer.byteLength(JSON.stringify(metadata), "utf8"),
+    bytes: measureBytes
+      ? Buffer.byteLength(JSON.stringify(metadata), "utf8")
+      : 0,
   };
 }
 
@@ -212,6 +216,7 @@ async function loadStateDocuments(
   store: BoardStore,
   ns: string,
   kind: StateKind,
+  measureBytes = false,
 ): Promise<StateDocuments> {
   const found = await store.rows(["list", "--label", stateLabel(ns, kind)]);
   const loaded: StateDocuments = {
@@ -225,6 +230,7 @@ async function loadStateDocuments(
       kind,
       row.issue.id,
       row.issue.metadata,
+      measureBytes,
     );
     if (decoded === null) continue;
     if (decoded === "corrupt") {
@@ -232,8 +238,11 @@ async function loadStateDocuments(
       continue;
     }
     loaded.documents.push(decoded);
-    for (const [key, entry] of Object.entries(decoded.records)) {
-      if (!(key in loaded.records)) setRow(loaded.records, key, entry);
+    for (const key in decoded.records) {
+      if (!Object.hasOwn(decoded.records, key)) continue;
+      if (!(key in loaded.records)) {
+        setRow(loaded.records, key, decoded.records[key]!);
+      }
     }
   }
   return loaded;
@@ -334,8 +343,10 @@ interface DocumentPlan {
   /** Null for a document this write creates. */
   document: StateDocument | null;
   rows: Record<string, unknown>;
+  rowCount: number;
   changed: boolean;
   gained: boolean;
+  /** Lazily measured serialized size of `rows` (-1 until needed). */
   bytes: number;
 }
 
@@ -353,20 +364,27 @@ async function mutateStateDocument(
   mutate: (records: StateRows, loaded: StateDocuments) => StateRows,
 ): Promise<void> {
   await store.gate.run(`state:${kind}`, async () => {
-    const loaded = await loadStateDocuments(store, ns, kind);
+    const loaded = await loadStateDocuments(store, ns, kind, true);
     const next = trimQueue(kind, mutate(loaded.records, loaded));
     const homeless: string[] = [];
     const placed = new Set<string>();
     const plans = loaded.documents.map((document): DocumentPlan => {
       const rows = Object.create(null) as Record<string, unknown>;
+      let rowCount = 0;
       let changed = false;
-      for (const [key, entry] of Object.entries(document.unreadable)) {
+      for (const key in document.unreadable) {
+        if (!Object.hasOwn(document.unreadable, key)) continue;
         // A record written over an unreadable one replaces it.
         if (Object.hasOwn(next, key)) changed = true;
-        else setRow(rows, key, entry);
+        else {
+          setRow(rows, key, document.unreadable[key]);
+          rowCount += 1;
+        }
       }
       const rewritten: string[] = [];
-      for (const [key, before] of Object.entries(document.records)) {
+      for (const key in document.records) {
+        if (!Object.hasOwn(document.records, key)) continue;
+        const before = document.records[key];
         const after = Object.hasOwn(next, key) ? next[key] : undefined;
         if (after === undefined || placed.has(key)) {
           changed = true;
@@ -374,37 +392,65 @@ async function mutateStateDocument(
         }
         placed.add(key);
         setRow(rows, key, after);
+        rowCount += 1;
         if (after !== before) {
           changed = true;
           rewritten.push(key);
         }
       }
-      const sizeOf = (): number => Buffer.byteLength(JSON.stringify(rows));
+      let measuredBytes = -1;
+      const sizeOf = (): number => {
+        measuredBytes = Buffer.byteLength(JSON.stringify(rows));
+        return measuredBytes;
+      };
       // A record its document no longer has room for moves to another.
-      if (rewritten.length > 0 && Object.keys(rows).length > 1) {
+      if (rewritten.length > 0 && rowCount > 1) {
         while (rewritten.length > 0 && sizeOf() > STATE_BYTES_MAX - 200) {
           const key = rewritten.pop() ?? "";
           delete rows[key];
+          rowCount -= 1;
           homeless.push(key);
         }
+        // Re-measure after final eviction if loop evicted entries.
+        measuredBytes = -1;
       }
-      return { document, rows, changed, gained: false, bytes: sizeOf() };
+      return {
+        document,
+        rows,
+        rowCount,
+        changed,
+        gained: false,
+        bytes: measuredBytes,
+      };
     });
-    for (const key of Object.keys(next)) {
-      if (!placed.has(key)) homeless.push(key);
+    for (const key in next) {
+      if (Object.hasOwn(next, key) && !placed.has(key)) homeless.push(key);
     }
+    const ensureBytes = (plan: DocumentPlan): number => {
+      if (plan.bytes < 0) {
+        plan.bytes = Buffer.byteLength(JSON.stringify(plan.rows));
+      }
+      return plan.bytes;
+    };
     for (const key of homeless) {
       const row = next[key];
       const bytes = Buffer.byteLength(JSON.stringify({ [key]: row }));
-      let plan = plans.find(
-        (one) =>
-          Object.keys(one.rows).length === 0 ||
-          one.bytes + bytes <= STATE_BYTES_FILL,
-      );
+      let plan: DocumentPlan | undefined;
+      for (let i = 0; i < plans.length; i += 1) {
+        const candidate = plans[i]!;
+        if (
+          candidate.rowCount === 0 ||
+          ensureBytes(candidate) + bytes <= STATE_BYTES_FILL
+        ) {
+          plan = candidate;
+          break;
+        }
+      }
       if (plan === undefined) {
         plan = {
           document: null,
           rows: Object.create(null) as Record<string, unknown>,
+          rowCount: 0,
           changed: true,
           gained: true,
           bytes: 0,
@@ -412,9 +458,10 @@ async function mutateStateDocument(
         plans.push(plan);
       }
       setRow(plan.rows, key, row);
+      plan.rowCount += 1;
       plan.changed = true;
       plan.gained = true;
-      plan.bytes += bytes;
+      plan.bytes = (plan.bytes < 0 ? 0 : plan.bytes) + bytes;
     }
     const writes = plans
       .filter((plan) => plan.changed)
