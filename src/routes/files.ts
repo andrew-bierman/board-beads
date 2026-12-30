@@ -60,6 +60,11 @@ export const DIRECT_UPLOAD_BYTES_MAX: number = 100 * 1024 * 1024;
 const DIRECT_UPLOAD_TTL_MS = 30 * 60 * 1000;
 /** How many files one message carries. */
 export const ATTACHMENTS_PER_MESSAGE_MAX: number = 10;
+/** Bounded in-memory cache of immutable UploadRecords. */
+const UPLOAD_RECORD_CACHE_MAX = 2_048;
+
+const TEXT_ENCODER = new TextEncoder();
+const TEXT_DECODER = new TextDecoder();
 
 /**
  * Where a board's files' bytes live, in the shape Board's own blob stores
@@ -103,24 +108,41 @@ export function fsBlobStore(dir: string): BlobStore {
     }
     return join(dir, ...parts);
   };
-  let ignored = false;
-  const ignoreSelf = async (): Promise<void> => {
-    if (ignored) return;
-    await mkdir(dir, { recursive: true });
-    await writeFile(
-      join(dir, ".gitignore"),
-      "# board-beads attachments: bytes stay out of git\n*\n",
-      { flag: "w" },
-    );
-    ignored = true;
+  let ignorePromise: Promise<void> | null = null;
+  const createdDirs = new Set<string>();
+
+  const ignoreSelf = (): Promise<void> => {
+    if (ignorePromise !== null) return ignorePromise;
+    ignorePromise = (async () => {
+      await mkdir(dir, { recursive: true });
+      await writeFile(
+        join(dir, ".gitignore"),
+        "# board-beads attachments: bytes stay out of git\n*\n",
+        { flag: "w" },
+      );
+      createdDirs.add(dir);
+    })().catch((err: unknown) => {
+      ignorePromise = null;
+      throw err;
+    });
+    return ignorePromise;
   };
+
+  const ensureParentDir = async (parent: string): Promise<void> => {
+    if (createdDirs.has(parent)) return;
+    await mkdir(parent, { recursive: true });
+    createdDirs.add(parent);
+  };
+
   return {
     async put(key, data, contentType) {
       await ignoreSelf();
       const path = pathOf(key);
-      await mkdir(dirname(path), { recursive: true });
-      await writeFile(path, data);
-      await writeFile(`${path}.type`, contentType);
+      await ensureParentDir(dirname(path));
+      await Promise.all([
+        writeFile(path, data),
+        writeFile(`${path}.type`, contentType),
+      ]);
     },
     async get(key) {
       const path = pathOf(key);
@@ -255,7 +277,7 @@ const notFound = (id: string): HttpError =>
   new HttpError(404, "attachment_not_found", `no attachment: ${id}`);
 
 const encode = (value: unknown): Uint8Array =>
-  new TextEncoder().encode(JSON.stringify(value));
+  TEXT_ENCODER.encode(JSON.stringify(value));
 
 /** Turns a write's attachment IDs into the files it carries, held to the caller's reach. */
 export interface AttachmentResolver {
@@ -294,62 +316,117 @@ export function createFileRoutes(deps: FileRouteDeps): FileRoutes {
   const { store, blob } = deps;
   const ns = store.codec.namespace;
 
+  // UploadRecords are write-once immutable facts keyed by random 128-bit IDs.
+  const recordCache = new Map<string, UploadRecord>();
+  const cacheRecord = (id: string, record: UploadRecord): void => {
+    if (recordCache.has(id)) {
+      recordCache.delete(id);
+    } else if (recordCache.size >= UPLOAD_RECORD_CACHE_MAX) {
+      const oldest = recordCache.keys().next().value;
+      if (oldest !== undefined) recordCache.delete(oldest);
+    }
+    recordCache.set(id, record);
+  };
+
   const readRecord = async (id: string): Promise<UploadRecord | null> => {
     if (!ATTACHMENT_ID.test(id)) return null;
+    const cached = recordCache.get(id);
+    if (cached !== undefined) {
+      recordCache.delete(id);
+      recordCache.set(id, cached);
+      return cached;
+    }
     const found = await blob.get(metaKey(id));
     if (found === null) return null;
     try {
-      return decodeRecord(
-        JSON.parse(new TextDecoder().decode(await bytesOf(found.data))),
+      const decoded = decodeRecord(
+        JSON.parse(TEXT_DECODER.decode(await bytesOf(found.data))),
       );
+      if (decoded !== null) cacheRecord(id, decoded);
+      return decoded;
     } catch {
       return null;
     }
   };
 
-  /** Whether a live message carrying `id` sits in a channel `who` reads. */
-  const carriedWhereReadable = async (
-    who: RouteCaller,
-    id: string,
-  ): Promise<boolean> => {
-    // A file is carried as one of a message's own, or as the copy a sync
-    // import made for one of its links.
-    for (const key of [`${ns}.attachments`, `${ns}.links`]) {
-      const rows = await store.rows([
+  /**
+   * Scans live messages carrying attachments or copied link files in parallel,
+   * indexing `attachmentId -> channels` so multi-attachment resolution checks
+   * readability without spawning 2*N sequential bd queries.
+   */
+  const loadCarriedChannelIndex = async (): Promise<
+    Map<string, Set<string>>
+  > => {
+    const [attRows, linkRows] = await Promise.all([
+      store.rows([
         "list",
         "--all",
         "--limit",
         "0",
         "--has-metadata-key",
-        key,
-      ]);
-      for (const row of rows) {
-        const decoded = store.codec.decode(row.issue.metadata);
-        if (!decoded.ok || decoded.value.role !== "message") continue;
-        const meta = decoded.value;
-        if (meta.deleted) continue;
-        const carried =
-          (meta.attachments ?? []).some((file) => file.id === id) ||
-          (meta.links ?? []).some((link) =>
-            (link.snapshot?.files ?? []).some(
-              (file) => file.attachment?.id === id,
-            ),
-          );
-        if (carried && who.access.readable(meta.channel)) return true;
+        `${ns}.attachments`,
+      ]),
+      store.rows([
+        "list",
+        "--all",
+        "--limit",
+        "0",
+        "--has-metadata-key",
+        `${ns}.links`,
+      ]),
+    ]);
+    const index = new Map<string, Set<string>>();
+    const addChannel = (fileId: string, channel: string): void => {
+      let set = index.get(fileId);
+      if (set === undefined) {
+        set = new Set<string>();
+        index.set(fileId, set);
+      }
+      set.add(channel);
+    };
+
+    const seenIssues = new Set<string>();
+    for (const row of [...attRows, ...linkRows]) {
+      if (seenIssues.has(row.issue.id)) continue;
+      seenIssues.add(row.issue.id);
+      const decoded = store.codec.decode(row.issue.metadata);
+      if (!decoded.ok || decoded.value.role !== "message") continue;
+      const meta = decoded.value;
+      if (meta.deleted) continue;
+      for (const file of meta.attachments ?? []) {
+        addChannel(file.id, meta.channel);
+      }
+      for (const link of meta.links ?? []) {
+        for (const file of link.snapshot?.files ?? []) {
+          if (file.attachment !== undefined) {
+            addChannel(file.attachment.id, meta.channel);
+          }
+        }
       }
     }
-    return false;
+    return index;
   };
+
+  const isDirectlyReadable = (
+    who: RouteCaller,
+    record: UploadRecord,
+  ): boolean =>
+    who.access.readsAll ||
+    (record.uploadedBy !== null && record.uploadedBy === who.principalId);
 
   /** Whether `who` may have the file: its own upload, or one a message it reads carries. */
   const readable = async (
     who: RouteCaller,
     record: UploadRecord,
   ): Promise<boolean> => {
-    if (who.access.readsAll) return true;
-    if (record.uploadedBy !== null && record.uploadedBy === who.principalId)
-      return true;
-    return carriedWhereReadable(who, record.attachment.id);
+    if (isDirectlyReadable(who, record)) return true;
+    const index = await loadCarriedChannelIndex();
+    const channels = index.get(record.attachment.id);
+    if (channels === undefined) return false;
+    for (const ch of channels) {
+      if (who.access.readable(ch)) return true;
+    }
+    return false;
   };
 
   const ensureMayUpload = (who: RouteCaller): void => {
@@ -374,11 +451,28 @@ export function createFileRoutes(deps: FileRouteDeps): FileRoutes {
         );
       }
       const who = routeCallerOf(caller);
+      const records = await Promise.all(wanted.map(readRecord));
+
+      let carriedIndex: Map<string, Set<string>> | null = null;
       const out: Attachment[] = [];
-      for (const id of wanted) {
-        const record = await readRecord(id);
-        if (record === null || !(await readable(who, record)))
-          throw notFound(id);
+      for (let i = 0; i < wanted.length; i += 1) {
+        const id = wanted[i]!;
+        const record = records[i] ?? null;
+        if (record === null) throw notFound(id);
+        if (!isDirectlyReadable(who, record)) {
+          carriedIndex ??= await loadCarriedChannelIndex();
+          const channels = carriedIndex.get(record.attachment.id);
+          let allowed = false;
+          if (channels !== undefined) {
+            for (const ch of channels) {
+              if (who.access.readable(ch)) {
+                allowed = true;
+                break;
+              }
+            }
+          }
+          if (!allowed) throw notFound(id);
+        }
         out.push({ ...record.attachment });
       }
       return out;
@@ -411,12 +505,20 @@ export function createFileRoutes(deps: FileRouteDeps): FileRoutes {
         size: input.data.byteLength,
       };
       const sha256 = createHash("sha256").update(input.data).digest("hex");
-      await blob.put(dataKey(attachment.id), input.data, attachment.type);
-      await blob.put(
-        metaKey(attachment.id),
-        encode({ ...attachment, uploadedBy: who.principalId, sha256 }),
-        "application/json",
-      );
+      const record: UploadRecord = {
+        attachment,
+        uploadedBy: who.principalId,
+        sha256,
+      };
+      await Promise.all([
+        blob.put(dataKey(attachment.id), input.data, attachment.type),
+        blob.put(
+          metaKey(attachment.id),
+          encode({ ...attachment, uploadedBy: who.principalId, sha256 }),
+          "application/json",
+        ),
+      ]);
+      cacheRecord(attachment.id, record);
       return { attachment };
     },
 
@@ -497,7 +599,7 @@ export function createFileRoutes(deps: FileRouteDeps): FileRoutes {
       let ticket: Record<string, unknown>;
       try {
         ticket = JSON.parse(
-          new TextDecoder().decode(await bytesOf(found.data)),
+          TEXT_DECODER.decode(await bytesOf(found.data)),
         ) as Record<string, unknown>;
       } catch {
         throw missing();
@@ -536,15 +638,21 @@ export function createFileRoutes(deps: FileRouteDeps): FileRoutes {
             : "application/octet-stream",
         size: stored.size,
       };
+      const sha256 = typeof ticket.sha256 === "string" ? ticket.sha256 : null;
       await blob.put(
         metaKey(id),
         encode({
           ...attachment,
           uploadedBy: who.principalId,
-          sha256: typeof ticket.sha256 === "string" ? ticket.sha256 : null,
+          sha256,
         }),
         "application/json",
       );
+      cacheRecord(id, {
+        attachment,
+        uploadedBy: who.principalId,
+        sha256,
+      });
       return { attachment };
     },
   };
