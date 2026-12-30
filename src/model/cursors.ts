@@ -15,6 +15,21 @@ export interface ThreadBoundary {
 }
 
 const ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9.:-]{0,127}$/;
+const DECIMAL_SEQ_PATTERN = /^(0|[1-9][0-9]*)$/;
+const TIMESTAMP_CACHE_MAX = 4_096;
+const parsedTimestampCache = new Map<string, number>();
+
+function parseTimestampMs(iso: string): number {
+  const cached = parsedTimestampCache.get(iso);
+  if (cached !== undefined) return cached;
+  const parsed = Date.parse(iso);
+  if (parsedTimestampCache.size >= TIMESTAMP_CACHE_MAX) {
+    const oldest = parsedTimestampCache.keys().next().value;
+    if (oldest !== undefined) parsedTimestampCache.delete(oldest);
+  }
+  parsedTimestampCache.set(iso, parsed);
+  return parsed;
+}
 
 const invalid: InvalidCursor = { ok: false, code: "invalid_cursor" };
 
@@ -50,7 +65,7 @@ export function decodeOlderCursor(raw: string): CursorResult<ThreadBoundary> {
   const [updatedAt, id] = decoded as unknown[];
   if (
     typeof updatedAt !== "string" ||
-    !Number.isFinite(Date.parse(updatedAt))
+    !Number.isFinite(parseTimestampMs(updatedAt))
   ) {
     return invalid;
   }
@@ -66,9 +81,11 @@ export function compareThreadBoundary(
   a: ThreadBoundary,
   b: ThreadBoundary,
 ): number {
-  const at = Date.parse(a.updated_at);
-  const bt = Date.parse(b.updated_at);
-  if (at !== bt) return at < bt ? -1 : 1;
+  if (a.updated_at !== b.updated_at) {
+    const at = parseTimestampMs(a.updated_at);
+    const bt = parseTimestampMs(b.updated_at);
+    if (at !== bt) return at < bt ? -1 : 1;
+  }
   return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
 }
 
@@ -78,7 +95,7 @@ export function encodeEventCursor(seq: number): string {
 }
 
 export function decodeEventCursor(raw: string): CursorResult<number> {
-  if (!/^(0|[1-9][0-9]*)$/.test(raw)) return invalid;
+  if (!DECIMAL_SEQ_PATTERN.test(raw)) return invalid;
   const seq = Number(raw);
   return Number.isSafeInteger(seq) ? { ok: true, value: seq } : invalid;
 }

@@ -1,4 +1,21 @@
 import { describe, expect, test } from "bun:test";
+import {
+  BR_LABEL_MAX,
+  decodeBrLabel,
+  encodeBrLabel,
+  fitsBrLabel,
+} from "../bd/br/labels.ts";
+import {
+  emptyActorAssignments,
+  mapPrincipal,
+  principalForSlug,
+} from "./actors.ts";
+import {
+  compareThreadBoundary,
+  decodeEventCursor,
+  decodeOlderCursor,
+  encodeOlderCursor,
+} from "./cursors.ts";
 import { createLabels, guardLabelWrite } from "./labels.ts";
 import { deriveTitle, issueToMessage } from "./message.ts";
 import {
@@ -217,5 +234,76 @@ describe("model hot-path parity", () => {
     expect(
       guardLabelWrite(labels, { set: { ["__proto__"]: "x" } }),
     ).not.toBeNull();
+
+    // Custom namespace containing `=` still filters own labels accurately.
+    const eqNs = createLabels({ namespace: "ns=1" });
+    expect(eqNs.fromBdLabels(["ns=1.internal=secret", "ns=1=keep"])).toEqual({
+      ns: "1=keep",
+    });
+  });
+
+  test("br label lookup-table codec and fitsBrLabel handle ASCII, UTF-8, and invalid escapes identically", () => {
+    const samples = [
+      "plain:label-1",
+      "bb.channel=general",
+      "board.author.wake=always",
+      "__proto__=x",
+      "emoji=🚀_é_爱",
+    ];
+    for (const s of samples) {
+      const encoded = encodeBrLabel(s);
+      expect(decodeBrLabel(encoded)).toBe(s);
+      expect(fitsBrLabel(s)).toBe(encoded.length <= BR_LABEL_MAX);
+    }
+    expect(fitsBrLabel(`${"a".repeat(BR_LABEL_MAX - 12)}🚀`)).toBe(true);
+    expect(fitsBrLabel(`${"a".repeat(BR_LABEL_MAX - 11)}🚀`)).toBe(false);
+    expect(decodeBrLabel("foreign_trailing_")).toBe("foreign_trailing_");
+    expect(decodeBrLabel("foreign_UP")).toBe("foreign_UP");
+    expect(decodeBrLabel("bad_c3_28")).toBe("bad_c3_28");
+  });
+
+  test("principalForSlug WeakMap index resolves O(1), propagates across mapPrincipal, and self-heals mutations", () => {
+    const r1 = mapPrincipal(emptyActorAssignments, "vercel:user:alice");
+    expect(r1.ok).toBe(true);
+    if (!r1.ok) return;
+    const r2 = mapPrincipal(r1.value.assignments, "vercel:user:bob");
+    expect(r2.ok).toBe(true);
+    if (!r2.ok) return;
+
+    expect(principalForSlug(r2.value.assignments, r1.value.slug)).toBe(
+      "vercel:user:alice",
+    );
+    expect(principalForSlug(r2.value.assignments, r2.value.slug)).toBe(
+      "vercel:user:bob",
+    );
+    expect(principalForSlug(r2.value.assignments, "missing-slug")).toBeNull();
+
+    // Even if a caller mutates principals in-place keeping the same key count, self-heal resolves accurately.
+    const mutable = {
+      principals: { a: "slug-a", b: "slug-b" } as Record<string, string>,
+    };
+    expect(principalForSlug(mutable, "slug-a")).toBe("a");
+    mutable.principals.a = "slug-a2";
+    expect(principalForSlug(mutable, "slug-a")).toBeNull();
+    expect(principalForSlug(mutable, "slug-a2")).toBe("a");
+  });
+
+  test("compareThreadBoundary and cursor decoders preserve exact ordering with cached timestamps", () => {
+    const boundaries = [
+      { updated_at: "2026-12-30T10:00:00.000Z", id: "bd-2" },
+      { updated_at: "2026-12-30T10:00:00Z", id: "bd-1" },
+      { updated_at: "2026-12-30T09:59:59.999Z", id: "bd-9" },
+    ];
+    boundaries.sort(compareThreadBoundary);
+    expect(boundaries.map((b) => b.id)).toEqual(["bd-9", "bd-1", "bd-2"]);
+
+    const cursor = encodeOlderCursor(boundaries[1]!);
+    expect(decodeOlderCursor(cursor)).toEqual({
+      ok: true,
+      value: boundaries[1]!,
+    });
+    expect(decodeEventCursor("0")).toEqual({ ok: true, value: 0 });
+    expect(decodeEventCursor("42")).toEqual({ ok: true, value: 42 });
+    expect(decodeEventCursor("01").ok).toBe(false);
   });
 });
