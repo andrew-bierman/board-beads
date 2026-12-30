@@ -39,9 +39,13 @@ const isFiniteInt = (value: unknown): value is number =>
 
 const isReactions = (value: unknown): value is Record<string, string[]> => {
   if (!isPlainObject(value)) return false;
-  for (const actors of Object.values(value)) {
+  for (const emoji in value) {
+    if (!Object.hasOwn(value, emoji)) continue;
+    const actors = value[emoji];
     if (!Array.isArray(actors)) return false;
-    for (const actor of actors) if (typeof actor !== "string") return false;
+    for (let i = 0; i < actors.length; i += 1) {
+      if (typeof actors[i] !== "string") return false;
+    }
   }
   return true;
 };
@@ -50,11 +54,12 @@ const isExternal = (
   value: unknown,
 ): value is Record<string, { thread: string; message: string | null }> => {
   if (!isPlainObject(value)) return false;
-  for (const ref of Object.values(value)) {
+  for (const key in value) {
+    if (!Object.hasOwn(value, key)) continue;
+    const ref = value[key];
     if (!isPlainObject(ref)) return false;
-    const fields = ref as Record<string, unknown>;
-    if (typeof fields.thread !== "string") return false;
-    if (!isStringOrNull(fields.message)) return false;
+    if (typeof ref.thread !== "string") return false;
+    if (!isStringOrNull(ref.message)) return false;
   }
   return true;
 };
@@ -100,7 +105,7 @@ const isLinks = (value: unknown): value is MessageLink[] => {
       if (!isPlainObject(file)) return false;
       const f = file as Record<string, unknown>;
       if (typeof f.name !== "string" || !isStringOrNull(f.url)) return false;
-      if (f.attachment !== undefined && !isAttachments([f.attachment])) {
+      if (f.attachment !== undefined && !isAttachment(f.attachment)) {
         return false;
       }
     }
@@ -142,19 +147,20 @@ const canonicalLink = (link: MessageLink): MessageLink => ({
 const linkRecord = (link: MessageLink): JsonValue =>
   canonicalLink(link) as unknown as JsonValue;
 
+const isAttachment = (file: unknown): file is MessageAttachment => {
+  if (!isPlainObject(file)) return false;
+  return (
+    typeof file.id === "string" &&
+    typeof file.name === "string" &&
+    typeof file.type === "string" &&
+    isFiniteInt(file.size)
+  );
+};
+
 const isAttachments = (value: unknown): value is MessageAttachment[] => {
   if (!Array.isArray(value)) return false;
-  for (const file of value) {
-    if (!isPlainObject(file)) return false;
-    const fields = file as Record<string, unknown>;
-    if (
-      typeof fields.id !== "string" ||
-      typeof fields.name !== "string" ||
-      typeof fields.type !== "string" ||
-      !isFiniteInt(fields.size)
-    ) {
-      return false;
-    }
+  for (let i = 0; i < value.length; i += 1) {
+    if (!isAttachment(value[i])) return false;
   }
   return true;
 };
@@ -168,8 +174,18 @@ const isJsonValue = (value: unknown): value is JsonValue => {
   ) {
     return true;
   }
-  if (Array.isArray(value)) return value.every(isJsonValue);
-  if (isPlainObject(value)) return Object.values(value).every(isJsonValue);
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i += 1) {
+      if (!isJsonValue(value[i])) return false;
+    }
+    return true;
+  }
+  if (isPlainObject(value)) {
+    for (const key in value) {
+      if (Object.hasOwn(value, key) && !isJsonValue(value[key])) return false;
+    }
+    return true;
+  }
   return false;
 };
 
@@ -301,12 +317,18 @@ export function applyReaction(
   const actors = remove
     ? current.filter((a) => a !== actor)
     : [...current, actor];
-  const { [emoji]: _, ...others } = meta.reactions;
+  if (actors.length === 0) {
+    const { [emoji]: _, ...others } = meta.reactions;
+    return {
+      ...meta,
+      version: meta.version + 1,
+      reactions: others,
+    };
+  }
   return {
     ...meta,
     version: meta.version + 1,
-    reactions:
-      actors.length === 0 ? others : { ...meta.reactions, [emoji]: actors },
+    reactions: { ...meta.reactions, [emoji]: actors },
   };
 }
 
@@ -329,13 +351,13 @@ export function checkRevisionFence(
     : { code: "revision_conflict", revision: meta.revision };
 }
 
-/** The serialized size of a metadata blob, in UTF-8 bytes. */
-function blobBytes(record: Record<string, JsonValue>): number {
-  return Buffer.byteLength(JSON.stringify(record), "utf8");
-}
-
 function tooLarge(record: Record<string, JsonValue>): MetadataTooLarge | null {
-  const bytes = blobBytes(record);
+  const json = JSON.stringify(record);
+  // Every UTF-16 code unit encodes to at most 3 UTF-8 bytes (a surrogate pair
+  // is 2 UTF-16 code units -> 4 UTF-8 bytes), so json.length * 3 is a strict
+  // upper bound on the UTF-8 byte size.
+  if (json.length * 3 <= METADATA_BYTE_LIMIT) return null;
+  const bytes = Buffer.byteLength(json, "utf8");
   return bytes > METADATA_BYTE_LIMIT
     ? { code: "metadata_too_large", bytes, limit: METADATA_BYTE_LIMIT }
     : null;
@@ -345,35 +367,57 @@ export function createMetadataCodec(options?: {
   namespace?: string;
 }): MetadataCodec {
   const ns = options?.namespace ?? "bb";
-  const key = (field: string): string => `${ns}.${field}`;
+  const kV = `${ns}.v`;
+  const kRole = `${ns}.role`;
+  const kChannel = `${ns}.channel`;
+  const kThread = `${ns}.thread`;
+  const kParent = `${ns}.parent`;
+  const kAfter = `${ns}.after`;
+  const kClient = `${ns}.client`;
+  const kFrom = `${ns}.from`;
+  const kOrigin = `${ns}.origin`;
+  const kNoSync = `${ns}.noSync`;
+  const kVersion = `${ns}.version`;
+  const kRevision = `${ns}.revision`;
+  const kEditedAt = `${ns}.editedAt`;
+  const kDeleted = `${ns}.deleted`;
+  const kReactions = `${ns}.reactions`;
+  const kExternal = `${ns}.external`;
+  const kEpoch = `${ns}.epoch`;
+  const kClaim = `${ns}.claim`;
+  const kAttachments = `${ns}.attachments`;
+  const kSchedule = `${ns}.schedule`;
+  const kLinks = `${ns}.links`;
+  const kKind = `${ns}.kind`;
+  const kActors = `${ns}.actors`;
 
   const encodeMessage = (
     meta: MessageMeta,
   ): EncodeResult<Record<string, JsonValue>> => {
     const record: Record<string, JsonValue> = {
-      [key("v")]: METADATA_SCHEMA_VERSION,
-      [key("role")]: "message",
-      [key("channel")]: meta.channel,
-      [key("thread")]: meta.thread,
-      [key("parent")]: meta.parent,
-      [key("after")]: meta.after,
-      [key("client")]: meta.client,
-      [key("from")]: meta.from,
-      [key("origin")]: meta.origin,
-      [key("noSync")]: meta.noSync,
-      [key("version")]: meta.version,
-      [key("revision")]: meta.revision,
-      [key("editedAt")]: meta.editedAt,
-      [key("deleted")]: meta.deleted,
-      [key("reactions")]: meta.reactions,
-      [key("external")]: meta.external,
-      [key("epoch")]: meta.epoch,
-      [key("claim")]: meta.claim,
+      [kV]: METADATA_SCHEMA_VERSION,
+      [kRole]: "message",
+      [kChannel]: meta.channel,
+      [kThread]: meta.thread,
+      [kParent]: meta.parent,
+      [kAfter]: meta.after,
+      [kClient]: meta.client,
+      [kFrom]: meta.from,
+      [kOrigin]: meta.origin,
+      [kNoSync]: meta.noSync,
+      [kVersion]: meta.version,
+      [kRevision]: meta.revision,
+      [kEditedAt]: meta.editedAt,
+      [kDeleted]: meta.deleted,
+      [kReactions]: meta.reactions,
+      [kExternal]: meta.external,
+      [kEpoch]: meta.epoch,
+      [kClaim]: meta.claim,
     };
     // Only a message with files carries the key, so every blob written
     // before files landed reads back the same.
     if (meta.attachments !== undefined && meta.attachments.length > 0) {
-      record[key("attachments")] = meta.attachments.map((file) => ({
+      record[kAttachments] = meta.attachments.map((file) => ({
         id: file.id,
         name: file.name,
         type: file.type,
@@ -381,11 +425,11 @@ export function createMetadataCodec(options?: {
       }));
     }
     if (meta.schedule !== undefined) {
-      record[key("schedule")] = { id: meta.schedule.id, n: meta.schedule.n };
+      record[kSchedule] = { id: meta.schedule.id, n: meta.schedule.n };
     }
     // Like files: only a message that links somewhere carries the key.
     if (meta.links !== undefined && meta.links.length > 0) {
-      record[key("links")] = meta.links.map(linkRecord);
+      record[kLinks] = meta.links.map(linkRecord);
     }
     const limit = tooLarge(record);
     return limit ? { ok: false, error: limit } : { ok: true, value: record };
@@ -395,10 +439,10 @@ export function createMetadataCodec(options?: {
     meta: BackendMeta,
   ): EncodeResult<Record<string, JsonValue>> => {
     const record: Record<string, JsonValue> = {
-      [key("v")]: METADATA_SCHEMA_VERSION,
-      [key("role")]: "backend",
-      [key("kind")]: meta.kind,
-      [key("actors")]: meta.actors,
+      [kV]: METADATA_SCHEMA_VERSION,
+      [kRole]: "backend",
+      [kKind]: meta.kind,
+      [kActors]: meta.actors,
     };
     const limit = tooLarge(record);
     return limit ? { ok: false, error: limit } : { ok: true, value: record };
@@ -419,42 +463,59 @@ export function createMetadataCodec(options?: {
     }
     if (!isPlainObject(blob)) return { ok: false, reason: "corrupt" };
 
-    const version = blob[key("v")];
+    const version = blob[kV];
     if (version === undefined) return { ok: false, reason: "foreign" };
     if (typeof version !== "number") return { ok: false, reason: "corrupt" };
     if (version !== METADATA_SCHEMA_VERSION) {
       return { ok: false, reason: "unsupported_version" };
     }
 
-    const role = blob[key("role")];
+    const role = blob[kRole];
     if (role === "message") {
       const m = blob as Record<string, unknown>;
+      const channel = m[kChannel];
+      const thread = m[kThread];
+      const parent = m[kParent];
+      const after = m[kAfter];
+      const client = m[kClient];
+      const from = m[kFrom];
+      const origin = m[kOrigin];
+      const noSync = m[kNoSync];
+      const metaVersion = m[kVersion];
+      const revision = m[kRevision];
+      const editedAt = m[kEditedAt];
+      const deleted = m[kDeleted];
+      const reactions = m[kReactions];
+      const external = m[kExternal];
+      const epoch = m[kEpoch];
+      const claim = m[kClaim];
+      const rawAttachments = m[kAttachments];
+      const rawLinks = m[kLinks];
       if (
-        typeof m[key("channel")] !== "string" ||
-        typeof m[key("thread")] !== "string" ||
-        !isStringOrNull(m[key("parent")]) ||
-        !isStringOrNull(m[key("after")]) ||
-        !isStringOrNull(m[key("client")]) ||
-        !isStringOrNull(m[key("from")]) ||
-        !isJsonValue(m[key("origin")]) ||
-        !isBoolean(m[key("noSync")]) ||
-        !isFiniteInt(m[key("version")]) ||
-        !isFiniteInt(m[key("revision")]) ||
-        !isStringOrNull(m[key("editedAt")]) ||
-        !isBoolean(m[key("deleted")]) ||
-        !isReactions(m[key("reactions")]) ||
-        !isExternal(m[key("external")]) ||
-        !isFiniteInt(m[key("epoch")]) ||
-        !isClaim(m[key("claim")]) ||
-        (m[key("attachments")] !== undefined &&
-          !isAttachments(m[key("attachments")])) ||
-        (m[key("links")] !== undefined && !isLinks(m[key("links")]))
+        typeof channel !== "string" ||
+        typeof thread !== "string" ||
+        !isStringOrNull(parent) ||
+        !isStringOrNull(after) ||
+        !isStringOrNull(client) ||
+        !isStringOrNull(from) ||
+        !isJsonValue(origin) ||
+        !isBoolean(noSync) ||
+        !isFiniteInt(metaVersion) ||
+        !isFiniteInt(revision) ||
+        !isStringOrNull(editedAt) ||
+        !isBoolean(deleted) ||
+        !isReactions(reactions) ||
+        !isExternal(external) ||
+        !isFiniteInt(epoch) ||
+        !isClaim(claim) ||
+        (rawAttachments !== undefined && !isAttachments(rawAttachments)) ||
+        (rawLinks !== undefined && !isLinks(rawLinks))
       ) {
         return { ok: false, reason: "corrupt" };
       }
-      const files = m[key("attachments")] as MessageAttachment[] | undefined;
-      const links = m[key("links")] as MessageLink[] | undefined;
-      const sent = m[key("schedule")];
+      const files = rawAttachments as MessageAttachment[] | undefined;
+      const links = rawLinks as MessageLink[] | undefined;
+      const sent = m[kSchedule];
       const schedule =
         isPlainObject(sent) &&
         typeof sent.id === "string" &&
@@ -465,29 +526,22 @@ export function createMetadataCodec(options?: {
         ok: true,
         value: {
           role: "message",
-          channel: m[key("channel")] as string,
-          thread: m[key("thread")] as string,
-          parent: m[key("parent")] as string | null,
-          after: m[key("after")] as string | null,
-          client: m[key("client")] as string | null,
-          from: m[key("from")] as string | null,
-          origin: m[key("origin")] as JsonValue,
-          noSync: m[key("noSync")] as boolean,
-          version: m[key("version")] as number,
-          revision: m[key("revision")] as number,
-          editedAt: m[key("editedAt")] as string | null,
-          deleted: m[key("deleted")] as boolean,
-          reactions: m[key("reactions")] as Record<string, string[]>,
-          external: m[key("external")] as Record<
-            string,
-            { thread: string; message: string | null }
-          >,
-          epoch: m[key("epoch")] as number,
-          claim: m[key("claim")] as {
-            epoch: number;
-            token: string;
-            until: string;
-          } | null,
+          channel,
+          thread,
+          parent,
+          after,
+          client,
+          from,
+          origin,
+          noSync,
+          version: metaVersion,
+          revision,
+          editedAt,
+          deleted,
+          reactions,
+          external,
+          epoch,
+          claim,
           ...(files !== undefined &&
             files.length > 0 && {
               attachments: files.map((file) => ({
@@ -506,13 +560,15 @@ export function createMetadataCodec(options?: {
       };
     }
     if (role === "backend") {
-      const kind = blob[key("kind")];
-      const actors = blob[key("actors")];
+      const kind = blob[kKind];
+      const actors = blob[kActors];
       if (kind !== "actors" || !isPlainObject(actors)) {
         return { ok: false, reason: "corrupt" };
       }
-      for (const [principal, slug] of Object.entries(actors)) {
-        if (typeof slug !== "string") return { ok: false, reason: "corrupt" };
+      for (const principal in actors) {
+        if (!Object.hasOwn(actors, principal)) continue;
+        if (typeof actors[principal] !== "string")
+          return { ok: false, reason: "corrupt" };
         if (principal.length === 0) return { ok: false, reason: "corrupt" };
       }
       return {

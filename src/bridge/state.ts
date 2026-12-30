@@ -21,12 +21,24 @@ export function memoryState(): BridgeState {
   };
 }
 
+interface PendingWrite {
+  key: string;
+  value: string;
+  resolve: () => void;
+  reject: (error: unknown) => void;
+}
+
 /** Cursors kept in one JSON file, replaced atomically on each write. */
 export function fileState(path: string): BridgeState {
+  const dir = dirname(path);
+  const scratch = `${path}.${process.pid}.tmp`;
   let cache: Record<string, string> | null = null;
   let loading: Promise<Record<string, string>> | null = null;
-  // Writes queue behind one another so two pumps never interleave a rename.
-  let writing: Promise<void> = Promise.resolve();
+  let dirReady = false;
+  // Concurrent writes coalesce into one atomic write+rename batch so N lanes
+  // advancing cursors together perform a single disk write without interleaving.
+  const queue: PendingWrite[] = [];
+  let flushing = false;
 
   const load = (): Promise<Record<string, string>> => {
     if (cache !== null) return Promise.resolve(cache);
@@ -63,27 +75,69 @@ export function fileState(path: string): BridgeState {
     return loading;
   };
 
+  const writeAtomic = async (serialized: string): Promise<void> => {
+    if (!dirReady) {
+      await mkdir(dir, { recursive: true });
+      dirReady = true;
+    }
+    try {
+      await writeFile(scratch, serialized);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      dirReady = false;
+      await mkdir(dir, { recursive: true });
+      dirReady = true;
+      await writeFile(scratch, serialized);
+    }
+    await rename(scratch, path);
+  };
+
+  const flush = async (): Promise<void> => {
+    if (flushing) return;
+    flushing = true;
+    try {
+      // Yield one microtask so synchronous bursts (e.g. Promise.all across lanes)
+      // coalesce into a single atomic write+rename.
+      await Promise.resolve();
+      while (queue.length > 0) {
+        const batch = queue.splice(0);
+        try {
+          const cursors = await load();
+          let next: Record<string, string> | null = null;
+          for (let i = 0; i < batch.length; i += 1) {
+            const item = batch[i]!;
+            const current = next === null ? cursors[item.key] : next[item.key];
+            if (current !== item.value) {
+              next ??= { ...cursors };
+              next[item.key] = item.value;
+            }
+          }
+          if (next !== null) {
+            await writeAtomic(JSON.stringify(next, null, 2));
+            // Only once it's on disk: a failed write is tried again, not skipped as done.
+            Object.assign(cursors, next);
+          }
+          for (let i = 0; i < batch.length; i += 1) {
+            batch[i]!.resolve();
+          }
+        } catch (error) {
+          for (let i = 0; i < batch.length; i += 1) {
+            batch[i]!.reject(error);
+          }
+        }
+      }
+    } finally {
+      flushing = false;
+      if (queue.length > 0) void flush();
+    }
+  };
+
   return {
     get: async (key) => (await load())[key] ?? null,
-    set: (key, value) => {
-      const done = writing.then(async () => {
-        const cursors = await load();
-        if (cursors[key] === value) return;
-        await mkdir(dirname(path), { recursive: true });
-        const scratch = `${path}.${process.pid}.tmp`;
-        await writeFile(
-          scratch,
-          JSON.stringify({ ...cursors, [key]: value }, null, 2),
-        );
-        await rename(scratch, path);
-        // Only once it's on disk: a failed write is tried again, not skipped as done.
-        cursors[key] = value;
-      });
-      writing = done.then(
-        () => undefined,
-        () => undefined,
-      );
-      return done;
-    },
+    set: (key, value) =>
+      new Promise<void>((resolve, reject) => {
+        queue.push({ key, value, resolve, reject });
+        void flush();
+      }),
   };
 }

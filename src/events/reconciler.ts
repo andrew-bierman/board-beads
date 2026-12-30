@@ -74,20 +74,38 @@ function asRecord(value: unknown): Row | null {
 }
 
 /** JSON with object keys sorted, so equal values print equal. */
-function stable(value: unknown): string {
-  if (Array.isArray(value)) return `[${value.map(stable).join(",")}]`;
+function stable(value: unknown, omitKey?: string): string {
+  if (Array.isArray(value)) {
+    if (value.length === 0) return "[]";
+    let out = "[";
+    for (let i = 0; i < value.length; i += 1) {
+      if (i > 0) out += ",";
+      out += stable(value[i]);
+    }
+    return `${out}]`;
+  }
   const record = asRecord(value);
   if (record !== null) {
-    return `{${Object.keys(record)
-      .sort()
-      .map((key) => `${JSON.stringify(key)}:${stable(record[key])}`)
-      .join(",")}}`;
+    const keys = Object.keys(record);
+    if (keys.length === 0) return "{}";
+    if (keys.length > 1) keys.sort();
+    let out = "{";
+    let first = true;
+    for (let i = 0; i < keys.length; i += 1) {
+      const key = keys[i]!;
+      if (key === omitKey) continue;
+      if (!first) out += ",";
+      first = false;
+      out += `${JSON.stringify(key)}:${stable(record[key])}`;
+    }
+    return `${out}}`;
   }
   return JSON.stringify(value ?? null);
 }
 
 export function createReconciler(deps: ReconcilerDeps): Reconciler {
   const ns = deps.codec.namespace;
+  const roleKey = `${ns}.role`;
   const stampKey = `${ns}.rc`;
   const intervalMs = deps.intervalMs ?? DEFAULT_INTERVAL_MS;
   /** id → the fingerprint the feed already accounts for. */
@@ -105,22 +123,24 @@ export function createReconciler(deps: ReconcilerDeps): Reconciler {
   const fingerprint = (issue: unknown): string | null => {
     const row = asRecord(issue);
     if (row === null) return null;
-    const metadata = { ...(asRecord(row.metadata) ?? {}) };
-    if (metadata[`${ns}.role`] !== "message") return null;
-    delete metadata[stampKey];
-    const labels = Array.isArray(row.labels)
-      ? row.labels
-          .filter((one): one is string => typeof one === "string")
-          .sort()
-      : [];
-    return stable({
-      title: typeof row.title === "string" ? row.title : "",
-      description: typeof row.description === "string" ? row.description : "",
-      status: typeof row.status === "string" ? row.status : "",
-      assignee: typeof row.assignee === "string" ? row.assignee : "",
-      labels,
-      metadata,
-    });
+    const metadata = asRecord(row.metadata);
+    if (metadata === null || metadata[roleKey] !== "message") return null;
+    const labels: string[] = [];
+    if (Array.isArray(row.labels)) {
+      for (let i = 0; i < row.labels.length; i += 1) {
+        const one = row.labels[i];
+        if (typeof one === "string") labels.push(one);
+      }
+      if (labels.length > 1) labels.sort();
+    }
+    return (
+      `{"assignee":${JSON.stringify(typeof row.assignee === "string" ? row.assignee : "")}` +
+      `,"description":${JSON.stringify(typeof row.description === "string" ? row.description : "")}` +
+      `,"labels":${stable(labels)}` +
+      `,"metadata":${stable(metadata, stampKey)}` +
+      `,"status":${JSON.stringify(typeof row.status === "string" ? row.status : "")}` +
+      `,"title":${JSON.stringify(typeof row.title === "string" ? row.title : "")}}`
+    );
   };
 
   const listed = async (): Promise<Row[]> => {
@@ -130,13 +150,17 @@ export function createReconciler(deps: ReconcilerDeps): Reconciler {
       "--limit",
       "0",
       "--has-metadata-key",
-      `${ns}.role`,
+      roleKey,
       "--json",
     ]);
     const data = result.data;
-    return (Array.isArray(data) ? data : [])
-      .map(asRecord)
-      .filter((row): row is Row => row !== null);
+    if (!Array.isArray(data)) return [];
+    const rows: Row[] = [];
+    for (let i = 0; i < data.length; i += 1) {
+      const row = asRecord(data[i]);
+      if (row !== null) rows.push(row);
+    }
+    return rows;
   };
 
   const stamp = async (
@@ -170,7 +194,8 @@ export function createReconciler(deps: ReconcilerDeps): Reconciler {
    * it are dropped: one of them seen again later is someone else's revert.
    */
   const explained = (id: string, print: string): boolean => {
-    const prints = journaled.get(id) ?? [];
+    const prints = journaled.get(id);
+    if (prints === undefined) return false;
     const at = prints.lastIndexOf(print);
     if (at < 0) return false;
     if (at + 1 === prints.length) journaled.delete(id);
@@ -247,7 +272,7 @@ export function createReconciler(deps: ReconcilerDeps): Reconciler {
         refused ??= { error };
       }
     }
-    for (const id of [...baseline.keys()]) {
+    for (const id of baseline.keys()) {
       if (!present.has(id)) {
         baseline.delete(id);
         journaled.delete(id);
@@ -272,9 +297,16 @@ export function createReconciler(deps: ReconcilerDeps): Reconciler {
       unsubscribe = deps.poller.onRecord((signal) => {
         const print = fingerprint(signal.issue);
         if (print === null) return;
-        const prints = journaled.get(signal.issueId) ?? [];
-        prints.push(print);
-        journaled.set(signal.issueId, prints.slice(-JOURNALED_MAX));
+        let prints = journaled.get(signal.issueId);
+        if (prints === undefined) {
+          prints = [print];
+          journaled.set(signal.issueId, prints);
+        } else {
+          prints.push(print);
+          if (prints.length > JOURNALED_MAX) {
+            prints.splice(0, prints.length - JOURNALED_MAX);
+          }
+        }
       });
       timer = setInterval(() => {
         tick().catch(() => undefined);
