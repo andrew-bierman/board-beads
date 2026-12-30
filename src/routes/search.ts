@@ -147,6 +147,15 @@ function inChannel(channel: string, filter: string | undefined): boolean {
   return channel === path || channel.startsWith(`${path}/`);
 }
 
+function hasLabel(
+  labels: Record<string, string> | undefined,
+  [key, values]: readonly [string, readonly string[] | null],
+): boolean {
+  if (labels === undefined || !Object.hasOwn(labels, key)) return false;
+  const have = labels[key];
+  return values === null || (have !== undefined && values.includes(have));
+}
+
 /**
  * Search the threads a read names. `target` is the message a `re` read names,
  * already held to the caller's readability; `limit` is already clamped.
@@ -183,42 +192,61 @@ export async function searchThreads(
       channel: query.channel,
     });
   }
-  const readable = entries.filter(
-    (entry) =>
-      inChannel(entry.meta.channel, query.channel) &&
-      searcher.access.readable(entry.meta.channel),
-  );
-  const byId = new Map<string, MessageEntry>();
-  for (const entry of readable) byId.set(entry.row.issue.id, entry);
 
-  // Views once per message: filters read what callers read.
-  const views = new Map<string, MessageView>();
-  for (const entry of readable) {
-    const view = store.view(entry);
-    if (view.ok) views.set(entry.row.issue.id, view.value);
+  const readable: MessageEntry[] = [];
+  const byId = new Map<string, MessageEntry>();
+  let head: MessageEntry | undefined;
+  for (const entry of entries) {
+    if (
+      !inChannel(entry.meta.channel, query.channel) ||
+      !searcher.access.readable(entry.meta.channel)
+    ) {
+      continue;
+    }
+    readable.push(entry);
+    byId.set(entry.row.issue.id, entry);
+    if (head === undefined || entry.row.seq > head.row.seq) head = entry;
   }
 
-  const ctx: CallerFilterContext = {
-    actorId: searcher.actorId,
-    handle: searcher.handle,
-    access: searcher.access,
-    cards: store.actorCards(),
+  // Materialize MessageView lazily on demand instead of upfront for every
+  // message in the scope: `store.view()` parses Markdown schema blocks, labels,
+  // and task projections, which non-matching and out-of-window rows never need.
+  const viewCache = new Map<string, MessageView | null>();
+  const getView = (entry: MessageEntry): MessageView | null => {
+    const id = entry.row.issue.id;
+    const cached = viewCache.get(id);
+    if (cached !== undefined) return cached;
+    const built = store.view(entry);
+    const resolved = built.ok ? built.value : null;
+    viewCache.set(id, resolved);
+    return resolved;
   };
-  const text = query.text?.toLowerCase();
+
+  let cachedCtx: CallerFilterContext | null = null;
+  const getCtx = (): CallerFilterContext => {
+    if (cachedCtx === null) {
+      cachedCtx = {
+        actorId: searcher.actorId,
+        handle: searcher.handle,
+        access: searcher.access,
+        cards: store.actorCards(),
+      };
+    }
+    return cachedCtx;
+  };
+
+  const text =
+    query.text !== undefined && query.text !== ""
+      ? query.text.toLowerCase()
+      : undefined;
   const mentions =
     query.mentions !== undefined && query.mentions !== ""
       ? query.mentions
       : undefined;
   const wanted = query.label ?? [];
-  const hasLabel = (
-    labels: Record<string, string> | undefined,
-    [key, values]: readonly [string, readonly string[] | null],
-  ): boolean => {
-    if (labels === undefined || !Object.hasOwn(labels, key)) return false;
-    const have = labels[key];
-    return values === null || (have !== undefined && values.includes(have));
-  };
-  const matches = (entry: MessageEntry, view: MessageView): boolean => {
+  const needsViewForFilter = query.by !== undefined || wanted.length > 0;
+
+  const matches = (entry: MessageEntry): boolean => {
     // `re` names a message: it and the replies to it, so a reply is itself
     // alone and a root is its whole thread.
     if (
@@ -229,30 +257,50 @@ export async function searchThreads(
       return false;
     }
     const gone = entry.meta.deleted;
-    if (query.by !== undefined) {
-      if (!matchesByFilter(query.by, view.by, view.author?.handle, ctx)) {
+    if (query.from !== undefined) {
+      const from = entry.meta.from ?? "board";
+      if (from !== query.from) return false;
+    }
+    if (text !== undefined) {
+      if (
+        gone ||
+        !(entry.row.issue.description ?? "").toLowerCase().includes(text)
+      ) {
         return false;
       }
     }
     if (mentions !== undefined) {
-      if (gone || !matchesMentionsFilter(mentions, view.text, ctx)) {
+      if (
+        gone ||
+        !matchesMentionsFilter(
+          mentions,
+          entry.row.issue.description ?? "",
+          getCtx(),
+        )
+      ) {
         return false;
       }
     }
-    if (query.from !== undefined) {
-      const from = view.from ?? "board";
-      if (from !== query.from) return false;
-    }
-    if (text !== undefined && text !== "") {
-      if (gone || !view.text.toLowerCase().includes(text)) return false;
+    if (!needsViewForFilter) return true;
+
+    const view = getView(entry);
+    if (view === null) return false;
+    if (query.by !== undefined) {
+      if (!matchesByFilter(query.by, view.by, view.author?.handle, getCtx())) {
+        return false;
+      }
     }
     if (wanted.length > 0) {
-      const root =
+      const rootEntry =
         entry.meta.thread === entry.row.issue.id
           ? undefined
-          : views.get(entry.meta.thread);
+          : byId.get(entry.meta.thread);
+      const rootView = rootEntry !== undefined ? getView(rootEntry) : null;
       for (const label of wanted) {
-        if (!hasLabel(view.labels, label) && !hasLabel(root?.labels, label)) {
+        if (
+          !hasLabel(view.labels, label) &&
+          !hasLabel(rootView?.labels, label)
+        ) {
           return false;
         }
       }
@@ -260,7 +308,8 @@ export async function searchThreads(
     return true;
   };
 
-  // Group by thread; a thread is in when one of its messages matches.
+  // Group by thread; once any message in a thread matches, skip filter checks
+  // on the remaining messages in that thread.
   const members = new Map<string, MessageEntry[]>();
   const matched = new Set<string>();
   for (const entry of readable) {
@@ -268,8 +317,9 @@ export async function searchThreads(
     const list = members.get(thread);
     if (list === undefined) members.set(thread, [entry]);
     else list.push(entry);
-    const view = views.get(entry.row.issue.id);
-    if (view !== undefined && matches(entry, view)) matched.add(thread);
+    if (!matched.has(thread) && matches(entry)) {
+      matched.add(thread);
+    }
   }
 
   interface Summary {
@@ -282,14 +332,22 @@ export async function searchThreads(
   for (const thread of matched) {
     const root = byId.get(thread);
     if (root === undefined) continue;
-    const alive = (members.get(thread) ?? [])
-      .filter((entry) => entry !== root && !entry.meta.deleted)
-      .sort((a, b) => a.row.seq - b.row.seq);
-    const last = alive.at(-1) ?? null;
+    const threadMembers = members.get(thread);
+    let replies = 0;
+    let last: MessageEntry | null = null;
+    if (threadMembers !== undefined) {
+      for (const entry of threadMembers) {
+        if (entry === root || entry.meta.deleted) continue;
+        replies += 1;
+        if (last === null || entry.row.seq >= last.row.seq) {
+          last = entry;
+        }
+      }
+    }
     summaries.push({
       at: { seq: (last ?? root).row.seq, id: root.row.issue.id },
       root,
-      replies: alive.length,
+      replies,
       last,
     });
   }
@@ -327,9 +385,13 @@ export async function searchThreads(
       if (seq === null) throw invalidCursor(raw);
       since = { seq, id: "\uffff" };
     }
-    windowed = summaries
-      .filter((one) => compareActivity(one.at, since) > 0)
-      .slice(0, limit);
+    windowed = [];
+    for (const one of summaries) {
+      if (compareActivity(one.at, since) > 0) {
+        windowed.push(one);
+        if (windowed.length >= limit) break;
+      }
+    }
   } else if (query.before !== undefined) {
     const raw = query.before;
     let boundary = decodeSearchOlder(raw);
@@ -341,19 +403,24 @@ export async function searchThreads(
       boundary = { seq, id: "" };
     }
     const edge = boundary;
-    windowed = summaries
-      .filter((one) => compareActivity(one.at, edge) < 0)
-      .slice(-limit);
+    // Summaries are sorted ascending; find the cutoff and slice the last `limit`.
+    let endIdx = summaries.length;
+    while (
+      endIdx > 0 &&
+      compareActivity(summaries[endIdx - 1]!.at, edge) >= 0
+    ) {
+      endIdx -= 1;
+    }
+    windowed = summaries.slice(Math.max(0, endIdx - limit), endIdx);
   } else {
     windowed = summaries.slice(-limit);
   }
 
   const threadViews: ThreadSummaryView[] = [];
   for (const one of windowed) {
-    const root = views.get(one.root.row.issue.id);
-    if (root === undefined) continue;
-    const last =
-      one.last === null ? null : (views.get(one.last.row.issue.id) ?? null);
+    const root = getView(one.root);
+    if (root === null) continue;
+    const last = one.last === null ? null : getView(one.last);
     threadViews.push({ message: root, replies: one.replies, last });
   }
 
@@ -368,16 +435,11 @@ export async function searchThreads(
     };
   }
 
-  // A listing's cursor is the scope's newest message: reading on after it
-  // answers what lands from here.
-  let head: MessageEntry | undefined;
-  for (const entry of readable) {
-    if (head === undefined || entry.row.seq > head.row.seq) head = entry;
-  }
   const oldest = windowed[0];
   const hasOlder =
     oldest !== undefined &&
-    summaries.some((one) => compareActivity(one.at, oldest.at) < 0);
+    summaries.length > 0 &&
+    compareActivity(summaries[0]!.at, oldest.at) < 0;
   return {
     threads: threadViews,
     cursor:
