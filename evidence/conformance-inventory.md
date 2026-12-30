@@ -25,27 +25,16 @@ Other citations name that tree's files.
 
 | group | total | passed | failed | skipped | note |
 | --- | --- | --- | --- | --- | --- |
-
 | `core` | 29 | 2 | 22 | 5 | Board writes/reads/everything. 2 passed: discovery (board() assembles it itself) and 400-validation (board() validates shapes before the backend is reached). |
-
 | `paging` | 2 | 0 | 2 | 0 | `older` cursor paging of `threads` — fails on 501, not optional. |
-
 | `search` | 2 | 0 | 1 | 1 | OPTIONAL. One true 501 skip; the other fails through `needRoot` (posting failed first). |
-
 | `schedules` | 2 | 0 | 2 | 0 | OPTIONAL family code `no_scheduler` — never reached in this run: both checks bail at `needRoot` before touching `schedule`. |
-
-| `tasks` | 24 | 0 | 0 | 24 | OPTIONAL (`no_tasks`). All 24 skipped; one skipped by credential-shape wording, the rest by 501. |
-
-| `grants` | 14 | 0 | 0 | 14 | OPTIONAL (`no_grants`). Includes 2 checks that skip unconditionally by design, 3 gated on `x-board-can`, 2 on `principals`. |
-
+| `tasks` | 24 | 0 | 0 | 24 | OPTIONAL (`no_tasks`). 23 skipped by 501, 1 by credential-shape wording (kit L1483-1486). |
+| `grants` | 14 | 0 | 0 | 14 | OPTIONAL (`no_grants`). 7 skipped by 501; plus 2 unconditional design skips, 3 gated on `x-board-can`, 2 on `principals`. |
 | `schemas` | 5 | 0 | 1 | 4 | OPTIONAL (`no_schemas`) — but one check FAILS on 501: it demands 409 `reserved_schema` and catches the error itself (see §3). |
-
 | `attachments` | 3 | 0 | 0 | 3 | OPTIONAL (`no_files`). The third check probes `tasks.list` first and skips on `no_tasks`. |
-
-| `watchers` | 3 | 0 | 2 | 1 | NOT optional: 501 fails. Both real checks failed on `watchers` 501. |
-
-| `sync` | 7 | 0 | 6 | 1 | NOT optional: 501 fails. 6 failed — 5 through `registerSync` → `watchers()` 501, one through `needRoot`. |
-
+| `watchers` | 3 | 0 | 2 | 1 | NOT optional: 501 fails. Both real checks failed on the `watchers` 501. |
+| `sync` | 7 | 0 | 6 | 1 | NOT optional: 501 fails. 6 failed — 5 through `registerSync` → `watchers()` 501, 1 through `needRoot`. |
 
 ## 3. Per-501-code skip semantics (the contract the four route units build against)
 
@@ -54,10 +43,13 @@ The kit's OPTIONAL set — kit L176:
 
 - Any check in an OPTIONAL group that throws `BoardError` with status **501** →
   **skipped**, detail `not kept here: <board's message>` (kit L2541). The code string is not
-  matched — only the status. Empirically confirmed: `no_tasks` (23 skips), `no_grants` (8),
-  `no_schemas` (3), `no_files` (2), `not_supported` (1 search skip).
+  matched — only the status. Empirically confirmed in this run: `no_tasks` 23 skips in `tasks`
+  plus 1 in `attachments` (its `tasks.list` probe, kit L2128), `no_grants` 7, `no_schemas` 3,
+  `no_files` 2, `not_supported` 1 (search).
 - Every other group — **core, paging, watchers, sync** — a 501 is a **failure**. Confirmed:
-  watchers 2 fails and sync 5 fails carry `501` details.
+  watchers' 2 failures and 5 of sync's 6 exist because the board answered 501 to
+  `watchers`/`register` (the details quote the refusal message); the sixth sync failure is the
+  `needRoot` dependency below.
 - Two code-specific skips beside 501 (kit L2543, L2545): watchers checks throwing
   `watchers_need_project` → skip ("only a deployment registers watchers here"); grants checks
   throwing `unsupported_principal` → skip ("this board takes no GitHub or OIDC principals in a
@@ -92,7 +84,7 @@ board() itself reads only `.sync` off the backend's answer, serve.ts L1147-1152,
 `version`/`url`/`audience`/`team_id`/`project_id` itself); `me()` (L2511 — no guard: a throw
 kills the whole run); the principal guards (`namesCaller` L2453-2465 and `ownProjectByName`
 L2474-2489, which no-op unless the run is a `vercel:project:*` deployment and `principals.project`
-was passed); and the channel cursor read `(await board.channel(channel).messages({limit:1})).cursor`
+was passed); and the channel cursor read `(await board.channel(channel).messages({ limit: 1 })).cursor`
 (L2522 — no guard: this is why the stub answers `channelMessages` for real).
 
 `createSchema` is **not** part of setup. First schemas contact happens inside checks via
@@ -166,7 +158,7 @@ platform: 'conformance' }] })` (`SYNC_KEY='conformance'`, kit L370); 403 → ski
 | `syncThread(thread)` | → `{ root }` of the synced board thread (kit L2243) |
 | `syncReceipt` | kind `'thread'` `{ target, targetKind: 'thread', cause: 'request' }` and kind `'message'` `{ target, external: { thread, message } }`; then `syncCopies([id])[id][target]` equals the external copy, and `sync(id).targets` shows the same row (kit L2254-2260) |
 | `linked(url)` | a link no sync here knows → 404 `message_not_found` (kit L2261) |
-| `inboxPush(key, events)` | ≤50 per batch, event `id` 1..`INBOX_EVENT_ID_MAX`=300 chars (`routes.ts` L723-725; a 301-char id is 400 — kit refuses it whatever the code, L2363-2367); retry of an id lands once; events `{ id, event: { kind: 'message'\|'edited', channel, thread, subthread, message, isRoot, text, context, author }, raw }` |
+| `inboxPush(key, events)` | ≤50 per batch, event `id` 1..`INBOX_EVENT_ID_MAX`=300 chars (`routes.ts` L723-725; a 301-char id is 400 — the kit refuses it whatever the code, L2363-2367); retry of an id lands once; events `{ id, event: { kind: 'message'\|'edited', channel, thread, subthread, message, isRoot, text, context, author }, raw }` |
 | `inboxNext(key, { limit })` | leases until acked, **one platform thread at a time, in order** — the next of a thread only after the previous is acked (`docs/03-http.md` L191-192); `raw` payload round-trips verbatim |
 | `inboxAck(key, id, { lease })` | done; error → retry with a wait, given up after 5 tries (doc L192) |
 | `matches({ wait: 5 })` (as `@sync`) | while a sync is registered, a post yields a match with `watcher: '@sync'`, `event.type: 'message.posted'`; ack it (kit L2381-2402) |
@@ -186,11 +178,11 @@ registered here, which registering would replace` (pre-existing registration).
 | `matches({ wait: 5 })` | pull: the match for the labeled post, `{ id, watcher: 'conformance', thread, lease, attempt, event }`, **leased for 5 minutes** (`docs/03-http.md` L147), one thread at a time in order, long-poll held up to `wait` seconds (≤25); 404 `no_registration` without a registration |
 | `ack(id, { lease })` | done; a second ack → 404 `no_match`; a lease that ran out → 409 `stale_lease`; `error` retries with a wait (`watch.failed` after 5), `skip` drops (doc L148) |
 | `register({ path, branch?, watch: {} })` | wake-by-path is discovery-driven: `discovery().wake_by_path` absent → must answer **501 `no_wake_by_path`** (implementable with no wake infra — beads should omit `wake_by_path` and answer exactly this); with `wake_by_path` and a non-`vercel:project:*` principal → 403 `not_a_project`; a preview may pass `branch` (kit L2162-2188) |
-| narrowed caller (needs `withCan`) | `register` / `matches` / `ack` by an `x-board-can`-narrowed caller → 403 `forbidden`; a board deployment-only throws `watchers_need_project` through as a skip instead (kit L2190-2203) |
+| narrowed caller (needs `withCan`) | `register` / `matches` / `ack` by an `x-board-can`-narrowed caller → 403 `forbidden`; a deployment-only board throws `watchers_need_project` through as a skip instead (kit L2190-2203) |
 
 **The watchers group is not OPTIONAL**: any 501 in it fails (both real checks failed in this
 run). `discovery.wake_by_path` must stay absent for beads unless real wake infra exists — the
-check then demands the 403 `not_a_project` path.
+check then demands the 501 `no_wake_by_path` refusal, not the 403 path.
 
 ## 8. Suite side effects a real backend must survive
 
@@ -236,7 +228,7 @@ check then demands the 403 `not_a_project` path.
   seconds, 900 by default, a board may not give under 5 minutes or honor an ask for under 30 s
   (kit L1085-1101, `docs/03-http.md` L499-501); claims are fenced by `epoch`+`token`; the
   backend maintains the `board.*` label and refuses caller writes to it (400 `reserved_label`);
-  `task.*` events ride the normal feed with state after each change.
+  `task.*` events ride the normal feed with the state after each change.
 - **events**: `poll` is client sugar over the `events` method; per-event cursors; newest-first
   via `last` may answer 501 `not_supported` and the check then follows from now (kit L780-784 —
   the one sanctioned core skip); no `session` key anywhere in `by`, event payloads, or `me`.

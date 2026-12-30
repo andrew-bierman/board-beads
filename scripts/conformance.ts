@@ -28,12 +28,16 @@ const evidenceDir = new URL("../evidence/", import.meta.url);
 const defaultReceiptPath = new URL("conformance-inventory.json", evidenceDir);
 
 const usage = (arg: string): never => {
-  console.error(`board-beads conformance: unknown argument ${JSON.stringify(arg)}; use --json or --json out=<path>`);
+  console.error(
+    `board-beads conformance: unknown argument ${JSON.stringify(arg)}; use --json or --json out=<path>`,
+  );
   process.exit(2);
 };
 
 /** `--json` (print the receipt to stdout too) and `--json out=<path>` (write it there instead). */
-const parseArgs = (argv: readonly string[]): { printJson: boolean; receiptPath: URL } => {
+const parseArgs = (
+  argv: readonly string[],
+): { printJson: boolean; receiptPath: URL } => {
   let printJson = false;
   let receiptPath = defaultReceiptPath;
   /** The `--json` that an `out=<path>` that follows belongs to. */
@@ -66,10 +70,14 @@ const parseArgs = (argv: readonly string[]): { printJson: boolean; receiptPath: 
 /** Where `out=<path>` writes: relative paths land in evidence/, beside the default receipt. */
 const receiptOf = (out: string): URL => {
   if (out === "") {
-    console.error("board-beads conformance: --json needs a path: --json out=<path>");
+    console.error(
+      "board-beads conformance: --json needs a path: --json out=<path>",
+    );
     process.exit(2);
   }
-  return out.startsWith("/") ? new URL(`file://${out}`) : new URL(out, evidenceDir);
+  return out.startsWith("/")
+    ? new URL(`file://${out}`)
+    : new URL(out, evidenceDir);
 };
 
 const summaryOf = (report: ConformanceReport) => {
@@ -124,7 +132,8 @@ const run = async (): Promise<void> => {
   const failed = report.checks.filter((check) => check.status === "failed");
   if (failed.length > 0) {
     console.log(`  failures (${failed.length}):`);
-    for (const check of failed) console.log(`    [${check.group}] ${check.name}\n      ${check.detail}`);
+    for (const check of failed)
+      console.log(`    [${check.group}] ${check.name}\n      ${check.detail}`);
   }
   console.log(`  receipt: ${receiptPath.pathname}`);
   if (printJson) console.log(JSON.stringify(receipt, null, 2));
@@ -136,6 +145,9 @@ const run = async (): Promise<void> => {
 };
 
 run().catch((error: unknown) => {
-  console.error("board-beads conformance run failed before a report could be written:", error);
+  console.error(
+    "board-beads conformance run failed before a report could be written:",
+    error,
+  );
   process.exit(1);
 });
