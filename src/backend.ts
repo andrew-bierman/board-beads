@@ -27,6 +27,7 @@ import {
   createFileRoutes,
   defaultAttachmentsDir,
   fsBlobStore,
+  memoryBlobStore,
   type BlobStore,
 } from "./routes/files.ts";
 import { createInboxRoutes } from "./routes/inbox.ts";
@@ -145,6 +146,7 @@ export function beads(options: BeadsBackendOptions): BeadsBackend {
     bdPath: options.bdPath,
     brPath: options.brPath,
     engine: options.engine,
+    server: options.server,
     systemActor: options.systemActor,
     namespace: options.labels?.namespace,
     timeoutMs: options.timeoutMs,
@@ -166,9 +168,13 @@ export function beads(options: BeadsBackendOptions): BeadsBackend {
     holdMs: 10_000,
   });
   // Files: bytes in the blob store, which message carries which in bd.
+  const defaultBlob =
+    options.dir !== undefined && options.dir !== ""
+      ? fsBlobStore(defaultAttachmentsDir(options.dir))
+      : memoryBlobStore();
   const files = createFileRoutes({
     store,
-    blob: options.blob ?? fsBlobStore(defaultAttachmentsDir(options.dir)),
+    blob: options.blob ?? defaultBlob,
   });
   // Schedules: one bd issue each, sent by an in-process timer as their creator.
   const schedules = createScheduleRoutes({

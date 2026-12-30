@@ -29,3 +29,20 @@ export {
   type WakeDeliveryError,
   verifyWakeSignature,
 } from "./routes/watchers/wake-url.ts";
+export {
+  type BdCapabilities,
+  type CapabilityParseInput,
+  type CapabilityProbeTarget,
+  parseCliCapabilities,
+  probeCapabilities,
+  type ServerCapabilityMetadata,
+} from "./bd/capabilities.ts";
+export {
+  type BdTransportClient,
+  isIdempotentReadCommand,
+  normalizeServerBaseUrl,
+  parseRetryAfterMs,
+  type ServerCallOptions,
+  ServerTransport,
+  type ServerTransportOptions,
+} from "./bd/server/transport.ts";
