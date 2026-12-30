@@ -9,7 +9,7 @@ import {
 } from "@vercel/board";
 import { encodeMessageCursor } from "../../model/cursors.ts";
 import { isAuthorLabel } from "../../model/labels.ts";
-import { checkReplyAfter, deriveTitle } from "../../model/message.ts";
+import { deriveTitle } from "../../model/message.ts";
 import {
   applyDelete,
   applyEdit,
@@ -25,7 +25,6 @@ import {
   applyBdLabels,
   badRequest,
   bdLabelOf,
-  bySeq,
   channelLabel,
   clampLimit,
   conflict,
@@ -243,8 +242,21 @@ export function createMessageRoutes(
       );
       let page: MessageEntry[];
       if (query.after !== undefined) {
-        const since = await resolveFeedSeq(store, query.after, channel);
-        page = entries.filter((entry) => entry.row.seq > since).slice(0, limit);
+        const since = await resolveFeedSeq(
+          store,
+          query.after,
+          channel,
+          entries,
+        );
+        // `entries` is already sorted ascending by seq; binary-search the first row past `since`.
+        let lo = 0;
+        let hi = entries.length;
+        while (lo < hi) {
+          const mid = (lo + hi) >>> 1;
+          if (entries[mid]!.row.seq <= since) lo = mid + 1;
+          else hi = mid;
+        }
+        page = entries.slice(lo, lo + limit);
       } else {
         page = entries.slice(-limit);
       }
@@ -324,11 +336,10 @@ export function createMessageRoutes(
         root.meta.channel === entry.meta.channel
           ? channelEntries
           : await store.channelEntries(root.meta.channel);
-      const replies = allEntries
-        .filter(
-          (one) => one.meta.thread === rootId && one.row.issue.id !== rootId,
-        )
-        .sort((a, b) => bySeq(a.row, b.row));
+      // `allEntries` is already sorted ascending by `bySeq` from `channelEntries`.
+      const replies = allEntries.filter(
+        (one) => one.meta.thread === rootId && one.row.issue.id !== rootId,
+      );
       const limit = clampLimit(
         query.limit,
         THREADS_LIMIT_DEFAULT,
@@ -451,22 +462,22 @@ export function createMessageRoutes(
           replyTo: re,
         };
         const run = async (): Promise<MessageView> => {
-          if (input.id !== undefined) {
-            const replay = await findOwnPost(identity, input.id, place);
-            if (replay !== null) return replay;
-          }
           const landed = await store.gate.run(`thread:${rootId}`, async () => {
             if (input.id !== undefined) {
-              const again = await findOwnPost(identity, input.id, place);
-              if (again !== null) return again;
+              const replay = await findOwnPost(identity, input.id, place);
+              if (replay !== null) return replay;
             }
-            const members = (await store.channelEntries(place.channel)).filter(
-              (one) => one.meta.thread === rootId,
-            );
-            const replies = members
-              .filter((one) => one.row.issue.id !== rootId)
-              .sort((a, b) => bySeq(a.row, b.row));
-            const newest = replies.at(-1) ?? root;
+            // `channelEntries` is already sorted ascending by `bySeq`.
+            const channelAll = await store.channelEntries(place.channel);
+            const members: MessageEntry[] = [];
+            const replies: MessageEntry[] = [];
+            for (let i = 0; i < channelAll.length; i += 1) {
+              const one = channelAll[i]!;
+              if (one.meta.thread !== rootId) continue;
+              members.push(one);
+              if (one.row.issue.id !== rootId) replies.push(one);
+            }
+            const newest = replies[replies.length - 1] ?? root;
             let after: string;
             if (input.after !== undefined) {
               const named = members.find(
@@ -488,17 +499,14 @@ export function createMessageRoutes(
             } else {
               after = newest.row.issue.id;
             }
-            const raced = checkReplyAfter(
-              replies.map((one) => ({
-                id: one.row.issue.id,
-                after: one.meta.after,
-              })),
-              after,
-            );
-            if (raced !== null) {
-              throw raced.code === "newer_message"
-                ? conflict("newer_message", `${raced.newer} came after it`)
-                : conflict(raced.code, "the reply raced another write");
+            for (let i = 0; i < replies.length; i += 1) {
+              const one = replies[i]!;
+              if (one.meta.after === after) {
+                throw conflict(
+                  "newer_message",
+                  `${one.row.issue.id} came after it`,
+                );
+              }
             }
             const entry = await createMessage({
               kind: "reply",

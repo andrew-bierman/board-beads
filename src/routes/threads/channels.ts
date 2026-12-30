@@ -104,7 +104,7 @@ export function createChannelRoutes(
       const data = answer.data;
       const raws = Array.isArray(data) ? data : [];
       const prefix = `${store.codec.namespace}.channel=`;
-      const paths: string[] = [];
+      const visible: string[] = [];
       for (const raw of raws) {
         if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
           continue;
@@ -114,15 +114,15 @@ export function createChannelRoutes(
         const count = row.count;
         if (typeof count === "number" && count <= 0) continue;
         if (typeof label !== "string" || !label.startsWith(prefix)) continue;
-        paths.push(label.slice(prefix.length));
+        const path = label.slice(prefix.length);
+        if (query.prefix !== undefined && !path.startsWith(query.prefix)) {
+          continue;
+        }
+        if (query.after !== undefined && path <= query.after) continue;
+        if (!identity.access.readable(path)) continue;
+        visible.push(path);
       }
-      const visible = paths
-        .filter((path) => identity.access.readable(path))
-        .filter(
-          (path) => query.prefix === undefined || path.startsWith(query.prefix),
-        )
-        .filter((path) => query.after === undefined || path > query.after)
-        .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+      visible.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
       const limit = clampLimit(
         query.limit,
         CHANNELS_LIMIT_DEFAULT,
@@ -336,15 +336,21 @@ export function createChannelRoutes(
           ...(card.person !== undefined && { person: card.person }),
         });
       }
+      let bySlug: Map<string, string> | undefined;
+      if (query.id !== undefined) {
+        bySlug = new Map<string, string>();
+        for (const card of cards) {
+          if (!bySlug.has(card.actor)) {
+            bySlug.set(card.actor, card.actorId ?? card.actor);
+          }
+        }
+      }
       const normalizedIds =
         query.id === undefined
           ? undefined
           : query.id.map((wanted) => {
               if (byId.has(wanted)) return wanted;
-              const bySlug = cards.find((card) => card.actor === wanted);
-              return bySlug !== undefined
-                ? (bySlug.actorId ?? bySlug.actor)
-                : wanted;
+              return bySlug?.get(wanted) ?? wanted;
             });
       const limit = clampLimit(
         query.limit,
