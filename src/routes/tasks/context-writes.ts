@@ -599,24 +599,56 @@ export function createTaskWriteOps(deps: TaskWriteDeps): TaskWriteOps {
         : channel === path;
 
     let entries = await scanTaskEntries();
-    const completed = new Set(
-      entries
-        .filter((entry) => entry.task.state === "completed")
-        .map((entry) => entry.row.id),
-    );
-    const missed = entries.filter(
-      (entry) =>
+    let hasWaitingInChannel = false;
+    for (let i = 0; i < entries.length; i += 1) {
+      const entry = entries[i]!;
+      if (
         entry.task.state === "waiting" &&
-        inChannel(channelOf(ns, entry.row)) &&
-        entry.task.needs.every((need) => completed.has(need)),
-    );
-    if (missed.length > 0) {
-      let readied = false;
-      for (const entry of missed) {
-        readied =
-          (await readyWaiter(entry.row.id).catch(() => false)) || readied;
+        inChannel(channelOf(ns, entry.row))
+      ) {
+        hasWaitingInChannel = true;
+        break;
       }
-      if (readied) entries = await scanTaskEntries();
+    }
+    if (hasWaitingInChannel) {
+      const completed = new Set<string>();
+      for (let i = 0; i < entries.length; i += 1) {
+        const entry = entries[i]!;
+        if (entry.task.state === "completed") completed.add(entry.row.id);
+      }
+      const missed: TaskEntry[] = [];
+      for (let i = 0; i < entries.length; i += 1) {
+        const entry = entries[i]!;
+        if (
+          entry.task.state === "waiting" &&
+          inChannel(channelOf(ns, entry.row)) &&
+          entry.task.needs.every((need) => completed.has(need))
+        ) {
+          missed.push(entry);
+        }
+      }
+      if (missed.length > 0) {
+        const updatedById = new Map<string, TaskEntry>();
+        let needsRescan = false;
+        for (const entry of missed) {
+          const outcome = await readyWaiterEntry(entry.row.id).catch(() => ({
+            readied: false as const,
+          }));
+          if (!outcome.readied) continue;
+          if (outcome.entry !== null) {
+            updatedById.set(entry.row.id, outcome.entry);
+          } else {
+            needsRescan = true;
+          }
+        }
+        if (needsRescan) {
+          entries = await scanTaskEntries();
+        } else if (updatedById.size > 0) {
+          entries = entries.map(
+            (entry) => updatedById.get(entry.row.id) ?? entry,
+          );
+        }
+      }
     }
     const now = Date.now();
     const candidates: { entry: TaskEntry; assigned: boolean }[] = [];
@@ -668,65 +700,89 @@ export function createTaskWriteOps(deps: TaskWriteDeps): TaskWriteOps {
    */
   async function readyWaiters(id: string): Promise<void> {
     const entries = await scanTaskEntries().catch(() => []);
-    const completed = new Set(
-      entries
-        .filter((entry) => entry.task.state === "completed")
-        .map((entry) => entry.row.id),
-    );
-    completed.add(id);
-    for (const entry of entries) {
-      if (entry.task.state !== "waiting" || !entry.task.needs.includes(id)) {
-        continue;
+    const waiters: TaskEntry[] = [];
+    for (let i = 0; i < entries.length; i += 1) {
+      const entry = entries[i]!;
+      if (entry.task.state === "waiting" && entry.task.needs.includes(id)) {
+        waiters.push(entry);
       }
+    }
+    if (waiters.length === 0) return;
+    const completed = new Set<string>([id]);
+    for (let i = 0; i < entries.length; i += 1) {
+      const entry = entries[i]!;
+      if (entry.task.state === "completed") completed.add(entry.row.id);
+    }
+    for (let i = 0; i < waiters.length; i += 1) {
+      const entry = waiters[i]!;
       if (!entry.task.needs.every((need) => completed.has(need))) continue;
-      await readyWaiter(entry.row.id).catch(() => undefined);
+      await readyWaiterEntry(entry.row.id).catch(() => undefined);
     }
   }
 
-  async function readyWaiter(id: string, byActor = ""): Promise<boolean> {
-    return store.gate.run(`issue:${id}`, async (): Promise<boolean> => {
-      const fresh = await taskEntryById(id);
-      if (fresh === null || fresh.task.state !== "waiting") return false;
-      if (!(await needsSatisfied(fresh.task.needs))) return false;
-      const move: TaskMove = {
-        n: newMoveNonce(),
-        events: [
+  async function readyWaiterEntry(
+    id: string,
+    byActor = "",
+  ): Promise<{ readied: true; entry: TaskEntry | null } | { readied: false }> {
+    return store.gate.run(
+      `issue:${id}`,
+      async (): Promise<
+        { readied: true; entry: TaskEntry | null } | { readied: false }
+      > => {
+        const fresh = await taskEntryById(id);
+        if (fresh === null || fresh.task.state !== "waiting") {
+          return { readied: false };
+        }
+        if (!(await needsSatisfied(fresh.task.needs))) {
+          return { readied: false };
+        }
+        const move: TaskMove = {
+          n: newMoveNonce(),
+          events: [
+            {
+              type: "task.ready",
+              state: "ready",
+              from: "waiting",
+              for: fresh.task.for,
+            },
+          ],
+        };
+        await updateTask(
+          id,
+          store.systemActor,
           {
-            type: "task.ready",
-            state: "ready",
-            from: "waiting",
-            for: fresh.task.for,
+            [taskKey]: encodeTaskRecord({ ...fresh.task, state: "ready" }),
+            [mvKeyOf(ns)]: move.n,
           },
-        ],
-      };
-      await updateTask(
-        id,
-        store.systemActor,
-        {
-          [taskKey]: encodeTaskRecord({ ...fresh.task, state: "ready" }),
-          [mvKeyOf(ns)]: move.n,
-        },
-        stateMoves(fresh.row, "ready"),
-      );
-      await stampMove(id, store.systemActor, move);
-      await clearDeps(id, fresh.task.needs, store.systemActor);
-      onTaskNews?.({
-        kind: "ready",
-        thread: id,
-        channel: channelOf(ns, fresh.row),
-        for: fresh.task.for,
-        by: byActor,
-        at: new Date().toISOString(),
-        seq: await store.nextSeq(),
-      });
-      return true;
-    });
+          stateMoves(fresh.row, "ready"),
+        );
+        const stamped = await stampMove(id, store.systemActor, move);
+        await clearDeps(id, fresh.task.needs, store.systemActor);
+        onTaskNews?.({
+          kind: "ready",
+          thread: id,
+          channel: channelOf(ns, fresh.row),
+          for: fresh.task.for,
+          by: byActor,
+          at: new Date().toISOString(),
+          seq: await store.nextSeq(),
+        });
+        return { readied: true, entry: stamped };
+      },
+    );
+  }
+
+  async function readyWaiter(id: string, byActor = ""): Promise<boolean> {
+    return (await readyWaiterEntry(id, byActor)).readied;
   }
 
   async function settledView(view: MessageView): Promise<MessageView> {
     if (view.task?.state !== "waiting") return view;
-    if (!(await readyWaiter(view.id).catch(() => false))) return view;
-    const entry = await taskEntryById(view.id);
+    const outcome = await readyWaiterEntry(view.id).catch(() => ({
+      readied: false as const,
+    }));
+    if (!outcome.readied) return view;
+    const entry = outcome.entry ?? (await taskEntryById(view.id));
     return entry === null ? view : viewOf(entry);
   }
 

@@ -55,6 +55,8 @@ interface KeepAlive {
   timer: NodeJS.Timeout | undefined;
 }
 
+const INVALID_LABEL_SHAPE = /^-|[,\p{Cc}]/u;
+
 /** Shared task runtime state and bd/br read-write operations across task route modules. */
 export interface TaskContext {
   readonly store: BoardStore;
@@ -340,6 +342,7 @@ export function createTaskContext(deps: TaskRoutesDeps): TaskContext {
     ids: readonly string[],
   ): Promise<(TaskEntry | null)[]> {
     if (ids.length === 0) return [];
+    if (ids.length === 1) return [await taskEntryById(ids[0]!)];
     const found = await rowsOf([
       "list",
       "--all",
@@ -617,7 +620,8 @@ export function createTaskContext(deps: TaskRoutesDeps): TaskContext {
   }
 
   function guardLabels(input: Record<string, string> | undefined): void {
-    const checked = labels.guardCallerLabels(input ?? {});
+    if (input === undefined) return;
+    const checked = labels.guardCallerLabels(input);
     if (!checked.ok) {
       throw badRequest(
         checked.error.code === "reserved_label"
@@ -626,9 +630,11 @@ export function createTaskContext(deps: TaskRoutesDeps): TaskContext {
         checked.error.code,
       );
     }
-    for (const [name, value] of Object.entries(input ?? {})) {
+    for (const name in input) {
+      if (!Object.hasOwn(input, name)) continue;
+      const value = input[name]!;
       const encoded = value === "" ? name : `${name}=${value}`;
-      if (name === "__proto__" || /^-|[,\p{Cc}]/u.test(encoded)) {
+      if (name === "__proto__" || INVALID_LABEL_SHAPE.test(encoded)) {
         throw badRequest(
           `${JSON.stringify(encoded)} isn't a label this board can store`,
           "invalid_label",
