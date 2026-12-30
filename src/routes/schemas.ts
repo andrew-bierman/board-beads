@@ -91,6 +91,11 @@ const builtIns: SchemaView[] = BUILT_IN_SCHEMAS.map((one) => ({
   at: null,
 }));
 
+const builtInById = new Map<string, SchemaView>(
+  builtIns.map((one) => [one.id, one]),
+);
+const builtInNames = new Set<string>(BUILT_IN_SCHEMAS.map((one) => one.name));
+
 const viewOf = (row: SchemaVersionRow): SchemaView => ({
   id: `${row.name}@${row.version}`,
   name: row.name,
@@ -134,7 +139,7 @@ export function createSchemaRoutes(deps: SchemaRouteDeps): SchemaRoutes {
           "invalid_schema_id",
         );
       }
-      const builtIn = builtIns.find((one) => one.id === input.id);
+      const builtIn = builtInById.get(input.id);
       if (builtIn !== undefined) return { schema: builtIn };
       const row = await registry.get(parsed.name, parsed.version);
       if (row === null) {
@@ -182,7 +187,7 @@ export function createSchemaRoutes(deps: SchemaRouteDeps): SchemaRoutes {
           `description: a schema description is at most ${SCHEMA_DESCRIPTION_MAX.toLocaleString("en-US")} characters`,
         );
       }
-      if (BUILT_IN_SCHEMAS.some((one) => one.name === body.name)) {
+      if (builtInNames.has(body.name)) {
         throw new HttpError(
           409,
           "reserved_schema",

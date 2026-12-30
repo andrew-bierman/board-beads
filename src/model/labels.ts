@@ -49,38 +49,50 @@ export function createLabels(options?: { namespace?: string }): LabelsApi {
   };
 
   const guardCallerLabels = (labels: BoardLabels): LabelGuardResult => {
-    for (const name of Object.keys(labels).sort()) {
+    const keys = Object.keys(labels);
+    if (keys.length === 0) return { ok: true };
+    if (keys.length > 1) keys.sort();
+    for (const name of keys) {
       const refusal = guardCallerLabel(name);
       if (refusal) return { ok: false, error: refusal };
     }
     return { ok: true };
   };
 
-  const toBdLabels = (labels: BoardLabels): string[] =>
-    Object.keys(labels)
-      .sort()
-      .map((name) => {
-        const value = labels[name];
-        return value === undefined || value === "" ? name : `${name}=${value}`;
-      });
+  const toBdLabels = (labels: BoardLabels): string[] => {
+    const keys = Object.keys(labels);
+    if (keys.length === 0) return [];
+    if (keys.length > 1) keys.sort();
+    const out = new Array<string>(keys.length);
+    for (let i = 0; i < keys.length; i += 1) {
+      const name = keys[i]!;
+      const value = labels[name];
+      out[i] = value === undefined || value === "" ? name : `${name}=${value}`;
+    }
+    return out;
+  };
 
   const fromBdLabels = (bdLabels: readonly string[]): BoardLabels => {
     const labels: Record<string, string> = {};
-    for (const bdLabel of bdLabels) {
+    for (let i = 0; i < bdLabels.length; i += 1) {
+      const bdLabel = bdLabels[i]!;
       const eq = bdLabel.indexOf("=");
       const name = eq === -1 ? bdLabel : bdLabel.slice(0, eq);
       const value = eq === -1 ? "" : bdLabel.slice(eq + 1);
       if (isOwnLabel(name)) continue;
       if (name.length > 0) {
-        // Own-property write: a plain assignment to `__proto__` sets the
-        // prototype instead of an own key, so the label would vanish from
-        // every read (and a non-object value is silently ignored).
-        Object.defineProperty(labels, name, {
-          value,
-          enumerable: true,
-          writable: true,
-          configurable: true,
-        });
+        // Own-property write only needed for `__proto__`, which otherwise sets
+        // the prototype instead of an own key.
+        if (name === "__proto__") {
+          Object.defineProperty(labels, name, {
+            value,
+            enumerable: true,
+            writable: true,
+            configurable: true,
+          });
+        } else {
+          labels[name] = value;
+        }
       }
     }
     return labels;
@@ -95,6 +107,8 @@ export function createLabels(options?: { namespace?: string }): LabelsApi {
     fromBdLabels,
   };
 }
+
+const INVALID_LABEL_CHARS = /^-|[,\p{Cc}]/u;
 
 /**
  * A caller's whole label write, checked before any of it lands: reserved and
@@ -111,7 +125,7 @@ export function guardLabelWrite(
     const refusal = labels.guardCallerLabel(name);
     if (refusal !== null) return refusal;
     const encoded = value === "" ? name : `${name}=${value}`;
-    return name === "__proto__" || /^-|[,\p{Cc}]/u.test(encoded)
+    return name === "__proto__" || INVALID_LABEL_CHARS.test(encoded)
       ? { code: "invalid_label", label: encoded }
       : null;
   };

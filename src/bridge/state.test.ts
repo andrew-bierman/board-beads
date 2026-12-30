@@ -63,4 +63,20 @@ describe("fileState", () => {
     const corrupt = fileState(corruptPath);
     await expect(corrupt.get("ok")).rejects.toThrow("doesn't parse as JSON");
   });
+
+  test("recovers if the parent directory is removed between writes", async () => {
+    const root = makeDir();
+    const nestedDir = join(root, "gone-dir");
+    const path = join(nestedDir, "sync-state.json");
+    const state = fileState(path);
+    await state.set("a", "1");
+
+    // Simulate external deletion of the state directory.
+    rmSync(nestedDir, { recursive: true, force: true });
+    await state.set("b", "2");
+
+    const reloaded = fileState(path);
+    expect(await reloaded.get("a")).toBe("1");
+    expect(await reloaded.get("b")).toBe("2");
+  });
 });

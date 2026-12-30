@@ -312,10 +312,11 @@ export function bridge(options: BridgeOptions): Bridge {
   // ---- registration -------------------------------------------------------
 
   async function register(side: Side): Promise<void> {
-    const me = await side.board.me();
-    const mine = (await side.board.watchers()).find(
-      (one) => one.owner === me.principal,
-    );
+    const [me, watchers] = await Promise.all([
+      side.board.me(),
+      side.board.watchers(),
+    ]);
+    const mine = watchers.find((one) => one.owner === me.principal);
     if (
       mine?.sync.some((one) => one.key === key && one.platform === PLATFORM)
     ) {

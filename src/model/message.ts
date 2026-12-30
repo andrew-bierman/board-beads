@@ -21,6 +21,8 @@ import { randomUUID } from "node:crypto";
 
 /** A fence that names a schema and holds a JSON object, as clients see it. */
 function blocksOf(text: string): MessageView["blocks"] {
+  // `findBlocks` only emits code fences whose info string starts with `json#`.
+  if (!text.includes("json#")) return [];
   return findBlocks(text)
     .filter((block) => block.data !== undefined)
     .map((block) => ({
@@ -41,9 +43,15 @@ const TITLE_FALLBACK = "board message";
 export function deriveTitle(text: string): string {
   const collapsed = text.replace(/\s+/g, " ").trim();
   if (collapsed.length === 0) return TITLE_FALLBACK;
-  const chars = Array.from(collapsed);
-  if (chars.length <= TITLE_MAX) return collapsed;
-  return `${chars.slice(0, TITLE_MAX).join("")}…`;
+  if (collapsed.length <= TITLE_MAX) return collapsed;
+  let count = 0;
+  let i = 0;
+  while (i < collapsed.length && count < TITLE_MAX) {
+    const cp = collapsed.codePointAt(i)!;
+    i += cp > 0xffff ? 2 : 1;
+    count += 1;
+  }
+  return i >= collapsed.length ? collapsed : `${collapsed.slice(0, i)}…`;
 }
 
 /** A message's bd create spec: title, text, bd labels, and the encoded metadata blob. */
@@ -110,12 +118,32 @@ export function issueToMessage(
     profile: null,
   };
 
+  const text = issue.description ?? "";
+  // Blobs written before removals dropped the key can hold an empty list.
+  const reactions: Record<string, string[]> = {};
+  for (const emoji in meta.reactions) {
+    if (!Object.hasOwn(meta.reactions, emoji)) continue;
+    const who = meta.reactions[emoji];
+    if (who !== undefined && who.length > 0) {
+      if (emoji === "__proto__") {
+        Object.defineProperty(reactions, emoji, {
+          value: who,
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        });
+      } else {
+        reactions[emoji] = who;
+      }
+    }
+  }
+
   return {
     ok: true,
     value: {
       id: issue.id,
       channel: meta.channel,
-      text: issue.description ?? "",
+      text,
       re: isRoot ? null : meta.thread,
       replyTo:
         meta.parent === null || meta.parent === meta.thread
@@ -123,10 +151,7 @@ export function issueToMessage(
           : meta.parent,
       thread: meta.thread,
       labels: deps.labels.fromBdLabels(deps.bdLabels ?? []),
-      // Blobs written before removals dropped the key can hold an empty list.
-      reactions: Object.fromEntries(
-        Object.entries(meta.reactions).filter(([, who]) => who.length > 0),
-      ),
+      reactions,
       by,
       noSync: meta.noSync,
       origin: (meta.origin ?? null) as MessageOrigin,
@@ -135,19 +160,25 @@ export function issueToMessage(
       editedAt: meta.editedAt,
       deleted: meta.deleted,
       undelivered: {},
-      attachments: (meta.attachments ?? []).map((file) => ({ ...file })),
+      attachments:
+        meta.attachments === undefined || meta.attachments.length === 0
+          ? []
+          : meta.attachments.map((file) => ({ ...file })),
       ...(meta.schedule !== undefined && { schedule: { ...meta.schedule } }),
-      links: (meta.links ?? []).map((link) => ({
-        ...link,
-        snapshot:
-          link.snapshot === null
-            ? null
-            : {
-                ...link.snapshot,
-                files: link.snapshot.files.map((file) => ({ ...file })),
-              },
-      })),
-      blocks: blocksOf(issue.description ?? ""),
+      links:
+        meta.links === undefined || meta.links.length === 0
+          ? []
+          : meta.links.map((link) => ({
+              ...link,
+              snapshot:
+                link.snapshot === null
+                  ? null
+                  : {
+                      ...link.snapshot,
+                      files: link.snapshot.files.map((file) => ({ ...file })),
+                    },
+            })),
+      blocks: blocksOf(text),
       version: meta.version,
       revision: meta.revision,
       author: identity?.view ?? null,

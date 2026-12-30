@@ -151,6 +151,7 @@ const HANDLE_MENTION =
 
 /** Strip fenced and inline code spans so mentions inside code are ignored. */
 function proseOnly(text: string): string {
+  if (!text.includes("`")) return text;
   // Replace fenced code blocks and inline code spans with spaces of equal length.
   return text
     .replace(/```[\s\S]*?(?:```|$)/g, (m) => " ".repeat(m.length))
@@ -159,21 +160,26 @@ function proseOnly(text: string): string {
 
 /** Every `@[…]` and `@handle` mentioned in prose, normalized via `mentionTerm`. */
 export function mentionTerms(text: string): string[] {
+  if (!text.includes("@")) return [];
   const prose = proseOnly(text);
+  if (!prose.includes("@")) return [];
   const terms = new Set<string>();
-  for (const match of prose.matchAll(EXACT_MENTION)) {
-    const actor = match[1];
-    if (actor !== undefined && actor.length > 0) {
-      terms.add(mentionTerm(actor));
+  let scan = prose;
+  if (prose.includes("@[")) {
+    for (const match of prose.matchAll(EXACT_MENTION)) {
+      const actor = match[1];
+      if (actor !== undefined && actor.length > 0) {
+        terms.add(mentionTerm(actor));
+      }
     }
+    scan = prose.replace(EXACT_MENTION, (m) => " ".repeat(m.length));
   }
-  const withoutExact = prose.replace(EXACT_MENTION, (m) =>
-    " ".repeat(m.length),
-  );
-  for (const match of withoutExact.matchAll(HANDLE_MENTION)) {
-    const handle = match[1];
-    if (handle !== undefined && handle.length > 0) {
-      terms.add(mentionTerm(handle));
+  if (scan.includes("@")) {
+    for (const match of scan.matchAll(HANDLE_MENTION)) {
+      const handle = match[1];
+      if (handle !== undefined && handle.length > 0) {
+        terms.add(mentionTerm(handle));
+      }
     }
   }
   return [...terms];
@@ -184,12 +190,16 @@ export function mentionsIn(
   text: string,
   match: { terms: readonly string[]; prefixes: readonly string[] },
 ): boolean {
+  if (match.terms.length === 0 && match.prefixes.length === 0) return false;
+  if (!text.includes("@")) return false;
   const found = mentionTerms(text);
-  return found.some(
-    (term) =>
-      match.terms.includes(term) ||
-      match.prefixes.some((prefix) => leads(prefix, term)),
-  );
+  for (const term of found) {
+    if (match.terms.includes(term)) return true;
+    for (const prefix of match.prefixes) {
+      if (leads(prefix, term)) return true;
+    }
+  }
+  return false;
 }
 
 /**
@@ -292,10 +302,6 @@ export function pageActors<T extends PageableActor>(
     );
 
   const prefix = query.prefix?.toLowerCase();
-  const at = new Map<string, number>();
-  for (let i = 0; i < keyed.length; i += 1) {
-    at.set(keyed[i]!.actor.id, i);
-  }
 
   let from = 0;
   if (prefix !== undefined) {
@@ -308,8 +314,16 @@ export function pageActors<T extends PageableActor>(
   }
   if (query.after !== undefined) {
     const decoded = decodeActorCursor(query.after);
-    const idx = decoded === null ? undefined : at.get(decoded);
-    if (idx === undefined) return { ok: false, code: "invalid_cursor" };
+    let idx = -1;
+    if (decoded !== null) {
+      for (let i = 0; i < keyed.length; i += 1) {
+        if (keyed[i]!.actor.id === decoded) {
+          idx = i;
+          break;
+        }
+      }
+    }
+    if (idx === -1) return { ok: false, code: "invalid_cursor" };
     from = Math.max(from, idx + 1);
   }
 
