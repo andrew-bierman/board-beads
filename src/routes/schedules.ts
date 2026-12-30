@@ -363,6 +363,9 @@ export function createScheduleRoutes(deps: ScheduleRouteDeps): ScheduleRoutes {
     };
   };
 
+  /** Known issue id per schedule number `n`, avoiding full-table `load(true)` scans on `cancelSchedule`. */
+  const issueIdByNumber = new Map<number, string>();
+
   /** Every schedule the tracker holds: the pending ones, or all of them. */
   const load = async (all: boolean): Promise<Schedule[]> => {
     const rows = await store.rows(["list", "--label", label], {
@@ -371,7 +374,10 @@ export function createScheduleRoutes(deps: ScheduleRouteDeps): ScheduleRoutes {
     const out: Schedule[] = [];
     for (const row of rows) {
       const schedule = decodeScheduleRow(row);
-      if (schedule !== null) out.push(schedule);
+      if (schedule !== null) {
+        issueIdByNumber.set(schedule.record.n, schedule.issueId);
+        out.push(schedule);
+      }
     }
     return out.sort((a, b) => a.record.n - b.record.n);
   };
@@ -379,11 +385,23 @@ export function createScheduleRoutes(deps: ScheduleRouteDeps): ScheduleRoutes {
   /** Read one schedule directly by its issue id (O(1) lookup instead of scanning all schedules). */
   const loadById = async (issueId: string): Promise<Schedule | null> => {
     const row = await store.rowById(issueId);
-    return row === null ? null : decodeScheduleRow(row);
+    if (row === null) return null;
+    const decoded = decodeScheduleRow(row);
+    if (decoded !== null) {
+      issueIdByNumber.set(decoded.record.n, decoded.issueId);
+    }
+    return decoded;
   };
 
-  const byNumber = async (n: number): Promise<Schedule | null> =>
-    (await load(true)).find((one) => one.record.n === n) ?? null;
+  const byNumber = async (n: number): Promise<Schedule | null> => {
+    const knownId = issueIdByNumber.get(n);
+    if (knownId !== undefined) {
+      const direct = await loadById(knownId);
+      if (direct !== null && direct.record.n === n) return direct;
+      issueIdByNumber.delete(n);
+    }
+    return (await load(true)).find((one) => one.record.n === n) ?? null;
+  };
 
   const writeRecord = async (
     issueId: string,
@@ -504,7 +522,10 @@ export function createScheduleRoutes(deps: ScheduleRouteDeps): ScheduleRoutes {
   };
 
   const rearm = (): void => {
-    const soonest = Math.min(...due.values());
+    let soonest = Infinity;
+    for (const at of due.values()) {
+      if (at < soonest) soonest = at;
+    }
     arm(Number.isFinite(soonest) ? soonest - Date.now() : WAIT_MAX_MS);
   };
 
@@ -532,23 +553,24 @@ export function createScheduleRoutes(deps: ScheduleRouteDeps): ScheduleRoutes {
       due.delete(issueId);
       return;
     }
-    const schedule = await placed(found);
-    const r = schedule.record;
-    const at = r.next;
-    if (at === null) return;
+    const at = found.record.next;
     if (Date.now() < at - EARLY_MS) {
       due.set(issueId, at);
       return;
     }
-    const n = r.sent;
-    if (r.re !== null) {
-      const root = await store.entryById(r.re);
+    // Resolve reply root once for both placement and deleted-thread validation.
+    let schedule = found;
+    if (found.record.re !== null) {
+      const root = await store.entryById(found.record.re);
       if (root === null || root.meta.deleted) {
         await change(issueId, cancelAs("thread_deleted"));
         due.delete(issueId);
         return;
       }
+      schedule = placedWith(found, root.meta.channel);
     }
+    const r = schedule.record;
+    const n = r.sent;
     const caller = await callerAt(binding, r.as, r.n, n);
     const access = caller === null ? null : routeCallerOf(caller).access;
     const mayPost =
@@ -842,6 +864,7 @@ export function createScheduleRoutes(deps: ScheduleRouteDeps): ScheduleRoutes {
           );
         }
         highest = record.n;
+        issueIdByNumber.set(record.n, issueId);
         return { issueId, text: body.text, record };
       });
       if (made.record.next !== null) {
@@ -865,18 +888,22 @@ export function createScheduleRoutes(deps: ScheduleRouteDeps): ScheduleRoutes {
       const byName = query.by === "me" ? who.actorId : query.by;
       const under = byName?.endsWith("/") ?? false;
       const wanted = under ? byName?.slice(0, -1) : byName;
+      const wantedLower = wanted?.toLowerCase();
+      const wantedSlash = wanted !== undefined ? `${wanted}/` : "";
+      const wantedPlus = wanted !== undefined ? `${wanted}+` : "";
+      const wantedLowerSlash =
+        wantedLower !== undefined ? `${wantedLower}/` : "";
       const madeBy = (record: ScheduleRecord): boolean => {
-        if (wanted === undefined) return true;
+        if (wanted === undefined || wantedLower === undefined) return true;
         const actor = record.by.actor;
+        if (actor === wanted) return true;
         const handle = record.author.handle.toLowerCase();
-        const name = wanted.toLowerCase();
+        if (handle === wantedLower) return true;
         return (
-          actor === wanted ||
-          handle === name ||
-          (under &&
-            (actor.startsWith(`${wanted}/`) ||
-              actor.startsWith(`${wanted}+`) ||
-              handle.startsWith(`${name}/`)))
+          under &&
+          (actor.startsWith(wantedSlash) ||
+            actor.startsWith(wantedPlus) ||
+            handle.startsWith(wantedLowerSlash))
         );
       };
       const all = await load(query.all === true);
