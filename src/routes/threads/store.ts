@@ -1,4 +1,9 @@
 import { HttpError, type BoardBinding, type MessageView } from "@vercel/board";
+import { probeCapabilities } from "../../bd/capabilities.ts";
+import {
+  ServerTransport,
+  type BdTransportClient,
+} from "../../bd/server/transport.ts";
 import { BdTransport, wholeList } from "../../bd/transport.ts";
 import { compareBdVersions } from "../../bd/version.ts";
 import {
@@ -59,15 +64,26 @@ export function createBoardStore(options: BoardStoreOptions): BoardStore {
   const labels = createLabels({ namespace: codec.namespace });
   const gate0 = createWriteGate();
   const systemActor = options.systemActor ?? "board-beads";
-  const transport = new BdTransport({
-    dir: options.dir,
-    bin: options.bdPath,
-    brBin: options.brPath,
-    engine: options.engine,
-    actor: systemActor,
-    journal: true,
-    timeoutMs: options.timeoutMs,
-  });
+  const transport: BdTransportClient =
+    options.server !== undefined
+      ? new ServerTransport({
+          ...options.server,
+          actor: options.server.actor ?? systemActor,
+          journal: options.server.journal ?? true,
+          ...(options.timeoutMs !== undefined &&
+            options.server.timeoutMs === undefined && {
+              timeoutMs: options.timeoutMs,
+            }),
+        })
+      : new BdTransport({
+          dir: options.dir ?? "",
+          bin: options.bdPath,
+          brBin: options.brPath,
+          engine: options.engine,
+          actor: systemActor,
+          journal: true,
+          timeoutMs: options.timeoutMs,
+        });
 
   const state: PersistedState = {
     assignments: emptyActorAssignments,
@@ -383,19 +399,35 @@ export function createBoardStore(options: BoardStoreOptions): BoardStore {
     ensureReady: async (): Promise<void> => {
       if (ready === null) {
         ready = (async () => {
-          const version = await transport.version();
-          const br = transport.engine === "br";
-          const floor = br ? BR_MIN_VERSION : BD_MIN_VERSION;
-          const ceiling = br ? 1 : 2;
-          if (
-            compareBdVersions(version, floor) < 0 ||
-            version.major >= ceiling
-          ) {
-            throw unavailable(
-              `${transport.engine} ${version.major}.${version.minor}.${version.patch} is outside the documented range (${br ? BR_RANGE : BD_RANGE}): upgrade ${transport.engine}, then rebind`,
-            );
+          if (transport instanceof ServerTransport) {
+            const caps = await probeCapabilities(transport);
+            const br = caps.engine === "br";
+            const floor = br ? BR_MIN_VERSION : BD_MIN_VERSION;
+            const ceiling = br ? 1 : 2;
+            if (
+              compareBdVersions(caps.version, floor) < 0 ||
+              caps.version.major >= ceiling
+            ) {
+              throw unavailable(
+                `${caps.engine} ${caps.version.major}.${caps.version.minor}.${caps.version.patch} is outside the documented range (${br ? BR_RANGE : BD_RANGE}): upgrade ${caps.engine}, then rebind`,
+              );
+            }
+            state.repliesTo = caps.supportsRepliesToDep;
+          } else {
+            const version = await transport.version();
+            const br = transport.engine === "br";
+            const floor = br ? BR_MIN_VERSION : BD_MIN_VERSION;
+            const ceiling = br ? 1 : 2;
+            if (
+              compareBdVersions(version, floor) < 0 ||
+              version.major >= ceiling
+            ) {
+              throw unavailable(
+                `${transport.engine} ${version.major}.${version.minor}.${version.patch} is outside the documented range (${br ? BR_RANGE : BD_RANGE}): upgrade ${transport.engine}, then rebind`,
+              );
+            }
+            state.repliesTo = (await probeRepliesTo(probeRun)).repliesTo;
           }
-          state.repliesTo = (await probeRepliesTo(probeRun)).repliesTo;
           await loadState();
         })();
         ready.catch(() => {

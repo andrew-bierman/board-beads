@@ -1,7 +1,11 @@
 import type { BoardBinding, Caller, MessageView } from "@vercel/board";
 import type { Access } from "@vercel/board/access";
 import type { EngineChoice } from "../../bd/engine.ts";
-import type { BdResult, BdTransport } from "../../bd/transport.ts";
+import type {
+  BdTransportClient,
+  ServerTransportOptions,
+} from "../../bd/server/transport.ts";
+import type { BdResult } from "../../bd/transport.ts";
 import type { WriteGate } from "../../model/metadata.ts";
 import type {
   ActorAssignments,
@@ -110,8 +114,11 @@ export interface MessageEntry {
 
 /** Options for the store every route group shares. */
 export interface BoardStoreOptions {
-  /** Tracker workspace directory (bd's cwd for every call). */
-  dir: string;
+  /**
+   * Tracker workspace directory (bd's cwd for every local subprocess call).
+   * Required for local mode; optional when `server` is configured.
+   */
+  dir?: string;
   /** Explicit bd binary path. Defaults to `bd` on PATH. */
   bdPath?: string;
   /** Explicit br (beads_rust) binary path, for a br tracker. Defaults to `br` on PATH. */
@@ -121,6 +128,12 @@ export interface BoardStoreOptions {
    * reads it off the tracker's `.beads/metadata.json`.
    */
   engine?: EngineChoice;
+  /**
+   * Opt-in Server-Authority HTTP/JSON transport configuration (or pre-built
+   * `BdTransportClient`), routing tracker calls to a shared `bd serve` or
+   * proxied Beads server instead of spawning local `bd` subprocesses.
+   */
+  server?: Omit<ServerTransportOptions, "actor"> & { actor?: string };
   /** Actor slug for writes made outside any caller's identity (probes, markers). */
   systemActor?: string;
   /** Label and metadata namespace override (several boards over one tracker). */
@@ -161,7 +174,7 @@ export interface ThreadsHooks {
  * tasks, watchers, and sync records plug into this same store.
  */
 export interface BoardStore {
-  readonly transport: BdTransport;
+  readonly transport: BdTransportClient;
   readonly codec: MetadataCodec;
   /** The caller-label API bound to this board's namespace. */
   readonly labels: LabelsApi;
