@@ -774,145 +774,229 @@ export function createTaskCreateRoutes(
         });
       }
 
-      const views: MessageView[] = [];
-      for (const [at, task] of input.tasks.entries()) {
+      // Pre-check which indices already landed on a retry, and allocate all
+      // required sequence numbers (task creation + assigned news) in a single
+      // `nextSeqBatch` spawn instead of up to 2N sequential `nextSeq()` calls.
+      const existingByIndex = new Map<number, TaskEntry>();
+      let seqsNeeded = 0;
+      for (const [at] of input.tasks.entries()) {
         const id = createdIds[at] ?? "";
         if (begun !== null) {
           const whole = begunEntries.get(id) ?? (await ctx.taskEntryById(id));
           if (whole !== null) {
-            views.push(ctx.viewOf(whole));
+            existingByIndex.set(at, whole);
             continue;
           }
         }
-        const seq = await store.nextSeq();
-        const outsideNeeds = inside[at]?.outside ?? [];
-        const insideNeeds = (inside[at]?.refs ?? []).map(
-          (one) => createdIds[one.at] ?? "",
-        );
-        const satisfied =
-          insideNeeds.length === 0 &&
-          outsideNeeds.every(
-            (need) => outsideById.get(need)?.task.state === "completed",
-          );
-        const maker = authorRecordOf(identity);
+        seqsNeeded += 1;
         const recordFor = assignees[at] ?? null;
-        const recordNeeds = [...insideNeeds, ...outsideNeeds];
-        const record: TaskRecord = {
-          state: recordNeeds.length > 0 && !satisfied ? "waiting" : "ready",
-          owner: identity.principalId,
-          by: identity.actorId,
-          for: recordFor,
-          assignedBy: maker,
-          needs: recordNeeds,
-          needsBy: recordNeeds.length > 0 ? maker : null,
-          blocked: null,
-          result: null,
-          reason: null,
-          seq,
-        };
-        const meta = initialMessageMeta({
-          channel,
-          thread: id,
-          client: null,
-          noSync: task.noSync ?? false,
-          attachments: carried[at] ?? [],
-        });
-        const encoded = codec.encodeMessage(meta);
-        if (!encoded.ok) {
-          throw badRequest(
-            `a batched task's metadata is too large to store (${encoded.error.bytes} > ${encoded.error.limit} bytes)`,
-            "metadata_too_large",
-          );
+        if (
+          onTaskNews !== undefined &&
+          recordFor !== null &&
+          recordFor !== identity.actorId
+        ) {
+          seqsNeeded += 1;
         }
-        const move: TaskMove = {
-          n: newMoveNonce(),
-          events: [
-            {
-              type: "task.created",
-              state: record.state === "waiting" ? "waiting" : "ready",
-            },
-            ...(record.state === "ready" && record.needs.length > 0
-              ? [
-                  {
-                    type: "task.ready",
-                    state: "ready",
-                    for: recordFor,
-                  } as TaskMoveEntry,
-                ]
-              : []),
-          ],
-        };
-        const blob: Record<string, JsonValue> = {
-          ...encoded.value,
-          [`${ns}.seq`]: seq,
-          [taskKey]: encodeTaskRecord(record),
-          [mvKeyOf(ns)]: move.n,
-          [authorKeyOf(ns)]: slug,
-        };
-        const addLabels = [
-          `${ns}.channel=${channel}`,
-          `${ns}.root`,
-          `${TASK_LABEL}=${record.state}`,
-          ...callerLabelArgs(task.labels),
-        ];
-        await store.run(
-          [
-            "update",
-            id,
-            ...(task.text ? [`--description=${task.text}`] : []),
-            "--metadata",
-            JSON.stringify(blob),
-            ...addLabels.flatMap((label) => ["--add-label", label]),
-            "--json",
-          ],
-          slug,
-        );
-        const stamped = await ctx.stampMove(id, slug, move);
-        if (record.needs.length > 1 && store.transport.engine === "bd") {
+      }
+      let nextSeqCursor =
+        seqsNeeded > 0 ? await store.nextSeqBatch(seqsNeeded) : 0;
+
+      interface CreatedPlan {
+        at: number;
+        id: string;
+        seq: number;
+        newsSeq: number | null;
+        recordFor: string | null;
+        hasInsideNeeds: boolean;
+        stamped: TaskEntry | null;
+      }
+
+      const createdPlans = new Map<number, CreatedPlan>();
+      const allDeps: { op: "dep-add"; from: string; to: string }[] = [];
+
+      const flushDeps = async (): Promise<void> => {
+        if (allDeps.length === 0) return;
+        const batch = allDeps.splice(0, allDeps.length);
+        if (batch.length > 1 && store.transport.engine === "bd") {
           try {
-            await store.transport.batch(
-              record.needs.map((need) => ({
-                op: "dep-add" as const,
-                from: id,
-                to: need,
-              })),
-              { extraEnv: { BEADS_ACTOR: slug } },
-            );
+            await store.transport.batch(batch, {
+              extraEnv: { BEADS_ACTOR: slug },
+            });
+            return;
           } catch {
-            for (const need of record.needs) {
-              await store
-                .run(["dep", "add", id, need], slug)
-                .catch(() => undefined);
-            }
-          }
-        } else {
-          for (const need of record.needs) {
-            await store
-              .run(["dep", "add", id, need], slug)
-              .catch(() => undefined);
+            // Fall back to best-effort per-edge addition.
           }
         }
-        const entry = stamped ?? (await ctx.taskEntryById(id));
+        for (const dep of batch) {
+          await store
+            .run(["dep", "add", dep.from, dep.to], slug)
+            .catch(() => undefined);
+        }
+      };
+
+      try {
+        for (const [at, task] of input.tasks.entries()) {
+          if (existingByIndex.has(at)) continue;
+          const id = createdIds[at] ?? "";
+          const seq = nextSeqCursor++;
+          const outsideNeeds = inside[at]?.outside ?? [];
+          const insideNeeds = (inside[at]?.refs ?? []).map(
+            (one) => createdIds[one.at] ?? "",
+          );
+          const satisfied =
+            insideNeeds.length === 0 &&
+            outsideNeeds.every(
+              (need) => outsideById.get(need)?.task.state === "completed",
+            );
+          const maker = authorRecordOf(identity);
+          const recordFor = assignees[at] ?? null;
+          const newsSeq =
+            onTaskNews !== undefined &&
+            recordFor !== null &&
+            recordFor !== identity.actorId
+              ? nextSeqCursor++
+              : null;
+          const recordNeeds = [...insideNeeds, ...outsideNeeds];
+          const record: TaskRecord = {
+            state: recordNeeds.length > 0 && !satisfied ? "waiting" : "ready",
+            owner: identity.principalId,
+            by: identity.actorId,
+            for: recordFor,
+            assignedBy: maker,
+            needs: recordNeeds,
+            needsBy: recordNeeds.length > 0 ? maker : null,
+            blocked: null,
+            result: null,
+            reason: null,
+            seq,
+          };
+          const meta = initialMessageMeta({
+            channel,
+            thread: id,
+            client: null,
+            noSync: task.noSync ?? false,
+            attachments: carried[at] ?? [],
+          });
+          const encoded = codec.encodeMessage(meta);
+          if (!encoded.ok) {
+            throw badRequest(
+              `a batched task's metadata is too large to store (${encoded.error.bytes} > ${encoded.error.limit} bytes)`,
+              "metadata_too_large",
+            );
+          }
+          const move: TaskMove = {
+            n: newMoveNonce(),
+            events: [
+              {
+                type: "task.created",
+                state: record.state === "waiting" ? "waiting" : "ready",
+              },
+              ...(record.state === "ready" && record.needs.length > 0
+                ? [
+                    {
+                      type: "task.ready",
+                      state: "ready",
+                      for: recordFor,
+                    } as TaskMoveEntry,
+                  ]
+                : []),
+            ],
+          };
+          const blob: Record<string, JsonValue> = {
+            ...encoded.value,
+            [`${ns}.seq`]: seq,
+            [taskKey]: encodeTaskRecord(record),
+            [mvKeyOf(ns)]: move.n,
+            [authorKeyOf(ns)]: slug,
+          };
+          const addLabels = [
+            `${ns}.channel=${channel}`,
+            `${ns}.root`,
+            `${TASK_LABEL}=${record.state}`,
+            ...callerLabelArgs(task.labels),
+          ];
+          await store.run(
+            [
+              "update",
+              id,
+              ...(task.text ? [`--description=${task.text}`] : []),
+              "--metadata",
+              JSON.stringify(blob),
+              ...addLabels.flatMap((label) => ["--add-label", label]),
+              "--json",
+            ],
+            slug,
+          );
+          const stamped = await ctx.stampMove(id, slug, move);
+          for (const need of record.needs) {
+            allDeps.push({ op: "dep-add", from: id, to: need });
+          }
+          createdPlans.set(at, {
+            at,
+            id,
+            seq,
+            newsSeq,
+            recordFor,
+            hasInsideNeeds: insideNeeds.length > 0,
+            stamped,
+          });
+        }
+      } catch (error) {
+        await flushDeps().catch(() => undefined);
+        throw error;
+      }
+
+      await flushDeps();
+
+      // Batch any post-stamp reads that `stampMove` couldn't satisfy directly
+      // (e.g., on `br` where `update --json` omits labels) into one list call.
+      const missingIds: string[] = [];
+      for (const plan of createdPlans.values()) {
+        if (plan.stamped === null) missingIds.push(plan.id);
+      }
+      const fetchedById = new Map<string, TaskEntry>();
+      if (missingIds.length > 0) {
+        const fetched = await ctx.taskEntriesByIds(missingIds);
+        for (const entry of fetched) {
+          if (entry !== null) fetchedById.set(entry.row.id, entry);
+        }
+      }
+
+      const views: MessageView[] = [];
+      const createdAtIso = new Date().toISOString();
+      for (const [at] of input.tasks.entries()) {
+        const existing = existingByIndex.get(at);
+        if (existing !== undefined) {
+          views.push(ctx.viewOf(existing));
+          continue;
+        }
+        const plan = createdPlans.get(at);
+        if (plan === undefined) continue;
+        const entry = plan.stamped ?? fetchedById.get(plan.id) ?? null;
         if (entry !== null) {
-          const made =
-            insideNeeds.length === 0
-              ? await ctx.settledView(ctx.viewOf(entry))
-              : ctx.viewOf(entry);
+          const made = !plan.hasInsideNeeds
+            ? await ctx.settledView(ctx.viewOf(entry))
+            : ctx.viewOf(entry);
           views.push(made);
           store.notifyMessagePosted({
             message: made,
             actorId: identity.actorId,
-            seq,
+            seq: plan.seq,
           });
-          if (recordFor !== null && recordFor !== identity.actorId) {
-            onTaskNews?.({
+          if (
+            onTaskNews !== undefined &&
+            plan.recordFor !== null &&
+            plan.recordFor !== identity.actorId &&
+            plan.newsSeq !== null
+          ) {
+            onTaskNews({
               kind: "assigned",
-              thread: id,
+              thread: plan.id,
               channel,
-              for: recordFor,
+              for: plan.recordFor,
               by: identity.actorId,
-              at: new Date().toISOString(),
-              seq: await store.nextSeq(),
+              at: createdAtIso,
+              seq: plan.newsSeq,
             });
           }
         }
