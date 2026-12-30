@@ -60,12 +60,15 @@ const EMPTY_TYPING_CURSOR: string = createHash("sha256")
 
 const EMPTY_TYPING_VIEWS: readonly TypingView[] = [];
 
-function channelMatches(asked: string | undefined, channel: string): boolean {
-  if (asked === undefined) return true;
+function compileChannelMatcher(
+  asked: string | undefined,
+): ((channel: string) => boolean) | null {
+  if (asked === undefined) return null;
   if (asked.endsWith("/")) {
-    return channel === asked.slice(0, -1) || channel.startsWith(asked);
+    const exact = asked.slice(0, -1);
+    return (channel: string) => channel === exact || channel.startsWith(asked);
   }
-  return channel === asked;
+  return (channel: string) => channel === asked;
 }
 
 export function createTypingRoutes(deps: TypingRouteDeps): TypingRoutes {
@@ -74,13 +77,18 @@ export function createTypingRoutes(deps: TypingRouteDeps): TypingRoutes {
   const waiting = new Set<() => void>();
   let version = 0;
   let started = 0;
-  let cachedViews: { version: number; views: readonly TypingView[] } | null =
-    null;
+  let earliestExpiry = Infinity;
+  let cachedViews: {
+    version: number;
+    views: readonly TypingView[];
+    cursor: string | null;
+  } | null = null;
 
   const keyOf = (thread: string, actorId: string): string =>
     `${thread}\u001f${actorId}`;
 
   const wake = (): void => {
+    if (waiting.size === 0) return;
     for (const done of [...waiting]) done();
   };
 
@@ -90,14 +98,32 @@ export function createTypingRoutes(deps: TypingRouteDeps): TypingRoutes {
     wake();
   };
 
+  const recomputeEarliestExpiry = (): number => {
+    let next = Infinity;
+    for (const entry of kept.values()) {
+      if (entry.until < next) next = entry.until;
+    }
+    earliestExpiry = next;
+    return next;
+  };
+
   const expire = (now: number): void => {
+    if (kept.size === 0) {
+      earliestExpiry = Infinity;
+      return;
+    }
+    if (now < earliestExpiry) return;
     let removed = false;
+    let next = Infinity;
     for (const [key, entry] of kept) {
       if (entry.until <= now) {
         kept.delete(key);
         removed = true;
+      } else if (entry.until < next) {
+        next = entry.until;
       }
     }
+    earliestExpiry = next;
     if (removed) cachedViews = null;
   };
 
@@ -113,6 +139,11 @@ export function createTypingRoutes(deps: TypingRouteDeps): TypingRoutes {
       since: before?.since ?? ++started,
     };
     kept.set(key, entry);
+    if (until < earliestExpiry) {
+      earliestExpiry = until;
+    } else if (before !== undefined && before.until <= earliestExpiry) {
+      earliestExpiry = 0;
+    }
     if (
       before === undefined ||
       before.status !== view.status ||
@@ -126,6 +157,7 @@ export function createTypingRoutes(deps: TypingRouteDeps): TypingRoutes {
 
   const stopOnPost = store.onMessagePosted(({ message, actorId }) => {
     if (kept.delete(keyOf(message.thread, actorId))) {
+      earliestExpiry = kept.size === 0 ? Infinity : 0;
       changed();
     }
   });
@@ -143,23 +175,48 @@ export function createTypingRoutes(deps: TypingRouteDeps): TypingRoutes {
 
   const snapshot = (): {
     typing: readonly TypingView[];
+    unfilteredCursor: () => string;
     changed: (ms: number, signal: AbortSignal) => Promise<void>;
   } => {
     expire(Date.now());
     const readVersion = version;
-    let typing: readonly TypingView[];
+    let state = cachedViews;
     if (kept.size === 0) {
-      typing = EMPTY_TYPING_VIEWS;
-    } else if (cachedViews !== null && cachedViews.version === readVersion) {
-      typing = cachedViews.views;
-    } else {
-      typing = [...kept.values()]
+      return {
+        typing: EMPTY_TYPING_VIEWS,
+        unfilteredCursor: () => EMPTY_TYPING_CURSOR,
+        changed: (ms: number, signal: AbortSignal) =>
+          new Promise<void>((resolve) => {
+            if (version !== readVersion || ms <= 0 || signal.aborted) {
+              resolve();
+              return;
+            }
+            const done = (): void => {
+              clearTimeout(timer);
+              signal.removeEventListener("abort", done);
+              waiting.delete(done);
+              resolve();
+            };
+            const timer = setTimeout(done, ms);
+            signal.addEventListener("abort", done, { once: true });
+            waiting.add(done);
+          }),
+      };
+    }
+    if (state === null || state.version !== readVersion) {
+      const views = [...kept.values()]
         .sort((a, b) => a.since - b.since)
         .map(({ until: _until, since: _since, ...view }) => view);
-      cachedViews = { version: readVersion, views: typing };
+      state = { version: readVersion, views, cursor: null };
+      cachedViews = state;
     }
+    const captured = state;
     return {
-      typing,
+      typing: captured.views,
+      unfilteredCursor: () => {
+        captured.cursor ??= typingCursor(captured.views);
+        return captured.cursor;
+      },
       changed: (ms: number, signal: AbortSignal) =>
         new Promise<void>((resolve) => {
           if (version !== readVersion || ms <= 0 || signal.aborted) {
@@ -167,11 +224,9 @@ export function createTypingRoutes(deps: TypingRouteDeps): TypingRoutes {
             return;
           }
           const now = Date.now();
-          let next = ms;
-          for (const entry of kept.values()) {
-            const left = entry.until - now;
-            if (left < next) next = left;
-          }
+          const soonest =
+            earliestExpiry === 0 ? recomputeEarliestExpiry() : earliestExpiry;
+          const next = soonest === Infinity ? ms : Math.min(ms, soonest - now);
           const done = (): void => {
             clearTimeout(timer);
             signal.removeEventListener("abort", done);
@@ -244,18 +299,33 @@ export function createTypingRoutes(deps: TypingRouteDeps): TypingRoutes {
     ): Promise<TypingPage> {
       await store.ensureReady();
       const who = routeCallerOf(caller);
+      const matchChannel = compileChannelMatcher(query.channel);
       const deadline = Date.now() + (query.wait ?? 0) * 1000;
       for (;;) {
         const now = snapshot();
-        const typing =
-          now.typing.length === 0
-            ? []
-            : now.typing.filter(
-                (one) =>
-                  who.access.readable(one.channel) &&
-                  channelMatches(query.channel, one.channel),
-              );
-        const cursor = typingCursor(typing);
+        let typing: TypingView[];
+        let cursor: string;
+        if (now.typing.length === 0) {
+          typing = [];
+          cursor = EMPTY_TYPING_CURSOR;
+        } else {
+          typing = [];
+          for (let i = 0; i < now.typing.length; i += 1) {
+            const one = now.typing[i]!;
+            if (
+              who.access.readable(one.channel) &&
+              (matchChannel === null || matchChannel(one.channel))
+            ) {
+              typing.push(one);
+            }
+          }
+          cursor =
+            typing.length === 0
+              ? EMPTY_TYPING_CURSOR
+              : typing.length === now.typing.length
+                ? now.unfilteredCursor()
+                : typingCursor(typing);
+        }
         const left = deadline - Date.now();
         if (cursor !== query.after || left <= 0 || signal.aborted) {
           return { typing, cursor };
@@ -271,6 +341,8 @@ export function createTypingRoutes(deps: TypingRouteDeps): TypingRoutes {
       stopOnPost();
       stopOnRename();
       kept.clear();
+      earliestExpiry = Infinity;
+      cachedViews = null;
       wake();
     },
   };

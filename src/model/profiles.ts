@@ -148,14 +148,23 @@ export function mentionTerm(name: string): string {
 const EXACT_MENTION = /@\[([^\]\s]+)\]/g;
 const HANDLE_MENTION =
   /(?<![\w@.-])@([a-z0-9](?:[a-z0-9._-]*[a-z0-9])?(?:\/[a-z0-9](?:[a-z0-9._-]*[a-z0-9])?)*)(?!:\S|[a-z0-9_/-]|\.(?=[a-z0-9]))/gi;
+const FENCED_CODE_RE = /```[\s\S]*?(?:```|$)/g;
+const INLINE_CODE_RE = /`[^`\n]*`/g;
+const BASE64URL_RE = /^[A-Za-z0-9_-]+$/;
+
+const blankSpan = (match: string): string => " ".repeat(match.length);
 
 /** Strip fenced and inline code spans so mentions inside code are ignored. */
 function proseOnly(text: string): string {
   if (!text.includes("`")) return text;
   // Replace fenced code blocks and inline code spans with spaces of equal length.
-  return text
-    .replace(/```[\s\S]*?(?:```|$)/g, (m) => " ".repeat(m.length))
-    .replace(/`[^`\n]*`/g, (m) => " ".repeat(m.length));
+  let out = text.includes("```")
+    ? text.replace(FENCED_CODE_RE, blankSpan)
+    : text;
+  if (out.includes("`")) {
+    out = out.replace(INLINE_CODE_RE, blankSpan);
+  }
+  return out;
 }
 
 /** Every `@[…]` and `@handle` mentioned in prose, normalized via `mentionTerm`. */
@@ -172,7 +181,7 @@ export function mentionTerms(text: string): string[] {
         terms.add(mentionTerm(actor));
       }
     }
-    scan = prose.replace(EXACT_MENTION, (m) => " ".repeat(m.length));
+    scan = prose.replace(EXACT_MENTION, blankSpan);
   }
   if (scan.includes("@")) {
     for (const match of scan.matchAll(HANDLE_MENTION)) {
@@ -185,18 +194,56 @@ export function mentionTerms(text: string): string[] {
   return [...terms];
 }
 
+function matchesTermOrPrefix(
+  term: string,
+  terms: readonly string[],
+  termSet: ReadonlySet<string> | null,
+  prefixes: readonly string[],
+): boolean {
+  if (termSet !== null ? termSet.has(term) : terms.includes(term)) {
+    return true;
+  }
+  for (let i = 0; i < prefixes.length; i += 1) {
+    if (leads(prefixes[i]!, term)) return true;
+  }
+  return false;
+}
+
 /** Whether `text` mentions any of `terms` or any actor/handle under `prefixes`. */
 export function mentionsIn(
   text: string,
   match: { terms: readonly string[]; prefixes: readonly string[] },
 ): boolean {
-  if (match.terms.length === 0 && match.prefixes.length === 0) return false;
+  const { terms, prefixes } = match;
+  if (terms.length === 0 && prefixes.length === 0) return false;
   if (!text.includes("@")) return false;
-  const found = mentionTerms(text);
-  for (const term of found) {
-    if (match.terms.includes(term)) return true;
-    for (const prefix of match.prefixes) {
-      if (leads(prefix, term)) return true;
+  const prose = proseOnly(text);
+  if (!prose.includes("@")) return false;
+  const termSet = terms.length > 4 ? new Set(terms) : null;
+  let scan = prose;
+  if (prose.includes("@[")) {
+    for (const found of prose.matchAll(EXACT_MENTION)) {
+      const actor = found[1];
+      if (
+        actor !== undefined &&
+        actor.length > 0 &&
+        matchesTermOrPrefix(mentionTerm(actor), terms, termSet, prefixes)
+      ) {
+        return true;
+      }
+    }
+    scan = prose.replace(EXACT_MENTION, blankSpan);
+  }
+  if (scan.includes("@")) {
+    for (const found of scan.matchAll(HANDLE_MENTION)) {
+      const handle = found[1];
+      if (
+        handle !== undefined &&
+        handle.length > 0 &&
+        matchesTermOrPrefix(mentionTerm(handle), terms, termSet, prefixes)
+      ) {
+        return true;
+      }
     }
   }
   return false;
@@ -207,34 +254,41 @@ export function mentionsIn(
  * units, matching Board's `actorsPage`).
  */
 export function encodeActorCursor(id: string): string {
-  let bytes = "";
-  for (let i = 0; i < id.length; i += 1) {
+  const len = id.length;
+  if (len === 0) return "";
+  const buf = Buffer.allocUnsafe(len * 2);
+  for (let i = 0; i < len; i += 1) {
     const code = id.charCodeAt(i);
-    bytes += String.fromCharCode(code >> 8, code & 255);
+    buf[i * 2] = code >> 8;
+    buf[i * 2 + 1] = code & 255;
   }
-  return btoa(bytes)
-    .replaceAll("+", "-")
-    .replaceAll("/", "_")
-    .replace(/=+$/, "");
+  return buf.toString("base64url");
 }
 
 /** Decode a base64url actor cursor back into its actor ID, or null if invalid. */
 export function decodeActorCursor(cursor: string): string | null {
-  if (cursor.length === 0) return null;
-  let bytes: string;
-  try {
-    bytes = atob(cursor.replaceAll("-", "+").replaceAll("_", "/"));
-  } catch {
+  if (
+    cursor.length === 0 ||
+    cursor.length % 4 === 1 ||
+    !BASE64URL_RE.test(cursor)
+  ) {
     return null;
   }
-  if (bytes.length % 2 !== 0) return null;
-  let id = "";
-  for (let i = 0; i < bytes.length; i += 2) {
-    id += String.fromCharCode(
-      (bytes.charCodeAt(i) << 8) | bytes.charCodeAt(i + 1),
-    );
+  const buf = Buffer.from(cursor, "base64url");
+  if (buf.length === 0 || (buf.length & 1) !== 0) return null;
+  const unitCount = buf.length >> 1;
+  const codes = new Array<number>(unitCount);
+  for (let i = 0, j = 0; i < buf.length; i += 2, j += 1) {
+    codes[j] = (buf[i]! << 8) | buf[i + 1]!;
   }
-  return id;
+  if (unitCount <= 4096) {
+    return String.fromCharCode(...codes);
+  }
+  let out = "";
+  for (let i = 0; i < unitCount; i += 4096) {
+    out += String.fromCharCode(...codes.slice(i, i + 4096));
+  }
+  return out;
 }
 
 export interface PageableActor {
@@ -265,41 +319,54 @@ export function pageActors<T extends PageableActor>(
   all: readonly T[],
   query: ActorsPageOptions,
 ): PageActorsResult<T> {
+  let decodedAfter: string | null = null;
+  if (query.after !== undefined) {
+    decodedAfter = decodeActorCursor(query.after);
+    if (decodedAfter === null) return { ok: false, code: "invalid_cursor" };
+  }
+
   const hasNamed =
     query.id !== undefined ||
     query.handle !== undefined ||
     query.bare !== undefined;
 
-  let pool: readonly T[] = all;
+  const keyed: { actor: T; handle: string }[] = [];
   if (hasNamed) {
     const wantedIds = new Set(query.id ?? []);
     const wantedHandles = new Set(
       (query.handle ?? []).map((h) => h.toLowerCase()),
     );
     const wantedBare = new Set((query.bare ?? []).map((b) => b.toLowerCase()));
-    pool = all.filter((actor) => {
-      if (wantedIds.has(actor.id)) return true;
+    for (let i = 0; i < all.length; i += 1) {
+      const actor = all[i]!;
       const lower = actor.handle.toLowerCase();
-      if (wantedHandles.has(lower)) return true;
+      if (wantedIds.has(actor.id) || wantedHandles.has(lower)) {
+        keyed.push({ actor, handle: lower });
+        continue;
+      }
       const bare = nameUnderOwner(lower);
-      if (bare !== null && wantedBare.has(bare)) return true;
-      return false;
-    });
+      if (bare !== null && wantedBare.has(bare)) {
+        keyed.push({ actor, handle: lower });
+      }
+    }
+  } else {
+    for (let i = 0; i < all.length; i += 1) {
+      const actor = all[i]!;
+      keyed.push({ actor, handle: actor.handle.toLowerCase() });
+    }
   }
 
-  const keyed = pool
-    .map((actor) => ({ actor, handle: actor.handle.toLowerCase() }))
-    .sort((a, b) =>
-      a.handle < b.handle
-        ? -1
-        : a.handle > b.handle
-          ? 1
-          : a.actor.id < b.actor.id
-            ? -1
-            : a.actor.id > b.actor.id
-              ? 1
-              : 0,
-    );
+  keyed.sort((a, b) =>
+    a.handle < b.handle
+      ? -1
+      : a.handle > b.handle
+        ? 1
+        : a.actor.id < b.actor.id
+          ? -1
+          : a.actor.id > b.actor.id
+            ? 1
+            : 0,
+  );
 
   const prefix = query.prefix?.toLowerCase();
 
@@ -312,15 +379,12 @@ export function pageActors<T extends PageableActor>(
       else end = mid;
     }
   }
-  if (query.after !== undefined) {
-    const decoded = decodeActorCursor(query.after);
+  if (decodedAfter !== null) {
     let idx = -1;
-    if (decoded !== null) {
-      for (let i = 0; i < keyed.length; i += 1) {
-        if (keyed[i]!.actor.id === decoded) {
-          idx = i;
-          break;
-        }
+    for (let i = 0; i < keyed.length; i += 1) {
+      if (keyed[i]!.actor.id === decodedAfter) {
+        idx = i;
+        break;
       }
     }
     if (idx === -1) return { ok: false, code: "invalid_cursor" };
