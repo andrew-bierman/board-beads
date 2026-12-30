@@ -49,7 +49,8 @@ import {
   type RouteCaller,
   type StateRecord,
 } from "../state/persisted.ts";
-import type { BoardStore } from "./threads.ts";
+import type { BoardStore, MessageEntry } from "./threads.ts";
+import { entryFromUpdateResult } from "./threads/helpers.ts";
 import { deriveTitle } from "../model/message.ts";
 import {
   createLabels,
@@ -244,10 +245,11 @@ export function createSyncRoutes(deps: SyncRouteDeps): SyncRoutes {
       );
     }
     const files = new Map<string, MessageAttachment>();
-    for (const id of new Set(copied)) {
-      const [file] = (await deps.attachments?.resolve(caller, [id])) ?? [];
-      if (file !== undefined) {
-        files.set(id, {
+    const uniqueCopied = [...new Set(copied)];
+    if (uniqueCopied.length > 0 && deps.attachments !== undefined) {
+      const resolved = await deps.attachments.resolve(caller, uniqueCopied);
+      for (const file of resolved) {
+        files.set(file.id, {
           id: file.id,
           name: file.name,
           type: file.type,
@@ -297,28 +299,71 @@ export function createSyncRoutes(deps: SyncRouteDeps): SyncRoutes {
     return entry;
   };
 
-  const addLabel = async (
+  /** Add one or more labels in a single `bd update`/`label` spawn. */
+  const addLabels = async (
     id: string,
-    label: string,
+    toAdd: readonly string[],
     actor: string,
   ): Promise<void> => {
-    await store.run(["label", "add", id, label], actor);
+    if (toAdd.length === 0) return;
+    if (toAdd.length === 1) {
+      await store.run(["label", "add", id, toAdd[0]!], actor);
+      return;
+    }
+    await store.run(
+      [
+        "update",
+        id,
+        ...toAdd.flatMap((label) => ["--add-label", label]),
+        "--json",
+      ],
+      actor,
+    );
   };
 
-  /** Remove what the issue carries under `name`, but for `keep`: bd removes only an exact stored label. */
-  const removeLabel = async (
+  /** Remove one or more exact stored labels in a single spawn. */
+  const removeLabels = async (
     id: string,
-    name: string,
-    stored: readonly string[],
+    toRemove: readonly string[],
     actor: string,
-    keep?: string,
   ): Promise<void> => {
-    for (const label of stored) {
-      if (label === keep) continue;
-      if (label === name || label.startsWith(`${name}=`)) {
-        await store.run(["label", "remove", id, label], actor);
-      }
+    if (toRemove.length === 0) return;
+    if (toRemove.length === 1) {
+      await store.run(["label", "remove", id, toRemove[0]!], actor);
+      return;
     }
+    await store.run(
+      [
+        "update",
+        id,
+        ...toRemove.flatMap((label) => ["--remove-label", label]),
+        "--json",
+      ],
+      actor,
+    );
+  };
+
+  /** Apply a set of label additions and removals in one `bd update` spawn. */
+  const applyLabelChanges = async (
+    id: string,
+    toAdd: readonly string[],
+    toRemove: readonly string[],
+    actor: string,
+  ): Promise<void> => {
+    if (toAdd.length === 0 && toRemove.length === 0) return;
+    if (toAdd.length === 1 && toRemove.length === 0) {
+      await store.run(["label", "add", id, toAdd[0]!], actor);
+      return;
+    }
+    if (toAdd.length === 0 && toRemove.length === 1) {
+      await store.run(["label", "remove", id, toRemove[0]!], actor);
+      return;
+    }
+    const args = ["update", id];
+    for (const label of toAdd) args.push("--add-label", label);
+    for (const label of toRemove) args.push("--remove-label", label);
+    args.push("--json");
+    await store.run(args, actor);
   };
 
   /** Hold a whole label write to what a caller may set and bd can carry. */
@@ -358,22 +403,6 @@ export function createSyncRoutes(deps: SyncRouteDeps): SyncRoutes {
     return encoded.value;
   };
 
-  /**
-   * The inbox's dedupe read, corruption-hardened (R24): a corrupt inbox
-   * state document reads as absent — what it holds is unreadable, so the
-   * pushed event lands in a healthy document, and every later scan serves
-   * that while the corrupt one stays skipped. The queue never lets one
-   * rotten record stop it.
-   */
-  const inboxGetOrSkip = async (key: string): Promise<StateRecord | null> => {
-    try {
-      return await state.get("inbox", key);
-    } catch (error) {
-      if (!isStateCorrupt(error)) throw error;
-      return null;
-    }
-  };
-
   /** One metadata (+ optional text / seq) update on a message issue. */
   const writeIssue = async (
     id: string,
@@ -382,7 +411,7 @@ export function createSyncRoutes(deps: SyncRouteDeps): SyncRoutes {
     text?: string,
     seq?: number,
     title?: string,
-  ): Promise<void> => {
+  ) => {
     const encoded = await encodeFor(meta);
     const blob: Record<string, JsonValue> =
       seq === undefined
@@ -391,7 +420,7 @@ export function createSyncRoutes(deps: SyncRouteDeps): SyncRoutes {
     const args = ["update", id, `--metadata=${JSON.stringify(blob)}`, "--json"];
     if (text !== undefined) args.splice(2, 0, `--description=${text}`);
     if (title !== undefined) args.splice(2, 0, `--title=${title}`);
-    await store.run(args, actor);
+    return store.run(args, actor);
   };
 
   /** Create one message issue, as the threads routes do. */
@@ -757,19 +786,23 @@ export function createSyncRoutes(deps: SyncRouteDeps): SyncRoutes {
                 noSync: body.noSync ?? false,
                 links: await storedLinks(caller, body.links),
               });
-              await addLabel(
+              await addLabels(
                 issueId,
-                `${store.codec.namespace}.channel=${target.meta.channel}`,
+                [
+                  `${store.codec.namespace}.channel=${target.meta.channel}`,
+                  ...Object.entries(body.labels ?? {}).map(([name, value]) =>
+                    value === "" ? name : `${name}=${value}`,
+                  ),
+                ],
                 authorSlug,
               );
-              for (const [name, value] of Object.entries(body.labels ?? {})) {
-                await addLabel(
-                  issueId,
-                  value === "" ? name : `${name}=${value}`,
-                  authorSlug,
-                );
-              }
-              await writeIssue(issueId, meta, authorSlug, undefined, seq);
+              const written = await writeIssue(
+                issueId,
+                meta,
+                authorSlug,
+                undefined,
+                seq,
+              );
               if (origin.message !== null) {
                 await state.put(
                   "map",
@@ -784,11 +817,16 @@ export function createSyncRoutes(deps: SyncRouteDeps): SyncRoutes {
                   },
                 );
               }
-              return { id: issueId, seq };
+              return {
+                id: issueId,
+                seq,
+                entry: entryFromUpdateResult(store, written),
+              };
             },
           );
           if (created.seq === null) return { message: created.id };
-          const importedEntry = await entryOf(created.id);
+          const importedEntry: MessageEntry | null =
+            created.entry ?? (await entryOf(created.id));
           if (importedEntry !== null) {
             const importedView = store.view(importedEntry);
             if (importedView.ok) {
@@ -839,35 +877,42 @@ export function createSyncRoutes(deps: SyncRouteDeps): SyncRoutes {
               noSync: body.noSync ?? false,
               links: await storedLinks(caller, body.links),
             });
-            await addLabel(
+            await addLabels(
               issueId,
-              `${store.codec.namespace}.channel=${channel}`,
+              [
+                `${store.codec.namespace}.channel=${channel}`,
+                `${store.codec.namespace}.root`,
+                ...Object.entries(body.labels ?? {}).map(([name, value]) =>
+                  value === "" ? name : `${name}=${value}`,
+                ),
+              ],
               authorSlug,
             );
-            await addLabel(
+            const written = await writeIssue(
               issueId,
-              `${store.codec.namespace}.root`,
+              meta,
               authorSlug,
+              undefined,
+              seq,
             );
-            for (const [name, value] of Object.entries(body.labels ?? {})) {
-              await addLabel(
-                issueId,
-                value === "" ? name : `${name}=${value}`,
-                authorSlug,
-              );
-            }
-            await writeIssue(issueId, meta, authorSlug, undefined, seq);
-            await state.put("map", `thread:${origin.thread}`, {
-              sub: "thread",
-              externalThread: origin.thread,
-              boardThread: issueId,
-              owner: who.principalId,
-            });
+            const mapEntries: {
+              key: string;
+              data: Record<string, JsonValue>;
+            }[] = [
+              {
+                key: `thread:${origin.thread}`,
+                data: {
+                  sub: "thread",
+                  externalThread: origin.thread,
+                  boardThread: issueId,
+                  owner: who.principalId,
+                },
+              },
+            ];
             if (origin.message !== null) {
-              await state.put(
-                "map",
-                `message:${origin.thread}|${origin.message}`,
-                {
+              mapEntries.push({
+                key: `message:${origin.thread}|${origin.message}`,
+                data: {
                   sub: "message",
                   externalThread: origin.thread,
                   externalMessage: origin.message,
@@ -875,13 +920,19 @@ export function createSyncRoutes(deps: SyncRouteDeps): SyncRoutes {
                   boardMessage: issueId,
                   owner: who.principalId,
                 },
-              );
+              });
             }
-            return { id: issueId, seq };
+            await state.putAll("map", mapEntries);
+            return {
+              id: issueId,
+              seq,
+              entry: entryFromUpdateResult(store, written),
+            };
           },
         );
         if (created.seq === null) return { message: created.id };
-        const importedEntry = await entryOf(created.id);
+        const importedEntry: MessageEntry | null =
+          created.entry ?? (await entryOf(created.id));
         if (importedEntry !== null) {
           const importedView = store.view(importedEntry);
           if (importedView.ok) {
@@ -956,11 +1007,10 @@ export function createSyncRoutes(deps: SyncRouteDeps): SyncRoutes {
           const fence = checkRevisionFence(meta, body.revision);
           if (fence !== null) throw revisionConflict(fence.revision);
           // As the board's own delete: the caller's labels go, then the text.
-          for (const label of row.labels) {
-            if (!labels.isOwnLabel(label.split("=")[0] ?? label)) {
-              await store.run(["label", "remove", targetId, label], authorSlug);
-            }
-          }
+          const toRemove = row.labels.filter(
+            (label) => !labels.isOwnLabel(label.split("=")[0] ?? label),
+          );
+          await removeLabels(targetId, toRemove, authorSlug);
           // The title is cut from the text, so it goes with it, in one write.
           await writeIssue(
             targetId,
@@ -1023,14 +1073,33 @@ export function createSyncRoutes(deps: SyncRouteDeps): SyncRoutes {
       await store.gate.run(`issue:${targetId}`, async () => {
         const current = await currentEntry(targetId);
         const stored = current.row.labels;
+        const toAdd = new Set<string>();
+        const toRemove = new Set<string>();
         for (const [name, value] of setEntries) {
           const label = value === "" ? name : `${name}=${value}`;
-          await addLabel(targetId, label, authorSlug);
-          // bd keeps every value it was given: a set replaces the one before.
-          await removeLabel(targetId, name, stored, authorSlug, label);
+          toAdd.add(label);
+          for (const existing of stored) {
+            if (
+              existing !== label &&
+              (existing === name || existing.startsWith(`${name}=`))
+            ) {
+              toRemove.add(existing);
+            }
+          }
         }
-        for (const name of unsetNames)
-          await removeLabel(targetId, name, stored, authorSlug);
+        for (const name of unsetNames) {
+          for (const existing of stored) {
+            if (existing === name || existing.startsWith(`${name}=`)) {
+              toRemove.add(existing);
+            }
+          }
+        }
+        await applyLabelChanges(
+          targetId,
+          [...toAdd],
+          [...toRemove],
+          authorSlug,
+        );
         await writeIssue(
           targetId,
           applyLabelsChanged(current.meta),
@@ -1140,26 +1209,30 @@ export function createSyncRoutes(deps: SyncRouteDeps): SyncRoutes {
             store.systemActor,
           );
         });
-        await state.put(
-          "map",
-          `message:${body.external.thread}|${body.external.message}`,
+        await state.putAll("map", [
           {
-            sub: "message",
-            externalThread: body.external.thread,
-            externalMessage: body.external.message,
-            boardThread,
-            boardMessage: body.message,
-            owner: who.principalId,
+            key: `message:${body.external.thread}|${body.external.message}`,
+            data: {
+              sub: "message",
+              externalThread: body.external.thread,
+              externalMessage: body.external.message,
+              boardThread,
+              boardMessage: body.message,
+              owner: who.principalId,
+            },
           },
-        );
-        await state.put("map", `copy:${body.message}|${body.target}`, {
-          sub: "copy",
-          boardMessage: body.message,
-          target: body.target,
-          thread: body.external.thread,
-          message: body.external.message,
-          owner: who.principalId,
-        });
+          {
+            key: `copy:${body.message}|${body.target}`,
+            data: {
+              sub: "copy",
+              boardMessage: body.message,
+              target: body.target,
+              thread: body.external.thread,
+              message: body.external.message,
+              owner: who.principalId,
+            },
+          },
+        ]);
         return { ok: true };
       }
 
@@ -1218,20 +1291,46 @@ export function createSyncRoutes(deps: SyncRouteDeps): SyncRoutes {
         message = await findByClientId(input.post);
       }
       if (input.thread !== undefined) {
-        thread = await threadOfExternal(input.thread);
-        if (input.message !== undefined && thread !== null) {
-          message = await messageOfExternal(input.thread, input.message);
+        if (input.message !== undefined) {
+          // One map list resolves both thread and message mappings together.
+          const mapByKey = new Map(
+            (await state.list("map")).map((row) => [row.key, row.data]),
+          );
+          const threadRec = mapByKey.get(`thread:${input.thread}`);
+          thread =
+            typeof threadRec?.boardThread === "string"
+              ? threadRec.boardThread
+              : null;
+          if (thread !== null) {
+            const msgRec = mapByKey.get(
+              `message:${input.thread}|${input.message}`,
+            );
+            message =
+              typeof msgRec?.boardMessage === "string"
+                ? msgRec.boardMessage
+                : null;
+          }
+        } else {
+          thread = await threadOfExternal(input.thread);
         }
       }
-      if (message !== null) {
-        const entry = await entryOf(message);
-        if (entry === null || !who.access.readable(entry.meta.channel))
-          message = null;
-      }
-      if (thread !== null) {
-        const entry = await entryOf(thread);
-        if (entry === null || !who.access.readable(entry.meta.channel))
-          thread = null;
+      const toCheck = [message, thread].filter(
+        (id): id is string => id !== null,
+      );
+      if (toCheck.length > 0) {
+        const checked = await store.entriesByIds(toCheck);
+        if (message !== null) {
+          const entry = checked.get(message) ?? null;
+          if (entry === null || !who.access.readable(entry.meta.channel)) {
+            message = null;
+          }
+        }
+        if (thread !== null) {
+          const entry = checked.get(thread) ?? null;
+          if (entry === null || !who.access.readable(entry.meta.channel)) {
+            thread = null;
+          }
+        }
       }
       return { thread, message };
     },
@@ -1294,36 +1393,53 @@ export function createSyncRoutes(deps: SyncRouteDeps): SyncRoutes {
           }
         }
       }
-      for (const one of events) {
-        await store.gate.run(
-          `inbox:${inboxKeyOf(who, input.key, one.id)}`,
-          async () => {
-            // The platform's retry lands once.
+      if (events.length === 0) return { ok: true };
+      // Batch dedupe, sequence allocation, and persistence across the whole push
+      // instead of 4-5 sequential bd spawns per event. `state.list("inbox")`
+      // skips corrupt state documents cleanly (R24), matching `inboxGetOrSkip`.
+      await store.gate.run(
+        `inbox:${who.principalId}:${input.key}`,
+        async () => {
+          const existing = await state.list("inbox");
+          const existingByKey = new Map(
+            existing.map((record) => [record.key, record]),
+          );
+          const seenKeys = new Set<string>();
+          const fresh: { key: string; one: (typeof events)[number] }[] = [];
+          for (const one of events) {
             const key = inboxKeyOf(who, input.key, one.id);
-            if ((await inboxGetOrSkip(key)) !== null) return;
-            const legacy = await inboxGetOrSkip(legacyInboxKeyOf(who, one.id));
-            if (legacy !== null && legacy.data.inbox === input.key) return;
-            const seq = await store.nextSeq();
-            await state.put("inbox", key, {
-              owner: who.principalId,
-              inbox: input.key,
-              id: one.id,
-              at: new Date().toISOString(),
-              thread: one.event.thread,
-              seq,
-              lease: "",
-              until: null,
-              attempt: 0,
-              done: false,
-              event: one.event as unknown as JsonValue,
-              // The raw payload rides as its exact JSON text: bd's metadata
-              // round-trip reorders object keys, and a platform's raw payload
-              // must come back the way it was pushed.
-              rawText: JSON.stringify(one.raw ?? null),
-            });
-          },
-        );
-      }
+            if (seenKeys.has(key) || existingByKey.has(key)) continue;
+            const legacy = existingByKey.get(legacyInboxKeyOf(who, one.id));
+            if (legacy !== undefined && legacy.data.inbox === input.key)
+              continue;
+            seenKeys.add(key);
+            fresh.push({ key, one });
+          }
+          if (fresh.length === 0) return;
+          const firstSeq = await store.nextSeqBatch(fresh.length);
+          const now = new Date().toISOString();
+          await state.putAll(
+            "inbox",
+            fresh.map(({ key, one }, index) => ({
+              key,
+              data: {
+                owner: who.principalId,
+                inbox: input.key,
+                id: one.id,
+                at: now,
+                thread: one.event.thread,
+                seq: firstSeq + index,
+                lease: "",
+                until: null,
+                attempt: 0,
+                done: false,
+                event: one.event as unknown as JsonValue,
+                rawText: JSON.stringify(one.raw ?? null),
+              },
+            })),
+          );
+        },
+      );
       return { ok: true };
     },
 

@@ -33,7 +33,7 @@ import {
   type RouteCaller,
 } from "../state/persisted.ts";
 import type { TaskNewsEvent } from "./tasks.ts";
-import type { BoardStore } from "./threads.ts";
+import type { BoardStore, MessageEntry } from "./threads.ts";
 import { guardBdRoutes } from "./unavailable.ts";
 
 const INBOX_LIMIT_DEFAULT = 50;
@@ -1052,60 +1052,151 @@ export function createInboxRoutes(deps: InboxRouteDeps): InboxRoutes {
     );
   };
 
-  /** Project a stored item to `InboxItemView` using live board messages. */
+  /** Load channel entries once per unique channel (parallel on br, sequential on bd). */
+  const loadChannelMap = async (
+    channels: readonly string[],
+    existing?: Map<string, MessageEntry[]>,
+  ): Promise<Map<string, MessageEntry[]>> => {
+    const map = existing ?? new Map<string, MessageEntry[]>();
+    const missing = [...new Set(channels)].filter((ch) => !map.has(ch));
+    if (missing.length === 0) return map;
+    if (missing.length > 1 && store.transport.engine === "br") {
+      const loaded = await Promise.all(
+        missing.map(async (channel) => ({
+          channel,
+          entries: await store.channelEntries(channel),
+        })),
+      );
+      for (const { channel, entries } of loaded) map.set(channel, entries);
+    } else {
+      for (const channel of missing) {
+        map.set(channel, await store.channelEntries(channel));
+      }
+    }
+    return map;
+  };
+
+  /**
+   * Project a batch of stored items to `InboxItemView` using live board
+   * messages in O(1) `entriesByIds` + O(distinct channels) `channelEntries`
+   * calls instead of 2 spawns per item.
+   */
+  const projectItemsBatch = async (
+    who: RouteCaller,
+    items: readonly StoredInboxItem[],
+    prefetchedEntries?: ReadonlyMap<string, MessageEntry>,
+    prefetchedChannels?: Map<string, MessageEntry[]>,
+  ): Promise<({ root: MessageView; view: InboxItemView } | null)[]> => {
+    if (items.length === 0) return [];
+    const entries = new Map<string, MessageEntry>(prefetchedEntries ?? []);
+    const missingIds: string[] = [];
+    for (const item of items) {
+      if (!entries.has(item.thread)) missingIds.push(item.thread);
+      if (item.message !== null && !entries.has(item.message)) {
+        missingIds.push(item.message);
+      }
+    }
+    if (missingIds.length > 0) {
+      for (const [id, entry] of await store.entriesByIds(missingIds)) {
+        entries.set(id, entry);
+      }
+    }
+    const neededChannels: string[] = [];
+    for (const item of items) {
+      if (item.message !== null) continue;
+      const rootEntry = entries.get(item.thread);
+      if (
+        rootEntry === undefined ||
+        !who.access.readable(rootEntry.meta.channel)
+      ) {
+        continue;
+      }
+      neededChannels.push(rootEntry.meta.channel);
+    }
+    const channelMap = await loadChannelMap(neededChannels, prefetchedChannels);
+    const newestByThread = new Map<string, MessageEntry>();
+    for (const channelEntries of channelMap.values()) {
+      for (const e of channelEntries) {
+        if (e.row.issue.id === e.meta.thread || e.meta.deleted) continue;
+        const prev = newestByThread.get(e.meta.thread);
+        if (
+          prev === undefined ||
+          e.row.seq > prev.row.seq ||
+          (e.row.seq === prev.row.seq && e.row.issue.id > prev.row.issue.id)
+        ) {
+          newestByThread.set(e.meta.thread, e);
+        }
+      }
+    }
+    const viewCache = new Map<string, MessageView | null>();
+    const viewOf = (entry: MessageEntry): MessageView | null => {
+      const id = entry.row.issue.id;
+      if (viewCache.has(id)) return viewCache.get(id) ?? null;
+      const built = store.view(entry);
+      const val = built.ok ? built.value : null;
+      viewCache.set(id, val);
+      return val;
+    };
+
+    return items.map((item) => {
+      const rootEntry = entries.get(item.thread);
+      if (
+        rootEntry === undefined ||
+        !who.access.readable(rootEntry.meta.channel)
+      ) {
+        return null;
+      }
+      const rootView = viewOf(rootEntry);
+      if (rootView === null) return null;
+
+      let lastView: MessageView | null = null;
+      if (item.message !== null) {
+        const alone = entries.get(item.message);
+        if (alone === undefined) return null;
+        const viewed = viewOf(alone);
+        if (viewed === null) return null;
+        lastView = viewed;
+      } else {
+        const newest = newestByThread.get(item.thread);
+        if (newest !== undefined) lastView = viewOf(newest);
+        lastView ??= rootView;
+      }
+
+      return {
+        root: rootView,
+        view: {
+          thread: item.thread,
+          message: item.message,
+          reader: item.reader,
+          first: rootView,
+          last: lastView,
+          unread: item.unread.length,
+          unreadFrom: item.unread[0]?.id ?? null,
+          unreadTask: item.task?.news ?? null,
+          reasons: [...item.reasons],
+          snoozed:
+            item.snoozed === null ? null : new Date(item.snoozed).toISOString(),
+          at: new Date(item.at).toISOString(),
+          version: item.version,
+        },
+      };
+    });
+  };
+
+  /** Project a single stored item to `InboxItemView` using live board messages. */
   const projectItem = async (
     who: RouteCaller,
     item: StoredInboxItem,
+    prefetchedEntries?: ReadonlyMap<string, MessageEntry>,
+    prefetchedChannels?: Map<string, MessageEntry[]>,
   ): Promise<{ root: MessageView; view: InboxItemView } | null> => {
-    const rootEntry = await store.entryById(item.thread);
-    if (rootEntry === null || !who.access.readable(rootEntry.meta.channel)) {
-      return null;
-    }
-    const rootView = store.view(rootEntry);
-    if (!rootView.ok) return null;
-
-    let lastView: MessageView | null = null;
-    if (item.message !== null) {
-      const alone = await store.entryById(item.message);
-      if (alone === null) return null;
-      const viewed = store.view(alone);
-      if (!viewed.ok) return null;
-      lastView = viewed.value;
-    } else {
-      const members = (await store.channelEntries(rootEntry.meta.channel))
-        .filter(
-          (e) =>
-            e.meta.thread === item.thread &&
-            e.row.issue.id !== item.thread &&
-            !e.meta.deleted,
-        )
-        .sort((a, b) => a.row.seq - b.row.seq);
-      const newest = members.at(-1);
-      if (newest !== undefined) {
-        const viewed = store.view(newest);
-        if (viewed.ok) lastView = viewed.value;
-      }
-      lastView ??= rootView.value;
-    }
-
-    return {
-      root: rootView.value,
-      view: {
-        thread: item.thread,
-        message: item.message,
-        reader: item.reader,
-        first: rootView.value,
-        last: lastView,
-        unread: item.unread.length,
-        unreadFrom: item.unread[0]?.id ?? null,
-        unreadTask: item.task?.news ?? null,
-        reasons: [...item.reasons],
-        snoozed:
-          item.snoozed === null ? null : new Date(item.snoozed).toISOString(),
-        at: new Date(item.at).toISOString(),
-        version: item.version,
-      },
-    };
+    const [projected] = await projectItemsBatch(
+      who,
+      [item],
+      prefetchedEntries,
+      prefetchedChannels,
+    );
+    return projected ?? null;
   };
 
   /** Coalesce changes in `reader`'s log after `from`, honoring `came` arrivals. */
@@ -1136,6 +1227,7 @@ export function createInboxRoutes(deps: InboxRouteDeps): InboxRoutes {
       });
     }
     const told: { at: number; event: InboxEventView }[] = [];
+    const livePairs: { entry: StoredLogEntry; item: StoredInboxItem }[] = [];
     for (const entry of latest.values()) {
       const key = keyOf(entry.thread, entry.message);
       const item = state.items[key];
@@ -1156,8 +1248,16 @@ export function createInboxRoutes(deps: InboxRouteDeps): InboxRoutes {
         continue;
       }
       if (!who.access.readable(item.channel)) continue;
-      const shown = await projectItem(who, item);
-      if (shown === null) continue;
+      livePairs.push({ entry, item });
+    }
+    const projected = await projectItemsBatch(
+      who,
+      livePairs.map((pair) => pair.item),
+    );
+    for (let i = 0; i < livePairs.length; i += 1) {
+      const { entry, item } = livePairs[i]!;
+      const shown = projected[i];
+      if (shown === null || shown === undefined) continue;
       const came =
         item.came !== null &&
         item.came.version > from &&
@@ -1250,23 +1350,46 @@ export function createInboxRoutes(deps: InboxRouteDeps): InboxRoutes {
       let reached: StoredInboxItem | undefined;
       let older: string | null = null;
       let looked = 0;
-      for (const item of filtered) {
-        if (items.length === limit || looked === INBOX_LOOK_MAX) {
-          if (reached !== undefined) older = String(reached.order);
-          break;
+      const chunkSize = Math.max(limit, 32);
+      const sharedChannels = new Map<string, MessageEntry[]>();
+      outer: for (
+        let offset = 0;
+        offset < filtered.length;
+        offset += chunkSize
+      ) {
+        const remainingLook = INBOX_LOOK_MAX - looked;
+        const batch = filtered.slice(
+          offset,
+          Math.min(
+            filtered.length,
+            offset + Math.max(1, Math.min(chunkSize, remainingLook + 1)),
+          ),
+        );
+        const projected = await projectItemsBatch(
+          who,
+          batch,
+          undefined,
+          sharedChannels,
+        );
+        for (let i = 0; i < batch.length; i += 1) {
+          const item = batch[i]!;
+          if (items.length === limit || looked === INBOX_LOOK_MAX) {
+            if (reached !== undefined) older = String(reached.order);
+            break outer;
+          }
+          looked += 1;
+          reached = item;
+          const shown = projected[i];
+          if (shown === null || shown === undefined) continue;
+          const matchesLabels = labels.every(([key, values]) => {
+            if (!Object.hasOwn(shown.root.labels, key)) return false;
+            const have = shown.root.labels[key];
+            if (have === undefined) return false;
+            return values === null ? true : values.includes(have);
+          });
+          if (!matchesLabels) continue;
+          items.push(shown.view);
         }
-        looked += 1;
-        reached = item;
-        const shown = await projectItem(who, item);
-        if (shown === null) continue;
-        const matchesLabels = labels.every(([key, values]) => {
-          if (!Object.hasOwn(shown.root.labels, key)) return false;
-          const have = shown.root.labels[key];
-          if (have === undefined) return false;
-          return values === null ? true : values.includes(have);
-        });
-        if (!matchesLabels) continue;
-        items.push(shown.view);
       }
 
       const unread = readable.filter(
@@ -1342,8 +1465,14 @@ export function createInboxRoutes(deps: InboxRouteDeps): InboxRoutes {
 
       let lastId = found.row.issue.id;
       let lastSeq = found.row.seq;
+      const prefetchedEntries = new Map<string, MessageEntry>([
+        [found.row.issue.id, found],
+      ]);
+      const prefetchedChannels = new Map<string, MessageEntry[]>();
       if (message === null) {
-        const members = (await store.channelEntries(found.meta.channel))
+        const chEntries = await store.channelEntries(found.meta.channel);
+        prefetchedChannels.set(found.meta.channel, chEntries);
+        const members = chEntries
           .filter(
             (e) =>
               e.meta.thread === root &&
@@ -1411,7 +1540,12 @@ export function createInboxRoutes(deps: InboxRouteDeps): InboxRoutes {
         return created;
       });
 
-      const shown = await projectItem(who, item);
+      const shown = await projectItem(
+        who,
+        item,
+        prefetchedEntries,
+        prefetchedChannels,
+      );
       if (shown === null) {
         throw notFound(`#${body.id} isn't in your inbox`, "not_in_inbox");
       }
@@ -1549,7 +1683,14 @@ export function createInboxRoutes(deps: InboxRouteDeps): InboxRoutes {
         return item;
       });
 
-      const shown = await projectItem(who, updated);
+      const shown = await projectItem(
+        who,
+        updated,
+        new Map([[found.row.issue.id, found]]),
+        unreadMembers !== null
+          ? new Map([[found.meta.channel, unreadMembers]])
+          : undefined,
+      );
       if (shown === null) {
         throw notFound(`#${body.id} isn't in your inbox`, "not_in_inbox");
       }
@@ -1599,7 +1740,11 @@ export function createInboxRoutes(deps: InboxRouteDeps): InboxRoutes {
         return item;
       });
 
-      const shown = await projectItem(who, updated);
+      const shown = await projectItem(
+        who,
+        updated,
+        new Map([[found.row.issue.id, found]]),
+      );
       if (shown === null) {
         throw notFound(`#${body.id} isn't in your inbox`, "not_in_inbox");
       }
@@ -1757,21 +1902,41 @@ export function createInboxRoutes(deps: InboxRouteDeps): InboxRoutes {
       let reached: number | undefined;
       let looked = 0;
       let count = 0;
-      for (const entry of threadEntries) {
-        if (count === limit || looked === INBOX_LOOK_MAX) {
-          if (reached !== undefined) older = String(reached);
-          break;
+      const chunkSize = Math.max(limit, 32);
+      outer: for (
+        let offset = 0;
+        offset < threadEntries.length;
+        offset += chunkSize
+      ) {
+        const remainingLook = INBOX_LOOK_MAX - looked;
+        const batch = threadEntries.slice(
+          offset,
+          Math.min(
+            threadEntries.length,
+            offset + Math.max(1, Math.min(chunkSize, remainingLook + 1)),
+          ),
+        );
+        const rootsById = await store.entriesByIds(
+          batch.map((entry) => entry.thread),
+        );
+        for (const entry of batch) {
+          if (count === limit || looked === INBOX_LOOK_MAX) {
+            if (reached !== undefined) older = String(reached);
+            break outer;
+          }
+          looked += 1;
+          reached = entry.order;
+          const root = rootsById.get(entry.thread) ?? null;
+          if (root === null || !who.access.readable(root.meta.channel)) {
+            continue;
+          }
+          listed.push({
+            thread: entry.thread,
+            by: entry.by,
+            at: new Date(entry.at).toISOString(),
+          });
+          count += 1;
         }
-        looked += 1;
-        reached = entry.order;
-        const root = await store.entryById(entry.thread);
-        if (root === null || !who.access.readable(root.meta.channel)) continue;
-        listed.push({
-          thread: entry.thread,
-          by: entry.by,
-          at: new Date(entry.at).toISOString(),
-        });
-        count += 1;
       }
       return { follows: listed, older };
     },

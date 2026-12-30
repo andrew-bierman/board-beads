@@ -56,7 +56,7 @@ import { deriveTitle } from "../model/message.ts";
 import { wroteAsAuthor } from "../model/profiles.ts";
 import type { JsonValue } from "../model/types.ts";
 import type { AttachmentResolver } from "./files.ts";
-import type { BoardStore } from "./threads.ts";
+import type { BoardStore, IssueRow } from "./threads.ts";
 import { guardBdRoutes } from "./unavailable.ts";
 
 /** A message's text, at most. */
@@ -349,6 +349,20 @@ export function createScheduleRoutes(deps: ScheduleRouteDeps): ScheduleRoutes {
     omitEnv: ["BD_EVENTS_JOURNAL"],
   } as const;
 
+  const decodeScheduleRow = (row: IssueRow): Schedule | null => {
+    const metadata = row.issue.metadata;
+    if (!isObject(metadata) || metadata[`${ns}.role`] !== "schedule") {
+      return null;
+    }
+    const record = decodeRecord(metadata[recordKey]);
+    if (record === null) return null;
+    return {
+      issueId: row.issue.id,
+      text: row.issue.description ?? "",
+      record,
+    };
+  };
+
   /** Every schedule the tracker holds: the pending ones, or all of them. */
   const load = async (all: boolean): Promise<Schedule[]> => {
     const rows = await store.rows(["list", "--label", label], {
@@ -356,18 +370,16 @@ export function createScheduleRoutes(deps: ScheduleRouteDeps): ScheduleRoutes {
     });
     const out: Schedule[] = [];
     for (const row of rows) {
-      const metadata = row.issue.metadata;
-      if (!isObject(metadata) || metadata[`${ns}.role`] !== "schedule")
-        continue;
-      const record = decodeRecord(metadata[recordKey]);
-      if (record === null) continue;
-      out.push({
-        issueId: row.issue.id,
-        text: row.issue.description ?? "",
-        record,
-      });
+      const schedule = decodeScheduleRow(row);
+      if (schedule !== null) out.push(schedule);
     }
     return out.sort((a, b) => a.record.n - b.record.n);
+  };
+
+  /** Read one schedule directly by its issue id (O(1) lookup instead of scanning all schedules). */
+  const loadById = async (issueId: string): Promise<Schedule | null> => {
+    const row = await store.rowById(issueId);
+    return row === null ? null : decodeScheduleRow(row);
   };
 
   const byNumber = async (n: number): Promise<Schedule | null> =>
@@ -399,8 +411,8 @@ export function createScheduleRoutes(deps: ScheduleRouteDeps): ScheduleRoutes {
     mutate: (record: ScheduleRecord) => ScheduleRecord | null,
   ): Promise<ScheduleRecord | null> =>
     store.gate.run(`schedule:${issueId}`, async () => {
-      const found = (await load(true)).find((one) => one.issueId === issueId);
-      if (found === undefined) return null;
+      const found = await loadById(issueId);
+      if (found === null) return null;
       const next = mutate(found.record);
       if (next === null) return found.record;
       await writeRecord(issueId, next);
@@ -408,15 +420,23 @@ export function createScheduleRoutes(deps: ScheduleRouteDeps): ScheduleRoutes {
     });
 
   /** The channel a schedule is in now: one that replies follows its thread. */
+  const placedWith = (
+    schedule: Schedule,
+    rootChannel: string | undefined,
+  ): Schedule => {
+    if (rootChannel === undefined || rootChannel === schedule.record.channel) {
+      return schedule;
+    }
+    return {
+      ...schedule,
+      record: { ...schedule.record, channel: rootChannel },
+    };
+  };
+
   const placed = async (schedule: Schedule): Promise<Schedule> => {
     if (schedule.record.re === null) return schedule;
     const root = await store.entryById(schedule.record.re);
-    if (root === null || root.meta.channel === schedule.record.channel)
-      return schedule;
-    return {
-      ...schedule,
-      record: { ...schedule.record, channel: root.meta.channel },
-    };
+    return placedWith(schedule, root?.meta.channel);
   };
 
   const viewOf = (schedule: Schedule): ScheduleView => {
@@ -507,8 +527,8 @@ export function createScheduleRoutes(deps: ScheduleRouteDeps): ScheduleRoutes {
     binding: BoardBinding,
     issueId: string,
   ): Promise<void> => {
-    const found = (await load(false)).find((one) => one.issueId === issueId);
-    if (found === undefined || found.record.next === null) {
+    const found = await loadById(issueId);
+    if (found === null || found.record.next === null) {
       due.delete(issueId);
       return;
     }
@@ -804,6 +824,7 @@ export function createScheduleRoutes(deps: ScheduleRouteDeps): ScheduleRoutes {
             `--title=scheduled: ${deriveTitle(body.text)}`,
             `--description=${body.text}`,
             "--type=task",
+            `--labels=${label}`,
             `--metadata=${JSON.stringify(blob)}`,
             "--json",
           ],
@@ -820,7 +841,6 @@ export function createScheduleRoutes(deps: ScheduleRouteDeps): ScheduleRoutes {
             "bd create returned no issue id for the schedule",
           );
         }
-        await store.transport.run(["label", "add", issueId, label], offJournal);
         highest = record.n;
         return { issueId, text: body.text, record };
       });
@@ -860,11 +880,23 @@ export function createScheduleRoutes(deps: ScheduleRouteDeps): ScheduleRoutes {
         );
       };
       const all = await load(query.all === true);
+      const candidates = all.filter(
+        (raw) =>
+          (root === undefined || raw.record.re === root) && madeBy(raw.record),
+      );
+      // Batch-resolve all reply roots in one `entriesByIds` call instead of
+      // spawning `entryById` per schedule.
+      const reIds = candidates
+        .map((raw) => raw.record.re)
+        .filter((id): id is string => id !== null);
+      const rootsById =
+        reIds.length > 0 ? await store.entriesByIds(reIds) : new Map();
       const shown: ScheduleView[] = [];
-      for (const raw of all) {
-        if (root !== undefined && raw.record.re !== root) continue;
-        if (!madeBy(raw.record)) continue;
-        const one = await placed(raw);
+      for (const raw of candidates) {
+        const one =
+          raw.record.re === null
+            ? raw
+            : placedWith(raw, rootsById.get(raw.record.re)?.meta.channel);
         const visible =
           who.access.readable(one.record.channel) || createdBy(one.record, who);
         if (!visible) continue;
