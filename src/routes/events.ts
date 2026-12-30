@@ -158,14 +158,6 @@ function truncatedAnswer(
   );
 }
 
-function channelMatches(channel: string, filter: string): boolean {
-  if (filter.endsWith("/")) {
-    // A subtree filter covers the channel itself and everything under it.
-    return channel === filter.slice(0, -1) || channel.startsWith(filter);
-  }
-  return channel === filter;
-}
-
 /** The thread key an event's payload carries; every emitted type has one. */
 function payloadThread(event: BoardEventView): string | undefined {
   if (event.type === "message.posted") return event.payload.thread;
@@ -233,19 +225,20 @@ function resolveActorsByName(
   return cards.filter((card) => card.handle.toLowerCase() === lower);
 }
 
-export function matchesByFilter(
+export function compileByFilter(
   raw: string,
-  by: MessageView["by"] | null,
-  handle: string | undefined,
   ctx: CallerFilterContext,
-): boolean {
+): (by: MessageView["by"] | null, handle: string | undefined) => boolean {
   if (raw === "me") {
-    if (by === null) return false;
-    const canonical =
-      by.profile !== null && by.principal !== ""
-        ? `${by.principal}+${by.profile}`
-        : by.principal || by.actor;
-    return by.actor === ctx.actorId || canonical === ctx.actorId;
+    const actorId = ctx.actorId;
+    return (by) => {
+      if (by === null) return false;
+      const canonical =
+        by.profile !== null && by.principal !== ""
+          ? `${by.principal}+${by.profile}`
+          : by.principal || by.actor;
+      return by.actor === actorId || canonical === actorId;
+    };
   }
   const { name, under } = nameOrUnder(raw);
   const matchedCards = resolveActorsByName(name, ctx.cards);
@@ -267,38 +260,52 @@ export function matchesByFilter(
     const pref = underPrefix(name);
     if (pref !== null) prefixes.push(pref);
   }
-  if (by !== null) {
-    const canonical =
-      by.profile !== null && by.principal !== ""
-        ? `${by.principal}+${by.profile}`
-        : by.principal !== ""
-          ? by.principal
-          : by.actor;
-    if (actorIds.has(by.actor) || actorIds.has(canonical)) return true;
-    if (under) {
-      if (principals.has(by.principal)) return true;
-      if (prefixes.some((prefix) => leads(prefix, canonical))) return true;
+  const target = name.toLowerCase();
+  const targetPrefix = under ? `${target}/` : "";
+  return (by, handle) => {
+    if (by !== null) {
+      const canonical =
+        by.profile !== null && by.principal !== ""
+          ? `${by.principal}+${by.profile}`
+          : by.principal !== ""
+            ? by.principal
+            : by.actor;
+      if (actorIds.has(by.actor) || actorIds.has(canonical)) return true;
+      if (under) {
+        if (principals.has(by.principal)) return true;
+        for (let i = 0; i < prefixes.length; i += 1) {
+          if (leads(prefixes[i]!, canonical)) return true;
+        }
+      }
     }
-  }
-  if (handle !== undefined) {
-    const lower = handle.toLowerCase();
-    const target = name.toLowerCase();
-    if (lower === target) return true;
-    if (under && lower.startsWith(`${target}/`)) return true;
-  }
-  return false;
+    if (handle !== undefined) {
+      const lower = handle.toLowerCase();
+      if (lower === target) return true;
+      if (under && lower.startsWith(targetPrefix)) return true;
+    }
+    return false;
+  };
 }
 
-export function matchesMentionsFilter(
+export function matchesByFilter(
   raw: string,
-  text: string,
+  by: MessageView["by"] | null,
+  handle: string | undefined,
   ctx: CallerFilterContext,
 ): boolean {
+  return compileByFilter(raw, ctx)(by, handle);
+}
+
+export function compileMentionsFilter(
+  raw: string,
+  ctx: CallerFilterContext,
+): (text: string) => boolean {
   const cleaned = raw.replace(/^@/, "");
   if (cleaned === "me") {
     const terms = [ctx.actorId];
     if (ctx.handle !== "") terms.push(mentionTerm(ctx.handle));
-    return mentionsIn(text, { terms, prefixes: [] });
+    const needle = { terms, prefixes: [] as string[] };
+    return (text) => mentionsIn(text, needle);
   }
   const { name, under } = nameOrUnder(cleaned);
   const terms = new Set<string>();
@@ -318,7 +325,16 @@ export function matchesMentionsFilter(
       add(mentionTerm(card.handle));
     }
   }
-  return mentionsIn(text, { terms: [...terms], prefixes: [...prefixes] });
+  const needle = { terms: [...terms], prefixes: [...prefixes] };
+  return (text) => mentionsIn(text, needle);
+}
+
+export function matchesMentionsFilter(
+  raw: string,
+  text: string,
+  ctx: CallerFilterContext,
+): boolean {
+  return compileMentionsFilter(raw, ctx)(text);
 }
 
 function hasMessageFilter(input: EventsInput): boolean {
@@ -333,78 +349,104 @@ function hasMessageFilter(input: EventsInput): boolean {
   );
 }
 
-function matchesFilters(
-  event: BoardEventView,
+function compileEventFilter(
   input: EventsInput,
   ctx: CallerFilterContext,
-  priorLabels?: MessageView["labels"],
-): boolean {
-  if (event.type === "channel.renamed") {
-    return (
-      input.all === true &&
-      !hasMessageFilter(input) &&
-      ctx.access.readable(event.payload.from) &&
-      ctx.access.readable(event.payload.to)
-    );
-  }
-  const message = event.message;
-  if (
-    message === undefined
-      ? !ctx.access.readsAll
-      : !ctx.access.readable(message.channel)
-  ) {
-    return false;
-  }
-  if (input.channel !== undefined) {
-    if (message === undefined) return false;
-    if (!channelMatches(message.channel, input.channel)) return false;
-  }
-  if (input.re !== undefined && payloadThread(event) !== input.re) return false;
-  if (input.by !== undefined) {
-    const by = payloadBy(event);
-    if (!matchesByFilter(input.by, by, message?.author?.handle, ctx)) {
+): (event: BoardEventView, priorLabels?: MessageView["labels"]) => boolean {
+  const anyMessageFilter = hasMessageFilter(input);
+  const channelFilter = input.channel;
+  const channelBase =
+    channelFilter !== undefined && channelFilter.endsWith("/")
+      ? channelFilter.slice(0, -1)
+      : null;
+  const byMatcher =
+    input.by !== undefined ? compileByFilter(input.by, ctx) : null;
+  const mentionsMatcher =
+    input.mentions !== undefined && input.mentions !== ""
+      ? compileMentionsFilter(input.mentions, ctx)
+      : null;
+  const textLower =
+    input.text !== undefined && input.text !== ""
+      ? input.text.toLowerCase()
+      : null;
+  const labelFilter = input.label;
+  const reFilter = input.re;
+  const fromFilter = input.from;
+
+  return (event, priorLabels) => {
+    if (event.type === "channel.renamed") {
+      return (
+        input.all === true &&
+        !anyMessageFilter &&
+        ctx.access.readable(event.payload.from) &&
+        ctx.access.readable(event.payload.to)
+      );
+    }
+    const message = event.message;
+    if (
+      message === undefined
+        ? !ctx.access.readsAll
+        : !ctx.access.readable(message.channel)
+    ) {
       return false;
     }
-  }
-  if (input.mentions !== undefined && input.mentions !== "") {
-    if (message === undefined) return false;
-    if (!matchesMentionsFilter(input.mentions, message.text, ctx)) return false;
-  }
-  if (input.from !== undefined) {
-    if (message === undefined) return false;
-    const matched =
-      input.from === "board"
-        ? message.from === null
-        : message.from === input.from;
-    if (!matched) return false;
-  }
-  if (input.text !== undefined && input.text !== "") {
-    if (message === undefined) return false;
-    if (!message.text.toLowerCase().includes(input.text.toLowerCase())) {
-      return false;
-    }
-  }
-  if (input.label !== undefined) {
-    // Matched before the event or after it: a `board.task=ready` feed shows
-    // the claim whose message left `ready`, and the readying whose message
-    // arrived at it. A task state's event carries both, its prior labels
-    // beside its message's own.
-    const wanted = input.label;
-    const matched = (labels: MessageView["labels"] | undefined): boolean => {
-      if (labels === undefined) return false;
-      for (const [key, values] of wanted) {
-        const carried = labels[key];
-        if (values === null) {
-          if (carried === undefined) return false;
-        } else if (!values.some((value) => carried === value)) {
+    if (channelFilter !== undefined) {
+      if (message === undefined) return false;
+      if (channelBase !== null) {
+        if (
+          message.channel !== channelBase &&
+          !message.channel.startsWith(channelFilter)
+        ) {
           return false;
         }
+      } else if (message.channel !== channelFilter) {
+        return false;
       }
-      return true;
-    };
-    if (!matched(message?.labels) && !matched(priorLabels)) return false;
-  }
-  return true;
+    }
+    if (reFilter !== undefined && payloadThread(event) !== reFilter) {
+      return false;
+    }
+    if (byMatcher !== null) {
+      const by = payloadBy(event);
+      if (!byMatcher(by, message?.author?.handle)) return false;
+    }
+    if (mentionsMatcher !== null) {
+      if (message === undefined) return false;
+      if (!mentionsMatcher(message.text)) return false;
+    }
+    if (fromFilter !== undefined) {
+      if (message === undefined) return false;
+      const matched =
+        fromFilter === "board"
+          ? message.from === null
+          : message.from === fromFilter;
+      if (!matched) return false;
+    }
+    if (textLower !== null) {
+      if (message === undefined) return false;
+      if (!message.text.toLowerCase().includes(textLower)) return false;
+    }
+    if (labelFilter !== undefined) {
+      // Matched before the event or after it: a `board.task=ready` feed shows
+      // the claim whose message left `ready`, and the readying whose message
+      // arrived at it. A task state's event carries both, its prior labels
+      // beside its message's own.
+      const matched = (labels: MessageView["labels"] | undefined): boolean => {
+        if (labels === undefined) return false;
+        for (const [key, values] of labelFilter) {
+          const carried = labels[key];
+          if (values === null) {
+            if (carried === undefined) return false;
+          } else if (!values.some((value) => carried === value)) {
+            return false;
+          }
+        }
+        return true;
+      };
+      if (!matched(message?.labels) && !matched(priorLabels)) return false;
+    }
+    return true;
+  };
 }
 
 /**
@@ -608,7 +650,16 @@ export function createEventRoutes(deps: EventRouteDeps): EventRoutes {
       }
       eventsList = page.events;
     }
+    if (eventsList.length === 0) {
+      return {
+        kind: "page",
+        events: [],
+        cursor: String(base.value),
+        held: false,
+      };
+    }
     const ctx = callerContextOf(caller, deps.actorCards?.() ?? []);
+    const matches = compileEventFilter(input, ctx);
     const matched: BoardEventView[] = [];
     let advanced = base.value;
     let held = false;
@@ -627,17 +678,12 @@ export function createEventRoutes(deps: EventRouteDeps): EventRoutes {
       // from `taskEvents`, or the event would land on the page twice.
       if (
         outcome.viewIsTaskEvent !== true &&
-        matchesFilters(
-          outcome.view,
-          input,
-          ctx,
-          outcome.taskEvents?.[0]?.priorLabels,
-        )
+        matches(outcome.view, outcome.taskEvents?.[0]?.priorLabels)
       ) {
         matched.push(outcome.view);
       }
       for (const one of outcome.taskEvents ?? []) {
-        if (matchesFilters(one.view, input, ctx, one.priorLabels)) {
+        if (matches(one.view, one.priorLabels)) {
           matched.push(one.view);
         }
       }
