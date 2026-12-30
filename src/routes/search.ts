@@ -34,8 +34,8 @@ import {
   encodeOlderCursor,
 } from "../model/cursors.ts";
 import {
-  matchesByFilter,
-  matchesMentionsFilter,
+  compileByFilter,
+  compileMentionsFilter,
   type CallerFilterContext,
 } from "./events.ts";
 import type { BoardStore, IssueRow, MessageEntry } from "./threads.ts";
@@ -245,6 +245,10 @@ export async function searchThreads(
       : undefined;
   const wanted = query.label ?? [];
   const needsViewForFilter = query.by !== undefined || wanted.length > 0;
+  let byMatcher:
+    | ((by: MessageView["by"] | null, handle: string | undefined) => boolean)
+    | null = null;
+  let mentionsMatcher: ((value: string) => boolean) | null = null;
 
   const matches = (entry: MessageEntry): boolean => {
     // `re` names a message: it and the replies to it, so a reply is itself
@@ -270,14 +274,11 @@ export async function searchThreads(
       }
     }
     if (mentions !== undefined) {
-      if (
-        gone ||
-        !matchesMentionsFilter(
-          mentions,
-          entry.row.issue.description ?? "",
-          getCtx(),
-        )
-      ) {
+      if (gone) return false;
+      if (mentionsMatcher === null) {
+        mentionsMatcher = compileMentionsFilter(mentions, getCtx());
+      }
+      if (!mentionsMatcher(entry.row.issue.description ?? "")) {
         return false;
       }
     }
@@ -286,7 +287,10 @@ export async function searchThreads(
     const view = getView(entry);
     if (view === null) return false;
     if (query.by !== undefined) {
-      if (!matchesByFilter(query.by, view.by, view.author?.handle, getCtx())) {
+      if (byMatcher === null) {
+        byMatcher = compileByFilter(query.by, getCtx());
+      }
+      if (!byMatcher(view.by, view.author?.handle)) {
         return false;
       }
     }
