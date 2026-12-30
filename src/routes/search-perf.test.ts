@@ -34,7 +34,6 @@ describe("searchThreads lazy view materialization and short-circuiting", () => {
         title: `Thread ${t}`,
         description: `Root message ${t} with \`\`\`board:note@1\n{"n":${t}}\n\`\`\``,
         status: "open",
-        issue_type: "task",
         created_at: "2026-12-29T00:00:00Z",
         updated_at: "2026-12-29T00:00:00Z",
         created_by: "alice",
@@ -71,7 +70,6 @@ describe("searchThreads lazy view materialization and short-circuiting", () => {
               ? "Deploy NEEDLE match in first reply"
               : `Reply ${r} in thread ${t}`,
           status: "open",
-          issue_type: "task",
           created_at: "2026-12-29T00:01:00Z",
           updated_at: "2026-12-29T00:01:00Z",
           created_by: "alice",
