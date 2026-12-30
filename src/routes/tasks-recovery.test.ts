@@ -91,13 +91,31 @@ async function stateOf(id: string): Promise<string | undefined> {
 
 async function issueCount(): Promise<number> {
   const listed = await fixture.run(["list", "--all", "--limit", "0", "--json"]);
-  // Exclude background probeLeaseTtl throwaway issues so issue counts stay deterministic.
-  const rows = JSON.parse(listed.stdout) as Array<{ title?: unknown }>;
-  return rows.filter(
-    (row) =>
-      typeof row.title !== "string" ||
-      !row.title.startsWith("board-beads lease probe "),
-  ).length;
+  // Exclude background probeLeaseTtl throwaway issues and internal persisted-state
+  // documents (e.g. `board-beads reader_inbox state` written asynchronously by inbox
+  // flushes) so issue counts stay deterministic.
+  const rows = JSON.parse(listed.stdout) as Array<{
+    title?: unknown;
+    metadata?: unknown;
+  }>;
+  return rows.filter((row) => {
+    if (
+      typeof row.title === "string" &&
+      (row.title.startsWith("board-beads lease probe ") ||
+        (row.title.startsWith("board-beads ") && row.title.endsWith(" state")))
+    ) {
+      return false;
+    }
+    if (
+      row.metadata !== null &&
+      typeof row.metadata === "object" &&
+      !Array.isArray(row.metadata) &&
+      (row.metadata as Record<string, unknown>)["bb.role"] === "state"
+    ) {
+      return false;
+    }
+    return true;
+  }).length;
 }
 
 async function setMetadata(

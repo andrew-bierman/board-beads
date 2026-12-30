@@ -29,44 +29,49 @@
  * ones; `all` reads the closed ones too. Nothing is memory-only: a restart
  * reloads every pending schedule from the tracker and sends what fell due.
  *
- * The sender is one in-process timer, unref'd so it never holds the process
- * open, armed for the earliest pending send. It reads the tracker once, when
- * it starts (again only after a read that failed): while a board runs, this
- * backend is the tracker's only writer, so every schedule made since passes
- * through this process and is armed as it's made. It starts when board()
- * binds the backend.
- *
  * Export shape: `createScheduleRoutes({ store, attachments })` builds the
  * route table plus `start()` / `stop()` for the sender.
  */
 import {
   DroppedError,
   HttpError,
-  duration,
-  type ActorView,
   type Attachment,
   type BoardBinding,
-  type Caller,
   type Protocol,
   type ProtocolMethods,
   type ScheduleView,
 } from "@vercel/board";
-import { routeCallerOf, type RouteCaller } from "../state/persisted.ts";
+import { routeCallerOf } from "../state/persisted.ts";
 import { deriveTitle } from "../model/message.ts";
-import { wroteAsAuthor } from "../model/profiles.ts";
 import type { JsonValue } from "../model/types.ts";
 import type { AttachmentResolver } from "./files.ts";
+import {
+  SCHEDULE_EVERY_MIN_MS,
+  SCHEDULE_PAST_GRACE_MS,
+  SCHEDULE_TEXT_MAX,
+  SCHEDULE_YEAR_MS,
+  badRequest,
+  callerAt,
+  createdBy,
+  creatorOf,
+  decodeScheduleRecord,
+  isObject,
+  messageNotFound,
+  nextSend,
+  parseInstant,
+  parseMillis,
+  placedWith,
+  scheduleNotFound,
+  scheduleNumber,
+  scheduleViewOf,
+  whoOf,
+  type Schedule,
+  type ScheduleRecord,
+  type Who,
+} from "./schedules/codec.ts";
 import type { BoardStore, IssueRow } from "./threads.ts";
 import { guardBdRoutes } from "./unavailable.ts";
 
-/** A message's text, at most. */
-const TEXT_MAX = 10_000;
-/** The shortest repeat. */
-const EVERY_MIN_MS = 60_000;
-/** The longest repeat, and the furthest out a schedule reaches. */
-const YEAR_MS = 366 * 24 * 60 * 60 * 1000;
-/** How far past an `at` may be before it's refused. */
-const PAST_GRACE_MS = 60_000;
 /** A send this close to due counts as on time. */
 const EARLY_MS = 1000;
 /** The longest the timer waits in one go; nothing is read when it fires early. */
@@ -89,254 +94,12 @@ export interface ScheduleRouteDeps {
 
 export interface ScheduleRoutes {
   routes: ScheduleRouteTable;
-  /** Starts the sender: reloads pending schedules from the tracker and arms the timer. */
+  /** Start the in-process sender; call when board() binds the backend. */
   start(): void;
-  /** Stops the sender. What was due still sends after the next start. */
+  /** Stop the sender timer; call when the backend closes. */
   stop(): void;
-  /** Runs one pass of the sender now: what is due sends. Resolves when the pass is done. */
+  /** Run one sender pass now; tests await it to know a due send is done. */
   tick(): Promise<void>;
-}
-
-type Who = { actor: string; principal: string; profile: string | null };
-
-/** Who a schedule sends as, enough to make its caller again at each send. */
-type Creator =
-  | {
-      kind: "verified";
-      author: Who;
-      /** What verified it: work its access out again at each send. */
-      principal: {
-        id: string;
-        kind: string;
-        handle: string;
-        facts?: JsonValue;
-        scope?: string;
-      };
-      actor: Record<string, JsonValue>;
-    }
-  | {
-      kind: "self";
-      self: string | null;
-      can: string | null;
-      profile: JsonValue;
-    };
-
-/** One schedule as its issue keeps it; its text is the issue's description. */
-interface ScheduleRecord {
-  /** Its number, as clients see it: `s<n>`. */
-  n: number;
-  channel: string;
-  /** The thread root it replies in, or null when each send starts a thread. */
-  re: string | null;
-  labels: Record<string, string>;
-  noSync: boolean;
-  attachments: Attachment[];
-  first: number;
-  every: number | null;
-  until: number | null;
-  times: number | null;
-  sent: number;
-  next: number | null;
-  last: string | null;
-  canceled: {
-    by: Who;
-    reason: "canceled" | "thread_deleted" | "dropped" | "revoked";
-  } | null;
-  createdAt: string;
-  by: Who;
-  /** The creator's display card, as it was when it scheduled. */
-  author: { kind: string; handle: string; name: string; avatar: string | null };
-  as: Creator;
-}
-
-interface Schedule {
-  issueId: string;
-  text: string;
-  record: ScheduleRecord;
-}
-
-const isObject = (value: unknown): value is Record<string, unknown> =>
-  value !== null && typeof value === "object" && !Array.isArray(value);
-const isWho = (value: unknown): value is Who =>
-  isObject(value) &&
-  typeof value.actor === "string" &&
-  typeof value.principal === "string" &&
-  (value.profile === null || typeof value.profile === "string");
-const isMillisOrNull = (value: unknown): value is number | null =>
-  value === null || (typeof value === "number" && Number.isFinite(value));
-/** The furthest from the epoch a `Date` reaches. */
-const DATE_MAX_MS = 8.64e15;
-const isTime = (value: unknown): value is number =>
-  typeof value === "number" && Math.abs(value) <= DATE_MAX_MS;
-
-/** Decode one schedule record, or null when it isn't one (never throws). */
-function decodeRecord(raw: unknown): ScheduleRecord | null {
-  if (!isObject(raw)) return null;
-  const r = raw;
-  if (typeof r.n !== "number" || !Number.isSafeInteger(r.n) || r.n < 1)
-    return null;
-  if (typeof r.channel !== "string" || r.channel === "") return null;
-  if (r.re !== null && typeof r.re !== "string") return null;
-  if (!isObject(r.labels)) return null;
-  if (!Object.values(r.labels).every((v) => typeof v === "string")) return null;
-  if (typeof r.noSync !== "boolean") return null;
-  if (
-    !Array.isArray(r.attachments) ||
-    !r.attachments.every((one) => isObject(one) && typeof one.id === "string")
-  ) {
-    return null;
-  }
-  if (!isTime(r.first)) return null;
-  if (r.until !== null && !isTime(r.until)) return null;
-  if (r.next !== null && !isTime(r.next)) return null;
-  if (!isMillisOrNull(r.every) || !isMillisOrNull(r.times)) return null;
-  if (typeof r.sent !== "number") return null;
-  if (r.last !== null && typeof r.last !== "string") return null;
-  if (
-    r.canceled !== null &&
-    !(
-      isObject(r.canceled) &&
-      isWho(r.canceled.by) &&
-      typeof r.canceled.reason === "string"
-    )
-  ) {
-    return null;
-  }
-  if (typeof r.createdAt !== "string" || !isWho(r.by)) return null;
-  if (!isObject(r.author) || typeof r.author.handle !== "string") return null;
-  if (!isObject(r.as) || (r.as.kind !== "verified" && r.as.kind !== "self"))
-    return null;
-  // Every field checked above: the stored record is this shape.
-  return raw as unknown as ScheduleRecord;
-}
-
-/** The send after one due at `at`: the next slot after now, so downtime skips missed slots. */
-function nextSend(
-  record: ScheduleRecord,
-  n: number,
-  at: number,
-  now: number,
-): number | null {
-  if (record.every === null) return null;
-  if (record.times !== null && n + 1 >= record.times) return null;
-  const next =
-    at + record.every * Math.max(1, Math.floor((now - at) / record.every) + 1);
-  return record.until !== null && next > record.until ? null : next;
-}
-
-/**
- * A schedule's number from its ID: `s12`, and `12` from a client that strips
- * the `s`, and `ss12` from one that adds another.
- */
-function scheduleNumber(id: string): number | null {
-  const bare = id.replace(/^s{1,2}/, "");
-  if (!/^[1-9][0-9]{0,15}$/.test(bare)) return null;
-  const n = Number(bare);
-  return Number.isSafeInteger(n) ? n : null;
-}
-
-const badRequest = (message: string): HttpError =>
-  new HttpError(400, "invalid_request", message);
-const scheduleNotFound = (id: string): HttpError =>
-  new HttpError(404, "schedule_not_found", `schedule not found: ${id}`);
-const messageNotFound = (id: string): HttpError =>
-  new HttpError(404, "message_not_found", `message not found: #${id}`);
-
-/** A duration as a number of milliseconds, or a 400. */
-function millis(value: string, what: string): number {
-  try {
-    const ms = duration(value);
-    if (!Number.isFinite(ms) || ms < 0) throw new Error("negative");
-    return ms;
-  } catch {
-    throw badRequest(`${what}: ${value} isn't a duration like 30s, 10m, or 1h`);
-  }
-}
-
-/** An instant as epoch milliseconds, or a 400. */
-function instant(value: string, what: string): number {
-  const at = Date.parse(value);
-  if (!Number.isFinite(at)) throw badRequest(`${what}: ${value} isn't a time`);
-  return at;
-}
-
-function whoOf(caller: RouteCaller): Who {
-  return {
-    actor: caller.actorId,
-    principal: caller.principalId,
-    profile: caller.profile,
-  };
-}
-
-/** What the creator is, kept so each send can be made as it again. */
-function creatorOf(caller: Caller): Creator {
-  if ("identity" in caller) {
-    const { author, principal, actor } = caller.identity;
-    return {
-      kind: "verified",
-      author: {
-        actor: author.actor,
-        principal: author.principal,
-        profile: author.profile,
-      },
-      principal: {
-        id: principal.id,
-        kind: principal.kind,
-        handle: principal.handle,
-        ...(principal.facts !== undefined && {
-          facts: JSON.parse(JSON.stringify(principal.facts)) as JsonValue,
-        }),
-        ...(principal.scope !== undefined && { scope: principal.scope }),
-      },
-      actor: JSON.parse(JSON.stringify(actor)) as Record<string, JsonValue>,
-    };
-  }
-  return {
-    kind: "self",
-    self: caller.self,
-    can: caller.can ?? null,
-    profile:
-      caller.profile === undefined
-        ? null
-        : (JSON.parse(JSON.stringify(caller.profile)) as JsonValue),
-  };
-}
-
-/** The creator's caller at send `n`, as board() would hand it: its access worked out again now. */
-async function callerAt(
-  binding: BoardBinding,
-  creator: Creator,
-  id: number,
-  n: number,
-): Promise<Caller | null> {
-  const origin = {
-    via: { kind: "schedule" as const, id },
-    schedule: { id, n },
-  };
-  if (creator.kind === "self") {
-    return {
-      self: creator.self,
-      ...(creator.can !== null && { can: creator.can }),
-      ...(creator.profile !== null && {
-        profile: creator.profile as unknown as NonNullable<
-          Extract<Caller, { self: string | null }>["profile"]
-        >,
-      }),
-      origin,
-    };
-  }
-  // The stored principal is the `Known` board() verified at creation.
-  type Known = Parameters<BoardBinding["accessNow"]>[0];
-  const known = creator.principal as unknown as Known;
-  const access = await binding.accessNow(known);
-  if (access === null) return null;
-  type Identity = Extract<Caller, { identity: unknown }>["identity"];
-  const identity = {
-    principal: { ...known, expiresAt: null, access },
-    author: creator.author,
-    actor: creator.actor,
-  } as unknown as Identity;
-  return { identity, origin };
 }
 
 export function createScheduleRoutes(deps: ScheduleRouteDeps): ScheduleRoutes {
@@ -354,7 +117,7 @@ export function createScheduleRoutes(deps: ScheduleRouteDeps): ScheduleRoutes {
     if (!isObject(metadata) || metadata[`${ns}.role`] !== "schedule") {
       return null;
     }
-    const record = decodeRecord(metadata[recordKey]);
+    const record = decodeScheduleRecord(metadata[recordKey]);
     if (record === null) return null;
     return {
       issueId: row.issue.id,
@@ -437,64 +200,11 @@ export function createScheduleRoutes(deps: ScheduleRouteDeps): ScheduleRoutes {
       return next;
     });
 
-  /** The channel a schedule is in now: one that replies follows its thread. */
-  const placedWith = (
-    schedule: Schedule,
-    rootChannel: string | undefined,
-  ): Schedule => {
-    if (rootChannel === undefined || rootChannel === schedule.record.channel) {
-      return schedule;
-    }
-    return {
-      ...schedule,
-      record: { ...schedule.record, channel: rootChannel },
-    };
-  };
-
   const placed = async (schedule: Schedule): Promise<Schedule> => {
     if (schedule.record.re === null) return schedule;
     const root = await store.entryById(schedule.record.re);
     return placedWith(schedule, root?.meta.channel);
   };
-
-  const viewOf = (schedule: Schedule): ScheduleView => {
-    const r = schedule.record;
-    const author: ActorView = {
-      kind: r.author.kind as ActorView["kind"],
-      handle: r.author.handle,
-      name: r.author.name,
-      avatar: r.author.avatar,
-    };
-    return {
-      id: `s${r.n}`,
-      channel: r.channel,
-      re: r.re,
-      text: schedule.text,
-      labels: { ...r.labels },
-      noSync: r.noSync,
-      attachments: r.attachments.map((file) => ({ ...file })),
-      first: new Date(r.first).toISOString(),
-      every: r.every,
-      until: r.until === null ? null : new Date(r.until).toISOString(),
-      times: r.times,
-      sent: r.sent,
-      next: r.next === null ? null : new Date(r.next).toISOString(),
-      last: r.last,
-      state:
-        r.canceled !== null ? "canceled" : r.next === null ? "done" : "pending",
-      canceled:
-        r.canceled === null
-          ? null
-          : { by: { ...r.canceled.by }, reason: r.canceled.reason },
-      by: { ...r.by },
-      author,
-      createdAt: r.createdAt,
-    };
-  };
-
-  /** Whether `who` made it, as far as seeing and canceling goes: and may still post there. */
-  const createdBy = (record: ScheduleRecord, who: RouteCaller): boolean =>
-    wroteAsAuthor(record.by, who) && who.access.can("post", record.channel);
 
   // ---------------------------------------------------------------------------
   // The sender.
@@ -691,11 +401,11 @@ export function createScheduleRoutes(deps: ScheduleRouteDeps): ScheduleRoutes {
     async schedule(caller, body): Promise<Protocol["schedule"]["output"]> {
       await store.ensureReady();
       const who = routeCallerOf(caller);
-      if (body.text.length > TEXT_MAX) {
+      if (body.text.length > SCHEDULE_TEXT_MAX) {
         throw new HttpError(
           400,
           "text_too_long",
-          `A message's text is at most ${TEXT_MAX.toLocaleString("en-US")} characters.`,
+          `A message's text is at most ${SCHEDULE_TEXT_MAX.toLocaleString("en-US")} characters.`,
         );
       }
       const labels = body.labels ?? {};
@@ -726,26 +436,30 @@ export function createScheduleRoutes(deps: ScheduleRouteDeps): ScheduleRoutes {
       // When: Board's own rules for a schedule's timing.
       const now = Date.now();
       const every =
-        body.every === undefined ? null : millis(body.every, "every");
-      if (every !== null && every < EVERY_MIN_MS)
+        body.every === undefined ? null : parseMillis(body.every, "every");
+      if (every !== null && every < SCHEDULE_EVERY_MIN_MS)
         throw badRequest("`every` is at least 1m");
-      if (every !== null && every > YEAR_MS)
+      if (every !== null && every > SCHEDULE_YEAR_MS)
         throw badRequest("`every` is at most a year");
       const first =
         body.at !== undefined
-          ? instant(body.at, "at")
+          ? parseInstant(body.at, "at")
           : now +
-            millis(body.in ?? body.every ?? "0", body.in ? "in" : "every");
-      if (first < now - PAST_GRACE_MS) throw badRequest("`at` is in the past");
+            parseMillis(body.in ?? body.every ?? "0", body.in ? "in" : "every");
+      if (first < now - SCHEDULE_PAST_GRACE_MS)
+        throw badRequest("`at` is in the past");
       const until =
         body.until !== undefined
-          ? instant(body.until, "until")
+          ? parseInstant(body.until, "until")
           : body.for !== undefined
-            ? first + millis(body.for, "for")
+            ? first + parseMillis(body.for, "for")
             : null;
       if (until !== null && until < first)
         throw badRequest("the schedule stops before its first send");
-      if (first > now + YEAR_MS || (until !== null && until > now + YEAR_MS)) {
+      if (
+        first > now + SCHEDULE_YEAR_MS ||
+        (until !== null && until > now + SCHEDULE_YEAR_MS)
+      ) {
         throw badRequest(
           "a schedule reaches at most a year out: its first send and its stop",
         );
@@ -871,7 +585,7 @@ export function createScheduleRoutes(deps: ScheduleRouteDeps): ScheduleRoutes {
         due.set(made.issueId, made.record.next);
         if (started) rearm();
       }
-      return { schedule: viewOf(made) };
+      return { schedule: scheduleViewOf(made) };
     },
 
     async schedules(caller, query): Promise<Protocol["schedules"]["output"]> {
@@ -909,13 +623,22 @@ export function createScheduleRoutes(deps: ScheduleRouteDeps): ScheduleRoutes {
       const all = await load(query.all === true);
       const candidates = all.filter(
         (raw) =>
-          (root === undefined || raw.record.re === root) && madeBy(raw.record),
+          (root === undefined || raw.record.re === root) &&
+          madeBy(raw.record) &&
+          // Non-reply schedules never move channels, so channel-filter them up front.
+          (query.channel === undefined ||
+            raw.record.re !== null ||
+            raw.record.channel === query.channel),
       );
-      // Batch-resolve all reply roots in one `entriesByIds` call instead of
+      // Batch-resolve all unique reply roots in one `entriesByIds` call instead of
       // spawning `entryById` per schedule.
-      const reIds = candidates
-        .map((raw) => raw.record.re)
-        .filter((id): id is string => id !== null);
+      const reIds = [
+        ...new Set(
+          candidates
+            .map((raw) => raw.record.re)
+            .filter((id): id is string => id !== null),
+        ),
+      ];
       const rootsById =
         reIds.length > 0 ? await store.entriesByIds(reIds) : new Map();
       const shown: ScheduleView[] = [];
@@ -929,7 +652,7 @@ export function createScheduleRoutes(deps: ScheduleRouteDeps): ScheduleRoutes {
         if (!visible) continue;
         if (query.channel !== undefined && one.record.channel !== query.channel)
           continue;
-        shown.push(viewOf(one));
+        shown.push(scheduleViewOf(one));
       }
       return { schedules: shown };
     },
@@ -957,6 +680,15 @@ export function createScheduleRoutes(deps: ScheduleRouteDeps): ScheduleRoutes {
           `this caller can't cancel s${n}: it isn't theirs, and canceling another's takes manage in ${schedule.record.channel}`,
         );
       }
+      // Terminal schedules (`next === null`) can never transition back to pending;
+      // skip a redundant gated reload spawn on repeat cancelSchedule calls.
+      if (schedule.record.next === null) {
+        due.delete(schedule.issueId);
+        return {
+          schedule: scheduleViewOf(schedule),
+          canceled: false,
+        };
+      }
       let canceled = false;
       const after = await change(schedule.issueId, (record) => {
         if (record.next === null) return null;
@@ -973,7 +705,7 @@ export function createScheduleRoutes(deps: ScheduleRouteDeps): ScheduleRoutes {
         channel: schedule.record.channel,
       };
       return {
-        schedule: viewOf({ ...schedule, record }),
+        schedule: scheduleViewOf({ ...schedule, record }),
         canceled,
       };
     },
