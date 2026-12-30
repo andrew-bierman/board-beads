@@ -29,10 +29,33 @@ import {
   ServerTransport,
 } from "./transport.ts";
 
+const serverInFlight = new WeakMap<Server, Set<Promise<void>>>();
+
 function listenEphemeral(
-  handler: (req: IncomingMessage, res: ServerResponse) => void,
+  handler: (req: IncomingMessage, res: ServerResponse) => void | Promise<void>,
 ): Promise<{ server: Server; url: string }> {
-  const server = createServer(handler);
+  const active = new Set<Promise<void>>();
+  const server = createServer((req, res) => {
+    const task = Promise.resolve()
+      .then(() => handler(req, res))
+      .catch((error) => {
+        if (!res.headersSent) {
+          res.writeHead(500, { "content-type": "application/json" });
+        }
+        if (!res.writableEnded) {
+          res.end(
+            JSON.stringify({
+              error: error instanceof Error ? error.message : "server closed",
+            }),
+          );
+        }
+      })
+      .finally(() => {
+        active.delete(task);
+      });
+    active.add(task);
+  });
+  serverInFlight.set(server, active);
   return new Promise((resolve, reject) => {
     server.once("error", reject);
     server.listen(0, "127.0.0.1", () => {
@@ -42,11 +65,15 @@ function listenEphemeral(
   });
 }
 
-function closeServer(server: Server): Promise<void> {
-  return new Promise((resolve) => {
+async function closeServer(server: Server): Promise<void> {
+  await new Promise<void>((resolve) => {
     server.closeAllConnections?.();
     server.close(() => resolve());
   });
+  const active = serverInFlight.get(server);
+  if (active !== undefined && active.size > 0) {
+    await Promise.allSettled([...active]);
+  }
 }
 
 function readRequestJson(
@@ -653,7 +680,25 @@ describe("ServerTransport end-to-end with beads() over a real tracker authority 
 
       if (req.method === "GET" && reqUrl.pathname === "/v1/events") {
         const since = reqUrl.searchParams.get("since") ?? "0";
-        const page = await authority.tailEvents(since);
+        let page: Awaited<ReturnType<typeof authority.tailEvents>>;
+        try {
+          page = await authority.tailEvents(since);
+        } catch (error) {
+          if (!res.headersSent) {
+            res.writeHead(503, { "content-type": "application/json" });
+          }
+          if (!res.writableEnded) {
+            res.end(
+              JSON.stringify({
+                error:
+                  error instanceof Error
+                    ? error.message
+                    : "authority unavailable",
+              }),
+            );
+          }
+          return;
+        }
         if (page.kind === "disabled") {
           res.writeHead(204, { "x-beads-journal": "disabled" }).end();
           return;
