@@ -75,5 +75,49 @@ describe("board-beads CLI", () => {
     expect(runCli(["sync", "-c", "a"]).stderr).toContain(
       "name the remote board",
     );
+    expect(
+      runCli([
+        "sync",
+        "-c",
+        "a",
+        "--remote",
+        "https://bw.example",
+        "--board",
+        "Bad/Slug",
+      ]).stderr,
+    ).toContain("Invalid board slug");
+    expect(
+      runCli([
+        "sync",
+        "-c",
+        "a",
+        "--remote",
+        "https://bw.example",
+        "--local-board",
+        "acme",
+      ]).stderr,
+    ).toContain("--local-board requires --local");
+    expect(
+      runCli([
+        "sync",
+        "-c",
+        "a",
+        "--remote",
+        "https://bw.example",
+        "--cf-access-client-id",
+        "only-id",
+      ]).stderr,
+    ).toContain("CF_ACCESS_CLIENT_SECRET");
+    expect(
+      runCli([
+        "sync",
+        "-c",
+        "a",
+        "--remote",
+        "https://bw.example",
+        "--retries",
+        "11",
+      ]).stderr,
+    ).toContain("--retries is an integer from 0 to 10");
   });
 });

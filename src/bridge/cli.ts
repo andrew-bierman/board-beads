@@ -1,12 +1,18 @@
 #!/usr/bin/env node
+import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { board, type Board } from "@vercel/board";
 import { beads, type BeadsBackend } from "../backend.ts";
 import type { EngineChoice } from "../bd/engine.ts";
 import { bridge } from "./bridge.ts";
-import { boardAt } from "./connect.ts";
+import {
+  boardAt,
+  normalizeBoardSlug,
+  resolveBoardUrl,
+  type BoardAtOptions,
+  type CloudflareAccessAuth,
+} from "./connect.ts";
 import { fileState } from "./state.ts";
-import { join, resolve } from "node:path";
 
 const USAGE = `board-beads sync: keep a beads tracker and a remote board in step.
 
@@ -17,13 +23,22 @@ Options:
   --channel, -c <path[=remote]>  A channel to sync; repeat for more. A bare path
                                  is the same on both boards.
   --remote, -r <url>             The remote board's URL. Default: $BOARD_URL.
-                                 Credentials are $BOARD_TOKEN, or the login the
-                                 environment finds (see @vercel/board).
+  --board, -b <slug>             Multi-board slug appended as /boards/<slug> on
+                                 the remote URL. Default: $BOARD_SLUG.
+  --token <token>                Bearer token for the remote board.
+                                 Default: $REMOTE_BOARD_TOKEN or $BOARD_TOKEN.
+  --cf-access-client-id <id>     Cloudflare Access Service Token client ID for
+                                 the remote board. Default: $CF_ACCESS_CLIENT_ID.
+  --cf-access-client-secret <s>  Cloudflare Access Service Token client secret
+                                 for the remote board. Default: $CF_ACCESS_CLIENT_SECRET.
   --dir, -d <path>               The beads tracker to serve as the local board.
                                  Default: the current directory.
   --local <url>                  Sync a board already running at <url> instead
                                  of opening the tracker here (keeps it the
                                  tracker's one writer).
+  --local-board <slug>           Multi-board slug for --local URL.
+  --local-token <token>          Bearer token for --local (isolated from remote
+                                 $BOARD_TOKEN). Default: $LOCAL_BOARD_TOKEN.
   --engine <auto|bd|br>          Which CLI keeps the tracker. Default: auto.
   --key <name>                   The sync key both boards know the bridge by.
                                  Default: bridge.
@@ -33,6 +48,8 @@ Options:
                                  what happens from here (now). Default: start.
   --once                         Make one pass and stop.
   --wait <seconds>               How long each feed waits for news. Default: 20.
+  --retries <count>              Bounded 429/5xx retries per request (0-10).
+                                 Default: 3.
   --help, -h                     Show this.
 `;
 
@@ -53,20 +70,47 @@ function sinceOf(value: string | undefined): "start" | "now" {
   return fail("--since is start or now");
 }
 
+function nonEmpty(value: string | undefined): string | undefined {
+  const trimmed = value?.trim();
+  return trimmed ? trimmed : undefined;
+}
+
+function parseCfAccess(
+  clientId: string | undefined,
+  clientSecret: string | undefined,
+): CloudflareAccessAuth | undefined {
+  const id = nonEmpty(clientId);
+  const secret = nonEmpty(clientSecret);
+  if (id === undefined && secret === undefined) return undefined;
+  if (id === undefined || secret === undefined) {
+    fail(
+      "both --cf-access-client-id (CF_ACCESS_CLIENT_ID) and --cf-access-client-secret (CF_ACCESS_CLIENT_SECRET) must be set together",
+    );
+  }
+  return { clientId: id, clientSecret: secret };
+}
+
 async function sync(argv: string[]): Promise<void> {
   const { values } = parseArgs({
     args: argv,
     options: {
       channel: { type: "string", short: "c", multiple: true },
       remote: { type: "string", short: "r" },
+      board: { type: "string", short: "b" },
+      token: { type: "string" },
+      "cf-access-client-id": { type: "string" },
+      "cf-access-client-secret": { type: "string" },
       dir: { type: "string", short: "d" },
       local: { type: "string" },
+      "local-board": { type: "string" },
+      "local-token": { type: "string" },
       engine: { type: "string" },
       key: { type: "string" },
       state: { type: "string" },
       since: { type: "string" },
       once: { type: "boolean" },
       wait: { type: "string" },
+      retries: { type: "string" },
       help: { type: "boolean", short: "h" },
     },
     strict: true,
@@ -78,21 +122,60 @@ async function sync(argv: string[]): Promise<void> {
 
   const channels: Record<string, string> = Object.create(null);
   for (const spec of values.channel ?? []) {
-    // Split at the first "=": a remote path may carry one of its own.
-    const at = spec.indexOf("=");
-    const from = at < 0 ? spec : spec.slice(0, at);
-    const to = at < 0 ? spec : spec.slice(at + 1);
-    if (!from || !to) fail(`bad --channel "${spec}"`);
-    if (from in channels) fail(`--channel names "${from}" more than once`);
+    // Split at the first "=": a remote path may carry one, a local path can't.
+    const eq = spec.indexOf("=");
+    const from = (eq === -1 ? spec : spec.slice(0, eq)).trim();
+    const to = (eq === -1 ? spec : spec.slice(eq + 1)).trim();
+    if (!from || !to) fail(`invalid --channel "${spec}"`);
+    if (from in channels) {
+      fail(`channel "${from}" is named more than once`);
+    }
     if (Object.values(channels).includes(to)) {
-      fail(`--channel maps more than one channel to "${to}"`);
+      fail(`remote channel "${to}" is mapped from more than one channel`);
     }
     channels[from] = to;
   }
-  if (Object.keys(channels).length === 0) fail("name a channel with --channel");
+  if (Object.keys(channels).length === 0) {
+    fail("name a channel to sync with --channel <path>");
+  }
 
-  const remoteUrl = values.remote ?? process.env.BOARD_URL;
-  if (!remoteUrl) fail("name the remote board with --remote or $BOARD_URL");
+  const remoteUrlRaw =
+    nonEmpty(values.remote) ?? nonEmpty(process.env.BOARD_URL);
+  if (remoteUrlRaw === undefined) {
+    fail("name the remote board with --remote <url> or $BOARD_URL");
+  }
+
+  const remoteSlugRaw =
+    nonEmpty(values.board) ?? nonEmpty(process.env.BOARD_SLUG);
+  let remoteUrl: string;
+  try {
+    const remoteSlug =
+      remoteSlugRaw !== undefined
+        ? normalizeBoardSlug(remoteSlugRaw)
+        : undefined;
+    remoteUrl = resolveBoardUrl(remoteUrlRaw, remoteSlug);
+  } catch (error) {
+    fail(error instanceof Error ? error.message : String(error));
+  }
+
+  const localUrlRaw = nonEmpty(values.local);
+  const localSlugRaw = nonEmpty(values["local-board"]);
+  if (localSlugRaw !== undefined && localUrlRaw === undefined) {
+    fail("--local-board requires --local <url>");
+  }
+  let localUrl: string | undefined;
+  if (localUrlRaw !== undefined) {
+    try {
+      const localSlug =
+        localSlugRaw !== undefined
+          ? normalizeBoardSlug(localSlugRaw)
+          : undefined;
+      localUrl = resolveBoardUrl(localUrlRaw, localSlug);
+    } catch (error) {
+      fail(error instanceof Error ? error.message : String(error));
+    }
+  }
+
   const engine = engineOf(values.engine);
   const since = sinceOf(values.since);
   const wait =
@@ -105,17 +188,51 @@ async function sync(argv: string[]): Promise<void> {
     fail("--wait is 0 to 300 seconds");
   }
 
+  const retries =
+    values.retries === undefined
+      ? 3
+      : values.retries.trim() === ""
+        ? Number.NaN
+        : Number(values.retries);
+  if (!Number.isInteger(retries) || retries < 0 || retries > 10) {
+    fail("--retries is an integer from 0 to 10");
+  }
+
+  const cfAccess = parseCfAccess(
+    values["cf-access-client-id"] ?? process.env.CF_ACCESS_CLIENT_ID,
+    values["cf-access-client-secret"] ?? process.env.CF_ACCESS_CLIENT_SECRET,
+  );
+  const remoteToken =
+    nonEmpty(values.token) ??
+    nonEmpty(process.env.REMOTE_BOARD_TOKEN) ??
+    nonEmpty(process.env.BOARD_TOKEN);
+  const localToken =
+    nonEmpty(values["local-token"]) ?? nonEmpty(process.env.LOCAL_BOARD_TOKEN);
+
   const dir = resolve(values.dir ?? process.cwd());
   let localBackend: BeadsBackend | null = null;
-  const localBoard: Board =
-    values.local !== undefined
-      ? boardAt(values.local)
-      : board({ backend: (localBackend = beads({ dir, engine })) });
-  // The remote is made last: boardAt reads $BOARD_URL only while it builds.
-  const remoteBoard = boardAt(remoteUrl);
+  let localBoard: Board;
+  if (localUrl !== undefined) {
+    const localOpts: BoardAtOptions = {
+      // Strictly isolate local from remote $BOARD_TOKEN: use explicit local
+      // token if set, otherwise null so remote bearer tokens never leak locally.
+      token: localToken ?? null,
+      retry: { maxRetries: retries },
+    };
+    localBoard = boardAt(localUrl, localOpts);
+  } else {
+    localBoard = board({ backend: (localBackend = beads({ dir, engine })) });
+  }
+
+  const remoteOpts: BoardAtOptions = {
+    ...(remoteToken !== undefined ? { token: remoteToken } : {}),
+    ...(cfAccess !== undefined ? { cfAccess } : {}),
+    retry: { maxRetries: retries },
+  };
+  const remoteBoard = boardAt(remoteUrl, remoteOpts);
 
   const log = (line: string) => process.stderr.write(`${line}\n`);
-  const sync = bridge({
+  const runner = bridge({
     local: localBoard,
     remote: remoteBoard,
     channels,
@@ -130,7 +247,7 @@ async function sync(argv: string[]): Promise<void> {
 
   try {
     if (values.once) {
-      const report = await sync.once();
+      const report = await runner.once();
       for (const [direction, tally] of Object.entries(report)) {
         log(
           `${direction}: ${tally.delivered} delivered, ${tally.duplicates} already there, ` +
@@ -153,7 +270,7 @@ async function sync(argv: string[]): Promise<void> {
       process.on(signal, onSignal);
     }
     try {
-      await sync.run(stop.signal);
+      await runner.run(stop.signal);
     } finally {
       for (const signal of ["SIGINT", "SIGTERM"] as const) {
         process.off(signal, onSignal);
