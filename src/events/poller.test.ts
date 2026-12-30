@@ -328,8 +328,8 @@ describe("poller ring buffer and write-nudge fast paths", () => {
       const page = await pending;
       expect(page.events.map((e) => e.message?.id)).toEqual(["m-2"]);
       expect(page.cursor).toBe("2");
-      // 1 (poller.tick in after===undefined) + 1 (initial empty readPage) + 1 (nudged poller cycle) = 3 total!
-      expect(tailCalls - beforeCalls).toBe(3);
+      // 1 (poller.tick in after===undefined; initial empty readPage skipped) + 1 (nudged poller cycle) = 2 total!
+      expect(tailCalls - beforeCalls).toBe(2);
     } finally {
       await routes.poller.stop();
     }

@@ -22,10 +22,6 @@
  *   - `last` is refused as 501 `not_supported`: this feed reads forward
  *     only.
  *
- * Filters (`channel`, `re`, `by`, `mentions`, `label`, `from`, `text`) run
- * against the message as it stands when the row is read, the protocol's
- * "matched before the event or after it" arm.
- *
  * Export shape: `createEventRoutes(deps)` builds the route bundle with zero
  * side effects — the orchestrator wires `events` into the backend's method
  * table and starts/stops `poller` with the backend's lifecycle.
@@ -36,9 +32,7 @@ import {
   type BoardEventView,
   type Caller,
   type EventsPage,
-  type MessageView,
 } from "@vercel/board";
-import { FULL_ACCESS, parseCan, type Access } from "@vercel/board/access";
 import type { BdEventsPage, BdJournalRecord } from "../bd/transport.ts";
 import {
   createEventPoller,
@@ -50,22 +44,31 @@ import {
   type BdReadTransport,
   type EventPoller,
 } from "../events/poller.ts";
-import {
-  decodeEventCursor,
-  decodeMessageCursor,
-  decodeOlderCursor,
-} from "../model/cursors.ts";
-import {
-  actorParts,
-  leads,
-  mentionTerm,
-  mentionsIn,
-  nameOrUnder,
-  underPrefix,
-} from "../model/profiles.ts";
+import { decodeEventCursor } from "../model/cursors.ts";
 import type { LabelsApi, MetadataCodec } from "../model/types.ts";
+import {
+  aheadOfJournal,
+  createAnchorResolver,
+  invalidAfter,
+  truncatedAnswer,
+} from "./events/anchors.ts";
+import {
+  callerContextOf,
+  compileEventFilter,
+  inputNeedsActorCards,
+  type CompiledEventMatcher,
+} from "./events/filters.ts";
 import type { ActorCard } from "./threads.ts";
 import { guardBdRoute } from "./unavailable.ts";
+
+export { createAnchorResolver } from "./events/anchors.ts";
+export {
+  compileByFilter,
+  compileMentionsFilter,
+  matchesByFilter,
+  matchesMentionsFilter,
+  type CallerFilterContext,
+} from "./events/filters.ts";
 
 /** The protocol's long-poll ceiling, in seconds. */
 const WAIT_CAP_SECONDS = 300;
@@ -121,412 +124,22 @@ export interface EventRoutes {
   poller: EventPoller;
 }
 
-function invalidAfter(raw: string): HttpError {
-  return new HttpError(
-    400,
-    "invalid_cursor",
-    `after: ${JSON.stringify(raw)} is not an events cursor`,
-    { hint: "pass the cursor a previous events page answered" },
-  );
-}
+const EMPTY_CARDS: readonly ActorCard[] = [];
 
-/** A cursor past everything the journal holds: another journal's. */
-function aheadOfJournal(cursor: string, head: number): HttpError {
-  return new HttpError(
-    400,
-    "invalid_cursor",
-    `after: ${JSON.stringify(cursor)} is past the newest event this board has (${head}): it came from another journal`,
-    {
-      hint: "re-baseline: read the feed without `after` and continue from the cursor it answers",
-    },
-  );
-}
-
-/** The typed re-baseline answer when retention has cut below a cursor. */
-function truncatedAnswer(
-  cursor: string,
-  floor: number,
-  head: number | null,
-): HttpError {
-  return new HttpError(
-    400,
-    "invalid_cursor",
-    `the events journal was truncated below ${JSON.stringify(cursor)}: records under seq ${floor} are gone`,
-    {
-      hint: "re-baseline: read the feed without `after` (or from its head) and continue from the cursor it answers",
-    },
-  );
-}
-
-/** The thread key an event's payload carries; every emitted type has one. */
-function payloadThread(event: BoardEventView): string | undefined {
-  if (event.type === "message.posted") return event.payload.thread;
-  if (event.type === "message.edited") return event.payload.thread;
-  if (event.type === "message.deleted") return event.payload.thread;
-  if (event.type === "reaction.added") return event.payload.thread;
-  if (event.type === "reaction.removed") return event.payload.thread;
-  if (event.type === "labels.changed") return event.payload.thread;
-  return undefined;
-}
-
-/** The writer an event's payload carries, or null for the types without one. */
-function payloadBy(event: BoardEventView): MessageView["by"] | null {
-  if (event.type === "message.posted") return event.payload.by;
-  if (event.type === "message.edited") return event.payload.by;
-  if (event.type === "message.deleted") return event.payload.by;
-  if (event.type === "reaction.added") return event.payload.by;
-  if (event.type === "reaction.removed") return event.payload.by;
-  if (event.type === "labels.changed") return event.payload.by;
-  return null;
-}
-
-export interface CallerFilterContext {
-  actorId: string;
-  handle: string;
-  access: Access;
-  cards: readonly ActorCard[];
-}
-
-function callerContextOf(
-  caller: Caller,
-  cards: readonly ActorCard[],
-): CallerFilterContext {
-  if ("identity" in caller) {
-    return {
-      actorId: caller.identity.author.actor,
-      handle: caller.identity.actor.handle,
-      access: caller.identity.principal.access,
-      cards,
+function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted || ms <= 0) return Promise.resolve();
+  return new Promise<void>((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
     };
-  }
-  const actorId =
-    caller.self === null ? "board:client" : `board:client:${caller.self}`;
-  const access =
-    caller.can === undefined
-      ? FULL_ACCESS
-      : FULL_ACCESS.narrow(parseCan(caller.can));
-  return {
-    actorId,
-    handle: caller.self ?? "client",
-    access,
-    cards,
-  };
-}
-
-function resolveActorsByName(
-  name: string,
-  cards: readonly ActorCard[],
-): ActorCard[] {
-  const lower = name.toLowerCase();
-  const byId = cards.filter(
-    (card) => card.actorId === name || card.actor === name,
-  );
-  if (byId.length > 0) return byId;
-  return cards.filter((card) => card.handle.toLowerCase() === lower);
-}
-
-export function compileByFilter(
-  raw: string,
-  ctx: CallerFilterContext,
-): (by: MessageView["by"] | null, handle: string | undefined) => boolean {
-  if (raw === "me") {
-    const actorId = ctx.actorId;
-    return (by) => {
-      if (by === null) return false;
-      const canonical =
-        by.profile !== null && by.principal !== ""
-          ? `${by.principal}+${by.profile}`
-          : by.principal || by.actor;
-      return by.actor === actorId || canonical === actorId;
-    };
-  }
-  const { name, under } = nameOrUnder(raw);
-  const matchedCards = resolveActorsByName(name, ctx.cards);
-  const actorIds = new Set<string>([name]);
-  const principals = new Set<string>();
-  const prefixes: string[] = [];
-  for (const card of matchedCards) {
-    const id = card.actorId ?? card.actor;
-    actorIds.add(id);
-    actorIds.add(card.actor);
-    if (under) {
-      if (actorParts(id).profile === null) principals.add(id);
-      const pref = underPrefix(id);
-      if (pref !== null) prefixes.push(pref);
-    }
-  }
-  if (under && name.includes(":")) {
-    if (actorParts(name).profile === null) principals.add(name);
-    const pref = underPrefix(name);
-    if (pref !== null) prefixes.push(pref);
-  }
-  const target = name.toLowerCase();
-  const targetPrefix = under ? `${target}/` : "";
-  return (by, handle) => {
-    if (by !== null) {
-      const canonical =
-        by.profile !== null && by.principal !== ""
-          ? `${by.principal}+${by.profile}`
-          : by.principal !== ""
-            ? by.principal
-            : by.actor;
-      if (actorIds.has(by.actor) || actorIds.has(canonical)) return true;
-      if (under) {
-        if (principals.has(by.principal)) return true;
-        for (let i = 0; i < prefixes.length; i += 1) {
-          if (leads(prefixes[i]!, canonical)) return true;
-        }
-      }
-    }
-    if (handle !== undefined) {
-      const lower = handle.toLowerCase();
-      if (lower === target) return true;
-      if (under && lower.startsWith(targetPrefix)) return true;
-    }
-    return false;
-  };
-}
-
-export function matchesByFilter(
-  raw: string,
-  by: MessageView["by"] | null,
-  handle: string | undefined,
-  ctx: CallerFilterContext,
-): boolean {
-  return compileByFilter(raw, ctx)(by, handle);
-}
-
-export function compileMentionsFilter(
-  raw: string,
-  ctx: CallerFilterContext,
-): (text: string) => boolean {
-  const cleaned = raw.replace(/^@/, "");
-  if (cleaned === "me") {
-    const terms = [ctx.actorId];
-    if (ctx.handle !== "") terms.push(mentionTerm(ctx.handle));
-    const needle = { terms, prefixes: [] as string[] };
-    return (text) => mentionsIn(text, needle);
-  }
-  const { name, under } = nameOrUnder(cleaned);
-  const terms = new Set<string>();
-  const prefixes = new Set<string>();
-  const add = (term: string): void => {
-    terms.add(term);
-    if (!under) return;
-    const prefix = term.includes(":") ? underPrefix(term) : `${term}/`;
-    if (prefix !== null) prefixes.add(prefix);
-  };
-  add(mentionTerm(name));
-  if (ctx.access.readsAll) {
-    for (const card of resolveActorsByName(name, ctx.cards)) {
-      const id = card.actorId ?? card.actor;
-      add(id);
-      if (card.actor !== id) add(card.actor);
-      add(mentionTerm(card.handle));
-    }
-  }
-  const needle = { terms: [...terms], prefixes: [...prefixes] };
-  return (text) => mentionsIn(text, needle);
-}
-
-export function matchesMentionsFilter(
-  raw: string,
-  text: string,
-  ctx: CallerFilterContext,
-): boolean {
-  return compileMentionsFilter(raw, ctx)(text);
-}
-
-function hasMessageFilter(input: EventsInput): boolean {
-  return (
-    input.channel !== undefined ||
-    input.re !== undefined ||
-    input.by !== undefined ||
-    (input.mentions !== undefined && input.mentions !== "") ||
-    input.from !== undefined ||
-    (input.text !== undefined && input.text !== "") ||
-    (input.label !== undefined && input.label.length > 0)
-  );
-}
-
-function compileEventFilter(
-  input: EventsInput,
-  ctx: CallerFilterContext,
-): (event: BoardEventView, priorLabels?: MessageView["labels"]) => boolean {
-  const anyMessageFilter = hasMessageFilter(input);
-  const channelFilter = input.channel;
-  const channelBase =
-    channelFilter !== undefined && channelFilter.endsWith("/")
-      ? channelFilter.slice(0, -1)
-      : null;
-  const byMatcher =
-    input.by !== undefined ? compileByFilter(input.by, ctx) : null;
-  const mentionsMatcher =
-    input.mentions !== undefined && input.mentions !== ""
-      ? compileMentionsFilter(input.mentions, ctx)
-      : null;
-  const textLower =
-    input.text !== undefined && input.text !== ""
-      ? input.text.toLowerCase()
-      : null;
-  const labelFilter = input.label;
-  const reFilter = input.re;
-  const fromFilter = input.from;
-
-  return (event, priorLabels) => {
-    if (event.type === "channel.renamed") {
-      return (
-        input.all === true &&
-        !anyMessageFilter &&
-        ctx.access.readable(event.payload.from) &&
-        ctx.access.readable(event.payload.to)
-      );
-    }
-    const message = event.message;
-    if (
-      message === undefined
-        ? !ctx.access.readsAll
-        : !ctx.access.readable(message.channel)
-    ) {
-      return false;
-    }
-    if (channelFilter !== undefined) {
-      if (message === undefined) return false;
-      if (channelBase !== null) {
-        if (
-          message.channel !== channelBase &&
-          !message.channel.startsWith(channelFilter)
-        ) {
-          return false;
-        }
-      } else if (message.channel !== channelFilter) {
-        return false;
-      }
-    }
-    if (reFilter !== undefined && payloadThread(event) !== reFilter) {
-      return false;
-    }
-    if (byMatcher !== null) {
-      const by = payloadBy(event);
-      if (!byMatcher(by, message?.author?.handle)) return false;
-    }
-    if (mentionsMatcher !== null) {
-      if (message === undefined) return false;
-      if (!mentionsMatcher(message.text)) return false;
-    }
-    if (fromFilter !== undefined) {
-      if (message === undefined) return false;
-      const matched =
-        fromFilter === "board"
-          ? message.from === null
-          : message.from === fromFilter;
-      if (!matched) return false;
-    }
-    if (textLower !== null) {
-      if (message === undefined) return false;
-      if (!message.text.toLowerCase().includes(textLower)) return false;
-    }
-    if (labelFilter !== undefined) {
-      // Matched before the event or after it: a `board.task=ready` feed shows
-      // the claim whose message left `ready`, and the readying whose message
-      // arrived at it. A task state's event carries both, its prior labels
-      // beside its message's own.
-      const matched = (labels: MessageView["labels"] | undefined): boolean => {
-        if (labels === undefined) return false;
-        for (const [key, values] of labelFilter) {
-          const carried = labels[key];
-          if (values === null) {
-            if (carried === undefined) return false;
-          } else if (!values.some((value) => carried === value)) {
-            return false;
-          }
-        }
-        return true;
-      };
-      if (!matched(message?.labels) && !matched(priorLabels)) return false;
-    }
-    return true;
-  };
-}
-
-/**
- * Where a journal row's op places it on the feed, for anchor resolution: a
- * message's post is its create row, so reading "after this message" means
- * reading rows past that row's seq.
- */
-export function createAnchorResolver(
-  transport: EventRouteTransport,
-  loadMessage: (issueId: string) => Promise<MessageView | null>,
-  sharedPostSeqs?: Map<string, number>,
-): (raw: string, access?: Access) => Promise<string> {
-  /** issue id → the seq of its create row, for every create row scanned. */
-  const postSeqs = sharedPostSeqs ?? new Map<string, number>();
-  /** The newest journal seq the placement scan has already read. */
-  let scanned = 0;
-
-  /**
-   * The seq a message's post sits at, found by scanning the journal for its
-   * create row. A message whose create row is gone (a pruned journal) or was
-   * never journaled re-baselines the feed to its start: the rows it wanted
-   * may be gone too, and the retained ones are what this board can serve.
-   */
-  async function postSeqOf(issueId: string): Promise<string> {
-    for (;;) {
-      const placed = postSeqs.get(issueId);
-      if (placed !== undefined) return String(placed);
-      const page = await transport.tailEvents(String(scanned));
-      if (page.kind === "disabled") break;
-      if (page.kind === "truncated") {
-        // The floor is the oldest record still kept: the scan resumes at it.
-        scanned = Math.max(scanned, page.floor - 1);
-        continue;
-      }
-      // Every create row is placed, not just the one asked for: the scan
-      // never comes back to a row it has passed.
-      for (const row of page.events) {
-        if (row.op === "create" && !postSeqs.has(row.issueId)) {
-          postSeqs.set(row.issueId, row.seq);
-        }
-      }
-      scanned = Math.max(scanned, Number(page.cursor));
-      if (page.events.length === 0 && !postSeqs.has(issueId)) break;
-    }
-    return "0";
-  }
-
-  /**
-   * Resolve one `after` in either form the protocol takes: a journal seq, an
-   * empty messages page's boundary (from the feed's start), or a message id
-   * on this board (past its post). Anything else is a hostile cursor.
-   */
-  return async (raw: string, access?: Access): Promise<string> => {
-    const asSeq = decodeEventCursor(raw);
-    if (asSeq.ok) return String(asSeq.value);
-    const asBoundary = decodeOlderCursor(raw);
-    const id = asBoundary.ok ? asBoundary.value.id : raw;
-    if (!asBoundary.ok) {
-      const asMessage = decodeMessageCursor(raw);
-      if (!asMessage.ok) throw invalidAfter(raw);
-    }
-    if (id === "0") return "0";
-    // The read behind `loadMessage` swallows bd failures as nulls (the
-    // enrichment contract), so one slow spawn must not read as a hostile
-    // cursor: a well-formed poll would 400 on a hiccup. Retry briefly
-    // before declaring the id names nothing — a cursor that names
-    // nothing stays null across every attempt.
-    for (let attempt = 0; ; attempt += 1) {
-      const loaded = await loadMessage(id);
-      if (loaded !== null) {
-        if (access !== undefined && !access.readable(loaded.channel)) {
-          throw invalidAfter(raw);
-        }
-        break;
-      }
-      if (attempt >= 2) throw invalidAfter(raw);
-      await new Promise((resolve) => setTimeout(resolve, 250));
-    }
-    return postSeqOf(id);
-  };
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    timer.unref?.();
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
 }
 
 export function createEventRoutes(deps: EventRouteDeps): EventRoutes {
@@ -584,9 +197,6 @@ export function createEventRoutes(deps: EventRouteDeps): EventRoutes {
   });
   const resolveAnchor = createAnchorResolver(deps.transport, loader, postSeqs);
 
-  const sleep = (ms: number): Promise<void> =>
-    new Promise((resolve) => setTimeout(resolve, ms));
-
   /** A timeout that can be taken back: `lapsed` answers false once `ms` pass. */
   const lapseAfter = (
     ms: number,
@@ -604,23 +214,23 @@ export function createEventRoutes(deps: EventRouteDeps): EventRoutes {
    * repeat before the row that made it, and changes with nothing to diff
    * against. After that read, a cursor still past the head is no cursor of
    * this journal's: following it would answer empty pages until the journal
-   * grew that far.
+   * grew that far. Returns true when a fresh `poller.tick()` ran.
    */
-  async function catchUp(cursor: string): Promise<void> {
+  async function catchUp(cursor: string): Promise<boolean> {
     const at = Number(cursor);
-    if (at <= history.through) return;
+    if (at <= history.through) return false;
     await poller.tick();
     const head = Math.max(history.through, Number(poller.head()));
     if (poller.status === "live" && !poller.failing && at > head) {
       throw aheadOfJournal(cursor, head);
     }
+    return true;
   }
 
   /** One journal read, classified and filtered at the caller's cursor. */
   async function readPage(
     cursor: string,
-    input: EventsInput,
-    caller: Caller,
+    getMatcher: () => CompiledEventMatcher,
     preferBuffer = false,
   ): Promise<
     | { kind: "page"; events: BoardEventView[]; cursor: string; held: boolean }
@@ -658,8 +268,7 @@ export function createEventRoutes(deps: EventRouteDeps): EventRoutes {
         held: false,
       };
     }
-    const ctx = callerContextOf(caller, deps.actorCards?.() ?? []);
-    const matches = compileEventFilter(input, ctx);
+    const matches = getMatcher();
     const matched: BoardEventView[] = [];
     let advanced = base.value;
     let held = false;
@@ -708,14 +317,31 @@ export function createEventRoutes(deps: EventRouteDeps): EventRoutes {
     const waitMs =
       Math.min(Math.max(Math.floor(requested), 0), WAIT_CAP_SECONDS) * 1000;
     const deadline = Date.now() + waitMs;
+    const needsCards = inputNeedsActorCards(input);
+    let cachedCards: readonly ActorCard[] | null = null;
+    let cachedMatcher: CompiledEventMatcher | null = null;
+    const getMatcher = (): CompiledEventMatcher => {
+      const cards = needsCards
+        ? (deps.actorCards?.() ?? EMPTY_CARDS)
+        : EMPTY_CARDS;
+      if (cachedMatcher !== null && cachedCards === cards) {
+        return cachedMatcher;
+      }
+      cachedCards = cards;
+      cachedMatcher = compileEventFilter(input, callerContextOf(caller, cards));
+      return cachedMatcher;
+    };
+
     // Resolved lazily inside the loop so a bd hiccup during anchor
     // resolution retries on cadence like any other read; a hostile cursor
     // (an HttpError) throws at once and never waits.
     let cursor: string | null = null;
     /** The caller's own anchor, once resolved: what the probe re-checks. */
     let anchor: string | null = null;
-    /** True immediately after a poller wake so the delivering read reuses buffered rows. */
+    /** True immediately after a poller wake or catch-up tick so buffered rows are reused. */
     let preferPollerBuffer = false;
+    /** True right after an after-less head tick confirmed 0 rows sit past `cursor`. */
+    let skipInitialRead = false;
 
     for (;;) {
       const status = poller.status;
@@ -728,11 +354,13 @@ export function createEventRoutes(deps: EventRouteDeps): EventRoutes {
             // An after-less read follows from the journal's own head right
             // now — not from wherever this consumer's checkpoint happens to
             // sit. A synchronous tick places both the move ledger and the
-            // poller's head at the current journal head in one read; only
-            // fall back to a direct tail when the poller could not read live.
+            // poller's head at the current journal head in one read; since we
+            // literally just read to that head, skip the redundant immediate
+            // tailEvents(cursor) spawn and park directly on waitBeyond().
             await poller.tick();
             if (poller.status === "live" && !poller.failing) {
               cursor = poller.head();
+              skipInitialRead = true;
             } else {
               const headPage = await deps.transport.tailEvents(poller.head());
               if (headPage.kind === "records") {
@@ -742,35 +370,48 @@ export function createEventRoutes(deps: EventRouteDeps): EventRoutes {
                   history.observe(row);
                 }
                 cursor = headPage.cursor;
+                skipInitialRead = true;
               } else {
                 cursor = poller.head();
               }
             }
           } else {
-            const access = callerContextOf(caller, []).access;
+            const access = callerContextOf(caller, EMPTY_CARDS).access;
             const resolved = await resolveAnchor(input.after, access);
-            await catchUp(resolved);
+            const ticked = await catchUp(resolved);
             cursor = resolved;
+            preferPollerBuffer = ticked;
           }
         } catch (error) {
           if (error instanceof HttpError) throw error;
           if (Date.now() >= deadline) throw error;
-          await sleep(Math.min(cadenceMs, deadline - Date.now()));
+          await sleepAbortable(
+            Math.min(cadenceMs, deadline - Date.now()),
+            signal,
+          );
           continue;
         }
         anchor = cursor;
       }
       let page: Awaited<ReturnType<typeof readPage>>;
-      try {
-        page = await readPage(cursor, input, caller, preferPollerBuffer);
-        preferPollerBuffer = false;
-      } catch (error) {
-        if (error instanceof HttpError) throw error;
-        // A failed read retries on cadence until the wait runs out: bd
-        // pays engine startup per call, and one refusal is not fatal.
-        if (Date.now() >= deadline) throw error;
-        await sleep(Math.min(cadenceMs, deadline - Date.now()));
-        continue;
+      if (skipInitialRead) {
+        skipInitialRead = false;
+        page = { kind: "page", events: [], cursor, held: false };
+      } else {
+        try {
+          page = await readPage(cursor, getMatcher, preferPollerBuffer);
+          preferPollerBuffer = false;
+        } catch (error) {
+          if (error instanceof HttpError) throw error;
+          // A failed read retries on cadence until the wait runs out: bd
+          // pays engine startup per call, and one refusal is not fatal.
+          if (Date.now() >= deadline) throw error;
+          await sleepAbortable(
+            Math.min(cadenceMs, deadline - Date.now()),
+            signal,
+          );
+          continue;
+        }
       }
       if (page.kind === "truncated") {
         throw truncatedAnswer(cursor, page.floor, page.head);
