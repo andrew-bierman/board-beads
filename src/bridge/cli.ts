@@ -126,17 +126,17 @@ async function sync(argv: string[]): Promise<void> {
     const eq = spec.indexOf("=");
     const from = (eq === -1 ? spec : spec.slice(0, eq)).trim();
     const to = (eq === -1 ? spec : spec.slice(eq + 1)).trim();
-    if (!from || !to) fail(`invalid --channel "${spec}"`);
+    if (!from || !to) fail(`bad --channel "${spec}"`);
     if (from in channels) {
-      fail(`channel "${from}" is named more than once`);
+      fail(`--channel names "${from}" more than once`);
     }
     if (Object.values(channels).includes(to)) {
-      fail(`remote channel "${to}" is mapped from more than one channel`);
+      fail(`--channel maps more than one channel to "${to}"`);
     }
     channels[from] = to;
   }
   if (Object.keys(channels).length === 0) {
-    fail("name a channel to sync with --channel <path>");
+    fail("name a channel with --channel");
   }
 
   const remoteUrlRaw =
