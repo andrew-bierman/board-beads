@@ -139,12 +139,14 @@ async function scopeEntries(
   return entries;
 }
 
-/** Whether a channel is in a read's `channel` filter: exact, or under a `team/` pattern. */
-function inChannel(channel: string, filter: string | undefined): boolean {
-  if (filter === undefined) return true;
-  if (!filter.endsWith("/")) return channel === filter;
+/** Precompiled channel predicate: exact channel, or subtree under `team/`. */
+function compileChannelFilter(
+  filter: string | undefined,
+): (channel: string) => boolean {
+  if (filter === undefined) return () => true;
+  if (!filter.endsWith("/")) return (channel) => channel === filter;
   const path = filter.slice(0, -1);
-  return channel === path || channel.startsWith(`${path}/`);
+  return (channel) => channel === path || channel.startsWith(filter);
 }
 
 function hasLabel(
@@ -172,9 +174,11 @@ export async function searchThreads(
       ? { threads: [], cursor: query.after }
       : { threads: [], cursor: EMPTY_CURSOR, older: null };
 
+  const channelMatches = compileChannelFilter(query.channel);
+
   let entries: MessageEntry[];
   if (target !== null) {
-    if (!inChannel(target.meta.channel, query.channel)) return empty();
+    if (!channelMatches(target.meta.channel)) return empty();
     entries = await scopeEntries(store, {
       kind: "thread",
       root: target.meta.thread,
@@ -198,7 +202,7 @@ export async function searchThreads(
   let head: MessageEntry | undefined;
   for (const entry of entries) {
     if (
-      !inChannel(entry.meta.channel, query.channel) ||
+      !channelMatches(entry.meta.channel) ||
       !searcher.access.readable(entry.meta.channel)
     ) {
       continue;
@@ -295,16 +299,17 @@ export async function searchThreads(
       }
     }
     if (wanted.length > 0) {
-      const rootEntry =
-        entry.meta.thread === entry.row.issue.id
-          ? undefined
-          : byId.get(entry.meta.thread);
-      const rootView = rootEntry !== undefined ? getView(rootEntry) : null;
+      let rootView: MessageView | null | undefined;
       for (const label of wanted) {
-        if (
-          !hasLabel(view.labels, label) &&
-          !hasLabel(rootView?.labels, label)
-        ) {
+        if (hasLabel(view.labels, label)) continue;
+        if (rootView === undefined) {
+          const rootEntry =
+            entry.meta.thread === entry.row.issue.id
+              ? undefined
+              : byId.get(entry.meta.thread);
+          rootView = rootEntry !== undefined ? getView(rootEntry) : null;
+        }
+        if (!hasLabel(rootView?.labels, label)) {
           return false;
         }
       }
@@ -312,15 +317,27 @@ export async function searchThreads(
     return true;
   };
 
-  // Group by thread; once any message in a thread matches, skip filter checks
-  // on the remaining messages in that thread.
-  const members = new Map<string, MessageEntry[]>();
+  // Single-pass thread aggregation & match detection: tracks reply counts and
+  // newest live reply without allocating per-thread entry arrays.
+  interface ThreadStats {
+    replies: number;
+    last: MessageEntry | null;
+  }
+  const threadStats = new Map<string, ThreadStats>();
   const matched = new Set<string>();
   for (const entry of readable) {
     const thread = entry.meta.thread;
-    const list = members.get(thread);
-    if (list === undefined) members.set(thread, [entry]);
-    else list.push(entry);
+    if (entry.row.issue.id !== thread && !entry.meta.deleted) {
+      const stats = threadStats.get(thread);
+      if (stats === undefined) {
+        threadStats.set(thread, { replies: 1, last: entry });
+      } else {
+        stats.replies += 1;
+        if (stats.last === null || entry.row.seq >= stats.last.row.seq) {
+          stats.last = entry;
+        }
+      }
+    }
     if (!matched.has(thread) && matches(entry)) {
       matched.add(thread);
     }
@@ -336,18 +353,9 @@ export async function searchThreads(
   for (const thread of matched) {
     const root = byId.get(thread);
     if (root === undefined) continue;
-    const threadMembers = members.get(thread);
-    let replies = 0;
-    let last: MessageEntry | null = null;
-    if (threadMembers !== undefined) {
-      for (const entry of threadMembers) {
-        if (entry === root || entry.meta.deleted) continue;
-        replies += 1;
-        if (last === null || entry.row.seq >= last.row.seq) {
-          last = entry;
-        }
-      }
-    }
+    const stats = threadStats.get(thread);
+    const replies = stats?.replies ?? 0;
+    const last = stats?.last ?? null;
     summaries.push({
       at: { seq: (last ?? root).row.seq, id: root.row.issue.id },
       root,
@@ -389,13 +397,15 @@ export async function searchThreads(
       if (seq === null) throw invalidCursor(raw);
       since = { seq, id: "\uffff" };
     }
-    windowed = [];
-    for (const one of summaries) {
-      if (compareActivity(one.at, since) > 0) {
-        windowed.push(one);
-        if (windowed.length >= limit) break;
-      }
+    // Binary search for the first summary strictly after `since`.
+    let lo = 0;
+    let hi = summaries.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (compareActivity(summaries[mid]!.at, since) <= 0) lo = mid + 1;
+      else hi = mid;
     }
+    windowed = summaries.slice(lo, lo + limit);
   } else if (query.before !== undefined) {
     const raw = query.before;
     let boundary = decodeSearchOlder(raw);
@@ -407,15 +417,15 @@ export async function searchThreads(
       boundary = { seq, id: "" };
     }
     const edge = boundary;
-    // Summaries are sorted ascending; find the cutoff and slice the last `limit`.
-    let endIdx = summaries.length;
-    while (
-      endIdx > 0 &&
-      compareActivity(summaries[endIdx - 1]!.at, edge) >= 0
-    ) {
-      endIdx -= 1;
+    // Summaries are sorted ascending; binary search the first index >= `edge`.
+    let lo = 0;
+    let hi = summaries.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (compareActivity(summaries[mid]!.at, edge) < 0) lo = mid + 1;
+      else hi = mid;
     }
-    windowed = summaries.slice(Math.max(0, endIdx - limit), endIdx);
+    windowed = summaries.slice(Math.max(0, lo - limit), lo);
   } else {
     windowed = summaries.slice(-limit);
   }
