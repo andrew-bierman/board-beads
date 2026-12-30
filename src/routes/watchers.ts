@@ -63,15 +63,12 @@ import {
 import type { JsonValue } from "../model/types.ts";
 import type { BdJournalRecord } from "../bd/transport.ts";
 import { createLabels } from "../model/labels.ts";
-import {
-  actorParts,
-  leads,
-  mentionTerm,
-  mentionsIn,
-  nameOrUnder,
-  underPrefix,
-} from "../model/profiles.ts";
 import { guardBdRoutes } from "./unavailable.ts";
+import {
+  compileTail,
+  tailMatches,
+  type CompiledTail,
+} from "./watchers/tails.ts";
 
 /** How many watchers one registration may hold (the protocol's own bound). */
 export const REGISTERED_WATCHERS_MAX: number = 32;
@@ -119,219 +116,6 @@ export interface WatcherRoutes {
   ready: () => Promise<void>;
   /** Detach from the poller; call when the backend closes. */
   stop: () => void;
-}
-
-// ---------------------------------------------------------------------------
-// Tails: the expression a watcher watches, compiled once at register time.
-// ---------------------------------------------------------------------------
-
-/** A compiled tail: the filters it names, and whether receipts are wanted. */
-interface CompiledTail {
-  channel?: string;
-  re?: string;
-  by?: string;
-  mentions?: string;
-  from?: string;
-  text?: string;
-  /** Each `--label` flag: a name with the values it may carry, or null for any value. */
-  labels: [string, string[] | null][];
-}
-
-/**
- * Split a tail expression the way a shell would: whitespace separates,
- * quotes group, backslashes escape.
- */
-function words(expression: string): string[] {
-  const out: string[] = [];
-  let word: string | null = null;
-  let quote: '"' | "'" | null = null;
-  for (let i = 0; i < expression.length; i++) {
-    const char = expression[i] ?? "";
-    if (quote !== null) {
-      if (char === quote) quote = null;
-      else if (char === "\\" && quote === '"' && i + 1 < expression.length) {
-        i += 1;
-        word = (word ?? "") + (expression[i] ?? "");
-      } else word = (word ?? "") + char;
-    } else if (/\s/.test(char)) {
-      if (word !== null) out.push(word);
-      word = null;
-    } else if (char === '"' || char === "'") {
-      quote = char;
-      word ??= "";
-    } else if (char === "\\" && i + 1 < expression.length) {
-      i += 1;
-      word = (word ?? "") + (expression[i] ?? "");
-    } else word = (word ?? "") + char;
-  }
-  if (quote !== null) throw new Error(`unterminated ${quote}`);
-  if (word !== null) out.push(word);
-  return out;
-}
-
-const TAIL_FLAG_NAMES = new Set([
-  "re",
-  "by",
-  "mentions",
-  "label",
-  "source",
-  "text",
-  "all",
-]);
-
-/** Parse one tail expression into its compiled filters. */
-function compileTail(expression: string): CompiledTail {
-  const tokens = words(expression);
-  const compiled: CompiledTail = { labels: [] };
-  let positional: string | null = null;
-  for (let i = 0; i < tokens.length; i++) {
-    const token = tokens[i] ?? "";
-    if (token === "--") break;
-    if (!token.startsWith("--")) {
-      if (positional !== null)
-        throw new Error(`expected one channel, got a second: ${token}`);
-      positional = token;
-      continue;
-    }
-    const eq = token.indexOf("=");
-    const name = token.slice(2, eq === -1 ? undefined : eq);
-    if (!TAIL_FLAG_NAMES.has(name)) throw new Error(`--${name} isn't a filter`);
-    const take = (): string => {
-      if (eq !== -1) return token.slice(eq + 1);
-      const next = tokens[i + 1];
-      if (next === undefined || (next.length > 1 && next.startsWith("-"))) {
-        throw new Error(`--${name} needs a value`);
-      }
-      i += 1;
-      return next;
-    };
-    if (name === "all") continue; // receipts: this feed carries none of its own
-    const value = take();
-    if (name === "label") {
-      const at = value.indexOf("=");
-      if (at === -1) compiled.labels.push([value, null]);
-      else
-        compiled.labels.push([
-          value.slice(0, at),
-          value.slice(at + 1).split("|"),
-        ]);
-    } else if (name === "source") {
-      compiled.from = value.replace(/^@/, "");
-    } else if (name === "re") {
-      compiled.re = value.replace(/^#/, "");
-    } else if (name === "by") {
-      compiled.by = value.replace(/^@/, "");
-    } else if (name === "mentions") {
-      const raw = value.replace(/^@/, "");
-      if (raw === "me")
-        throw new Error(`a watcher has no "me": use --mentions @handle`);
-      compiled.mentions = raw;
-    } else if (name === "text") {
-      compiled.text = value;
-    }
-  }
-  if (positional !== null) compiled.channel = positional;
-  return compiled;
-}
-
-/**
- * Whether a classified event matches a compiled tail. A label is the
- * message's or its thread's root's: `rootLabels` are the latter, for a reply.
- */
-function tailMatches(
-  tail: CompiledTail,
-  event: BoardEventView,
-  rootLabels: Readonly<Record<string, string>>,
-): boolean {
-  const message = event.message;
-  if (tail.channel !== undefined) {
-    if (message === undefined) return false;
-    const channel = tail.channel;
-    const matched = channel.endsWith("/")
-      ? message.channel === channel.slice(0, -1) ||
-        message.channel.startsWith(channel)
-      : message.channel === channel;
-    if (!matched) return false;
-  }
-  const thread =
-    event.type === "message.posted" ||
-    event.type === "message.edited" ||
-    event.type === "message.deleted" ||
-    event.type === "reaction.added" ||
-    event.type === "reaction.removed" ||
-    event.type === "labels.changed"
-      ? event.payload.thread
-      : undefined;
-  if (tail.re !== undefined && thread !== tail.re) return false;
-  const by = (event.payload as { by?: MessageViewBy }).by ?? null;
-  if (tail.by !== undefined) {
-    const { name, under } = nameOrUnder(tail.by);
-    const handle = message?.author?.handle;
-    const canonical =
-      by !== null
-        ? by.profile !== null && by.principal !== ""
-          ? `${by.principal}+${by.profile}`
-          : by.principal !== ""
-            ? by.principal
-            : by.actor
-        : null;
-    const prefix = under && name.includes(":") ? underPrefix(name) : null;
-    const matched =
-      (by !== null &&
-        (by.actor === name ||
-          canonical === name ||
-          (under &&
-            ((actorParts(name).profile === null && by.principal === name) ||
-              (prefix !== null &&
-                canonical !== null &&
-                leads(prefix, canonical)))))) ||
-      (handle !== undefined &&
-        (handle.toLowerCase() === name.toLowerCase() ||
-          (under &&
-            handle.toLowerCase().startsWith(`${name.toLowerCase()}/`))));
-    if (!matched) return false;
-  }
-  if (tail.mentions !== undefined) {
-    if (message === undefined) return false;
-    const { name, under } = nameOrUnder(tail.mentions);
-    const term = mentionTerm(name);
-    const prefix = !under
-      ? null
-      : term.includes(":")
-        ? underPrefix(term)
-        : `${term}/`;
-    if (
-      !mentionsIn(message.text, {
-        terms: [term],
-        prefixes: prefix !== null ? [prefix] : [],
-      })
-    ) {
-      return false;
-    }
-  }
-  if (tail.from !== undefined) {
-    if (message === undefined) return false;
-    if (
-      tail.from === "board" ? message.from !== null : message.from !== tail.from
-    ) {
-      return false;
-    }
-  }
-  if (tail.text !== undefined) {
-    if (message === undefined) return false;
-    if (!message.text.toLowerCase().includes(tail.text.toLowerCase()))
-      return false;
-  }
-  if (tail.labels.length > 0) {
-    if (message === undefined) return false;
-    for (const [name, wanted] of tail.labels) {
-      const has = (labels: Readonly<Record<string, string>>): boolean =>
-        Object.hasOwn(labels, name) &&
-        (wanted === null || wanted.includes(labels[name] ?? ""));
-      if (!has(message.labels) && !has(rootLabels)) return false;
-    }
-  }
-  return true;
 }
 
 type MessageViewBy = NonNullable<BoardEventView["message"]>["by"];
@@ -542,6 +326,7 @@ export function createWatcherRoutes(deps: WatcherRouteDeps): WatcherRoutes {
    * exactly when the box is busiest.
    */
   let registrationCache: { data: RegistrationData }[] | null = null;
+  let registrationOwners: Set<string> | null = null;
   /** Registrations written so far: a list read across one may lack it. */
   let registrationWrites = 0;
   const registrations = async (): Promise<{ data: RegistrationData }[]> => {
@@ -549,12 +334,23 @@ export function createWatcherRoutes(deps: WatcherRouteDeps): WatcherRoutes {
       if (registrationCache !== null) return registrationCache;
       const writes = registrationWrites;
       const out: { data: RegistrationData }[] = [];
+      const owners = new Set<string>();
       for (const record of await state.list("registration")) {
         const data = asRegistration(record.data);
-        if (data !== null) out.push({ data });
+        if (data !== null) {
+          out.push({ data });
+          owners.add(data.owner);
+        }
       }
-      if (writes === registrationWrites) registrationCache = out;
+      if (writes === registrationWrites) {
+        registrationCache = out;
+        registrationOwners = owners;
+      }
     }
+  };
+  const hasOwnerRegistration = async (owner: string): Promise<boolean> => {
+    if (registrationOwners !== null) return registrationOwners.has(owner);
+    return (await registrations()).some((one) => one.data.owner === owner);
   };
   /** Put a registration that was just written in the list, in its owner's place. */
   const noteRegistration = (data: RegistrationData): void => {
@@ -567,6 +363,7 @@ export function createWatcherRoutes(deps: WatcherRouteDeps): WatcherRoutes {
       at < 0
         ? [...registrationCache, { data }]
         : registrationCache.with(at, { data });
+    registrationOwners?.add(data.owner);
   };
 
   /** Matches already created, per (owner|watcher|event cursor): one per event per watcher. */
@@ -657,6 +454,7 @@ export function createWatcherRoutes(deps: WatcherRouteDeps): WatcherRoutes {
   let started: Promise<void> | null = null;
   let stopped = false;
   let timer: NodeJS.Timeout | undefined;
+  let stopOnWrite: (() => void) | null = null;
   /** The matcher cycle in flight, if any: at most one runs at a time. */
   let pending: Promise<void> | null = null;
   /** Waiters a fresh match releases, for the long-poll. */
@@ -788,6 +586,27 @@ export function createWatcherRoutes(deps: WatcherRouteDeps): WatcherRoutes {
         // serves registrations no one may touch again.
         await runCycle().catch(() => undefined);
         if (stopped) return;
+        // Wake long-polling `matches` callers immediately on journaled writes
+        // without adding extra tail spawns when no watcher/waiter is active.
+        stopOnWrite = store.transport.onWrite(() => {
+          if (
+            stopped ||
+            pending !== null ||
+            checkpoint === null ||
+            (wakers.size === 0 && (registrationCache?.length ?? 0) === 0)
+          ) {
+            return;
+          }
+          queueMicrotask(() => {
+            if (
+              !stopped &&
+              pending === null &&
+              (wakers.size > 0 || (registrationCache?.length ?? 0) > 0)
+            ) {
+              void runCycle().catch(() => undefined);
+            }
+          });
+        });
         timer = setInterval(() => {
           void runCycle().catch(() => undefined);
         }, cadenceMs);
@@ -801,6 +620,11 @@ export function createWatcherRoutes(deps: WatcherRouteDeps): WatcherRoutes {
   const matchAll = async (event: BoardEventView): Promise<void> => {
     let owed = false;
     try {
+      const liveRegistrations = await registrations();
+      if (liveRegistrations.length === 0) {
+        wake();
+        return;
+      }
       await loadIssuedKeys();
       const seq = Number(event.cursor);
       const message = event.message;
@@ -809,7 +633,7 @@ export function createWatcherRoutes(deps: WatcherRouteDeps): WatcherRoutes {
         dedupe: string;
         entry: { key: string; data: Record<string, JsonValue> };
       }[] = [];
-      for (const { data } of await registrations()) {
+      for (const { data } of liveRegistrations) {
         if (!Number.isSafeInteger(seq) || seq <= Number(data.since)) continue;
         const matched: string[] = [];
         for (const [id, tail] of Object.entries(data.compiled)) {
@@ -1040,10 +864,7 @@ export function createWatcherRoutes(deps: WatcherRouteDeps): WatcherRoutes {
           "this token is narrowed with x-board-can: registering and running watchers is its project's job",
         );
       }
-      const registered = (await registrations()).some(
-        (one) => one.data.owner === who.principalId,
-      );
-      if (!registered) {
+      if (!(await hasOwnerRegistration(who.principalId))) {
         throw new HttpError(
           404,
           "no_registration",
@@ -1083,7 +904,7 @@ export function createWatcherRoutes(deps: WatcherRouteDeps): WatcherRoutes {
             const { data } = record;
             const view = matchView(data);
             if (view === null) continue;
-            const lane = JSON.stringify([view.watcher, view.thread]);
+            const lane = `${view.watcher}\0${view.thread}`;
             if (lanes.has(lane)) continue;
             const held = view.lease !== "";
             const until = typeof data.until === "number" ? data.until : 0;
@@ -1138,12 +959,14 @@ export function createWatcherRoutes(deps: WatcherRouteDeps): WatcherRoutes {
         // A fresh match releases early; the cadence sleep is the fallback.
         await new Promise<void>((resolve) => {
           const release = () => {
-            clearTimeout(timer);
+            clearTimeout(waitTimer);
+            signal?.removeEventListener("abort", release);
             wakers.delete(release);
             resolve();
           };
           // A caller waits on this, bounded: it holds the process open.
-          const timer = setTimeout(release, Math.min(cadenceMs, remaining));
+          const waitTimer = setTimeout(release, Math.min(cadenceMs, remaining));
+          signal?.addEventListener("abort", release, { once: true });
           wakers.add(release);
         });
       }
@@ -1210,6 +1033,8 @@ export function createWatcherRoutes(deps: WatcherRouteDeps): WatcherRoutes {
     ready: ensureStarted,
     stop: () => {
       stopped = true;
+      stopOnWrite?.();
+      stopOnWrite = null;
       if (timer !== undefined) {
         clearInterval(timer);
         timer = undefined;
