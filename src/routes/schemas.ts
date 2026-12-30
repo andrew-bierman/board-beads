@@ -118,12 +118,28 @@ function badRequest(message: string, code = "invalid_request"): HttpError {
 export function createSchemaRoutes(deps: SchemaRouteDeps): SchemaRoutes {
   const store = deps.store;
   const registry: SchemaRegistry = createSchemaRegistry(store);
+  /**
+   * Immutable cache of registered custom schema versions (`name@version`).
+   * Protocol invariant: a registered version never changes or disappears, so
+   * caching positive reads eliminates a `bd list` spawn on every message post
+   * or edit carrying a custom schema block. Misses and corrupt reads are never
+   * cached.
+   */
+  const immutableById = new Map<string, SchemaView>();
+
+  const remember = (row: SchemaVersionRow): SchemaView => {
+    const view = viewOf(row);
+    immutableById.set(view.id, view);
+    return view;
+  };
 
   const routes: SchemaRouteTable = {
     /** Every schema: the built-ins first, then the board's own, by name and version. */
     async schemas(_caller: Caller): Promise<Protocol["schemas"]["output"]> {
       await store.ensureReady();
-      return { schemas: [...builtIns, ...(await registry.list()).map(viewOf)] };
+      return {
+        schemas: [...builtIns, ...(await registry.list()).map(remember)],
+      };
     },
 
     /** One schema version, by its `name@version` id. */
@@ -141,6 +157,8 @@ export function createSchemaRoutes(deps: SchemaRouteDeps): SchemaRoutes {
       }
       const builtIn = builtInById.get(input.id);
       if (builtIn !== undefined) return { schema: builtIn };
+      const cached = immutableById.get(input.id);
+      if (cached !== undefined) return { schema: cached };
       const row = await registry.get(parsed.name, parsed.version);
       if (row === null) {
         throw new HttpError(
@@ -149,7 +167,7 @@ export function createSchemaRoutes(deps: SchemaRouteDeps): SchemaRoutes {
           `schema not found: ${input.id}`,
         );
       }
-      return { schema: viewOf(row) };
+      return { schema: remember(row) };
     },
 
     /**
@@ -206,7 +224,7 @@ export function createSchemaRoutes(deps: SchemaRouteDeps): SchemaRoutes {
         by: who.card.actor,
         max: SCHEMAS_MAX,
       });
-      return { schema: viewOf(row), created };
+      return { schema: remember(row), created };
     },
   };
 

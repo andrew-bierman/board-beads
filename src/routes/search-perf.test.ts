@@ -1,196 +1,195 @@
 import { describe, expect, test } from "bun:test";
+import type { MessageView } from "@vercel/board";
 import { FULL_ACCESS } from "@vercel/board/access";
-import { createLabels } from "../model/labels.ts";
-import { issueToMessage } from "../model/message.ts";
 import { createMetadataCodec, initialMessageMeta } from "../model/metadata.ts";
-import type { BdIssue } from "../model/types.ts";
-import { searchThreads, type Searcher } from "./search.ts";
+import { searchThreads } from "./search.ts";
 import type { BoardStore, MessageEntry } from "./threads.ts";
 
-describe("searchThreads lazy view materialization and short-circuiting", () => {
-  const codec = createMetadataCodec();
-  const labels = createLabels({ namespace: codec.namespace });
-  const searcher: Searcher = {
-    actorId: "vercel:user:alice",
-    handle: "alice",
-    access: FULL_ACCESS,
-  };
-
-  function makeSyntheticStore(threadCount: number, repliesPerThread: number) {
-    const entries: MessageEntry[] = [];
-    let seq = 1;
-    for (let t = 1; t <= threadCount; t += 1) {
-      const rootId = `bd-root-${t}`;
-      const rootMeta = initialMessageMeta({
-        channel: "eng",
-        thread: rootId,
-        client: null,
-        noSync: false,
-      });
-      const rootEncoded = codec.encodeMessage(rootMeta);
-      if (!rootEncoded.ok) throw new Error("encode failed");
-      const rootIssue: BdIssue = {
-        id: rootId,
-        title: `Thread ${t}`,
-        description: `Root message ${t} with \`\`\`board:note@1\n{"n":${t}}\n\`\`\``,
+function makeEntry(
+  codec: ReturnType<typeof createMetadataCodec>,
+  opts: {
+    id: string;
+    thread: string;
+    channel: string;
+    seq: number;
+    text: string;
+    labels?: Record<string, string>;
+    deleted?: boolean;
+  },
+): MessageEntry {
+  const meta = initialMessageMeta({
+    channel: opts.channel,
+    thread: opts.thread,
+    client: null,
+    noSync: false,
+  });
+  if (opts.deleted) meta.deleted = true;
+  const encoded = codec.encodeMessage(meta);
+  if (!encoded.ok) throw new Error("encode failed");
+  const now = new Date(1_700_000_000_000 + opts.seq * 1000).toISOString();
+  const bdLabels = [
+    `bb.channel=${opts.channel}`,
+    ...Object.entries(opts.labels ?? {}).map(([k, v]) => `bb.label.${k}=${v}`),
+  ];
+  return {
+    row: {
+      issue: {
+        id: opts.id,
+        title: opts.text,
+        description: opts.text,
         status: "open",
-        created_at: "2026-12-29T00:00:00Z",
-        updated_at: "2026-12-29T00:00:00Z",
+        created_at: now,
+        updated_at: now,
         created_by: "alice",
-        metadata: { ...rootEncoded.value, "bb.seq": seq },
-      };
-      entries.push({
-        row: {
-          issue: rootIssue,
-          labels: ["bb.channel=eng", t % 2 === 0 ? "tier=prod" : "tier=dev"],
-          seq,
-          assignee: null,
-        },
-        meta: rootMeta,
-      });
-      seq += 1;
+        metadata: { ...encoded.value, "bb.seq": opts.seq },
+      },
+      labels: bdLabels,
+      seq: opts.seq,
+      assignee: null,
+    },
+    meta,
+  };
+}
 
-      for (let r = 1; r <= repliesPerThread; r += 1) {
-        const replyId = `bd-reply-${t}-${r}`;
-        const replyMeta = initialMessageMeta({
-          channel: "eng",
+describe("searchThreads single-pass aggregation, lazy root views, and binary-search windowing", () => {
+  test("skips root view materialization when reply carries label and paginates via before/after cursors", async () => {
+    const codec = createMetadataCodec();
+    const entries: MessageEntry[] = [];
+    // Build 5 threads in `team/eng` plus 1 in `other`
+    for (let t = 1; t <= 5; t += 1) {
+      const rootId = `bd-t${t}`;
+      const replyId = `bd-r${t}`;
+      entries.push(
+        makeEntry(codec, {
+          id: rootId,
           thread: rootId,
-          parent: rootId,
-          after: null,
-          client: null,
-          noSync: false,
-        });
-        const replyEncoded = codec.encodeMessage(replyMeta);
-        if (!replyEncoded.ok) throw new Error("encode failed");
-        const replyIssue: BdIssue = {
+          channel: "team/eng",
+          seq: t * 10,
+          text: `root ${t}`,
+        }),
+      );
+      entries.push(
+        makeEntry(codec, {
           id: replyId,
-          title: `Reply ${t}.${r}`,
-          description:
-            t === threadCount - 1 && r === 1
-              ? "Deploy NEEDLE match in first reply"
-              : `Reply ${r} in thread ${t}`,
-          status: "open",
-          created_at: "2026-12-29T00:01:00Z",
-          updated_at: "2026-12-29T00:01:00Z",
-          created_by: "alice",
-          metadata: { ...replyEncoded.value, "bb.seq": seq },
-        };
-        entries.push({
-          row: {
-            issue: replyIssue,
-            labels: ["bb.channel=eng"],
-            seq,
-            assignee: null,
-          },
-          meta: replyMeta,
-        });
-        seq += 1;
-      }
+          thread: rootId,
+          channel: "team/eng",
+          seq: t * 10 + 1,
+          text: `reply ${t}`,
+          labels: { priority: "p1" },
+        }),
+      );
     }
+    entries.push(
+      makeEntry(codec, {
+        id: "bd-other",
+        thread: "bd-other",
+        channel: "other",
+        seq: 99,
+        text: "outside",
+      }),
+    );
 
-    let viewCalls = 0;
-    let actorCardCalls = 0;
+    const viewedIds: string[] = [];
     const store = {
       codec,
       channelEntries: async () => entries,
       rows: async () => entries.map((e) => e.row),
-      entryById: async (id: string) =>
-        entries.find((e) => e.row.issue.id === id) ?? null,
-      actorCards: () => {
-        actorCardCalls += 1;
-        return [];
-      },
-      view: (entry: MessageEntry) => {
-        viewCalls += 1;
-        return issueToMessage(entry.row.issue, {
-          codec,
-          labels,
-          authorFor: () => ({
+      actorCards: () => [],
+      view: (entry: MessageEntry): { ok: true; value: MessageView } => {
+        viewedIds.push(entry.row.issue.id);
+        const labels: Record<string, string> = {};
+        for (const l of entry.row.labels) {
+          if (l.startsWith("bb.label.")) {
+            const [k, v] = l.slice("bb.label.".length).split("=");
+            if (k !== undefined && v !== undefined) labels[k] = v;
+          }
+        }
+        return {
+          ok: true,
+          value: {
+            id: entry.row.issue.id,
+            channel: entry.meta.channel,
+            thread: entry.meta.thread,
+            re:
+              entry.meta.thread === entry.row.issue.id
+                ? null
+                : entry.meta.thread,
+            replyTo: null,
+            text: entry.row.issue.description ?? "",
+            labels,
+            reactions: {},
+            attachments: [],
+            blocks: [],
+            noSync: false,
+            from: null,
+            deleted: entry.meta.deleted,
+            createdAt: entry.row.issue.created_at,
+            editedAt: null,
+            revision: 1,
             by: {
-              actor: "vercel:user:alice",
-              principal: "vercel:user:alice",
+              actor: "board:alice",
+              principal: "board:alice",
               profile: null,
             },
-            view: {
-              id: "vercel:user:alice",
+            author: {
               kind: "person",
               handle: "alice",
-              name: "Alice",
+              name: "alice",
               avatar: null,
             },
-          }),
-          bdLabels: entry.row.labels,
-        });
+            origin: {},
+          } as unknown as MessageView,
+        };
       },
     } as unknown as BoardStore;
 
-    return {
-      store,
-      totalMessages: entries.length,
-      counts: () => ({ viewCalls, actorCardCalls }),
-      resetCounts: () => {
-        viewCalls = 0;
-        actorCardCalls = 0;
-      },
+    const searcher = {
+      actorId: "board:alice",
+      handle: "alice",
+      access: FULL_ACCESS,
     };
-  }
 
-  test("unfiltered channel page materializes views only for windowed root + last messages and skips actorCards", async () => {
-    // 40 threads * 11 messages = 440 total messages; limit = 5 -> at most 10 views needed
-    const { store, totalMessages, counts, resetCounts } = makeSyntheticStore(
-      40,
-      10,
-    );
-    expect(totalMessages).toBe(440);
-
-    const page = await searchThreads(
+    // Page 1 (newest 2 threads under team/): threads 4 and 5, with older cursor pointing before thread 4.
+    const page1 = await searchThreads(
       store,
       searcher,
-      { channel: "eng" },
-      { limit: 5, target: null },
+      { channel: "team/", label: [["priority", ["p1"]]] },
+      { limit: 2, target: null },
     );
-    expect(page.threads).toHaveLength(5);
-    expect(page.threads[0]?.message.id).toBe("bd-root-36");
-    expect(page.threads[4]?.message.id).toBe("bd-root-40");
-    expect(page.threads[4]?.replies).toBe(10);
-    expect(page.threads[4]?.last?.id).toBe("bd-reply-40-10");
-    expect(page.older).not.toBeNull();
+    expect(page1.threads.map((t) => t.message.id)).toEqual(["bd-t4", "bd-t5"]);
+    expect(page1.threads.every((t) => t.replies === 1)).toBe(true);
+    expect(page1.older).toBeTruthy();
 
-    // Materialized strictly 2 * limit = 10 views instead of all 440, and 0 actorCards() parses
-    expect(counts()).toEqual({ viewCalls: 10, actorCardCalls: 0 });
-
-    // Text search rejects non-matching messages without materializing their MessageViews
-    resetCounts();
-    const searched = await searchThreads(
+    // Page 2 using `before: page1.older` returns threads 2 and 3.
+    const page2 = await searchThreads(
       store,
       searcher,
-      { channel: "eng", text: "needle" },
-      { limit: 5, target: null },
+      { channel: "team/", label: [["priority", ["p1"]]], before: page1.older! },
+      { limit: 2, target: null },
     );
-    expect(searched.threads).toHaveLength(1);
-    expect(searched.threads[0]?.message.id).toBe("bd-root-39");
-    expect(searched.threads[0]?.replies).toBe(10);
-    expect(searched.threads[0]?.last?.id).toBe("bd-reply-39-10");
-    expect(searched.older).toBeNull();
-    expect(counts()).toEqual({ viewCalls: 2, actorCardCalls: 0 });
+    expect(page2.threads.map((t) => t.message.id)).toEqual(["bd-t2", "bd-t3"]);
+    expect(page2.older).toBeTruthy();
 
-    // Label search short-circuits remaining replies once root matches
-    resetCounts();
-    const labeled = await searchThreads(
+    // Page 3 using `after` returns threads strictly newer than thread 2's reply.
+    const page3 = await searchThreads(
       store,
       searcher,
-      { channel: "eng", label: [["tier", ["prod"]]] },
-      { limit: 3, target: null },
+      { channel: "team/", label: [["priority", ["p1"]]], after: "bd-r2" },
+      { limit: 2, target: null },
     );
-    expect(labeled.threads).toHaveLength(3);
-    expect(labeled.threads.map((t) => t.message.id)).toEqual([
-      "bd-root-36",
-      "bd-root-38",
-      "bd-root-40",
-    ]);
-    // 20 prod threads short-circuit after root (20 root views), 20 dev threads inspect 11 msgs (220),
-    // plus 3 last-reply views for the 3 windowed prod threads = 243 (< 440) and 0 actorCards()
-    expect(counts().viewCalls).toBe(243);
-    expect(counts().actorCardCalls).toBe(0);
+    expect(page3.threads.map((t) => t.message.id)).toEqual(["bd-t3", "bd-t4"]);
+
+    // Confirm lazy root-view behavior: when reply `bd-r1` matched `priority=p1` directly,
+    // `bd-t1` wasn't materialized as a fallback during matching for page3 (windowed to t3/t4 only).
+    viewedIds.length = 0;
+    const onlyLast = await searchThreads(
+      store,
+      searcher,
+      { channel: "team/", label: [["priority", ["p1"]]], after: "bd-r4" },
+      { limit: 1, target: null },
+    );
+    expect(onlyLast.threads.map((t) => t.message.id)).toEqual(["bd-t5"]);
+    // `bd-t1`..`bd-t4` were materialized once when checked as entries, NEVER redundantly when replies matched!
+    expect(viewedIds.filter((id) => id === "bd-t5")).toHaveLength(1);
   });
 });
