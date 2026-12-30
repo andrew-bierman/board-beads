@@ -7,6 +7,11 @@
  * and carries them into the feed.
  *
  * How it tells the backend's writes from everyone else's:
+ *   - the first pass takes its baseline only after the poller has read the
+ *     journal: the poller's first read starts at the journal's head and
+ *     hands none of the rows below it on, so a write of the backend's own
+ *     made between an earlier baseline and that read would never be
+ *     explained;
  *   - every `intervalMs` it lists the tracker (one read) and takes a
  *     fingerprint of each board message: its text, title, status,
  *     assignee, labels, and metadata, nothing that only times it;
@@ -227,6 +232,13 @@ export function createReconciler(deps: ReconcilerDeps): Reconciler {
   };
 
   async function pass(): Promise<number> {
+    // The poller's first read hands on none of the rows it finds, so the
+    // baseline is taken after it: a write the backend made in between would
+    // differ from the baseline with no journal row to explain it.
+    if (!primed) {
+      await deps.poller.tick();
+      if (deps.poller.failing) return 0;
+    }
     const rows = await listed();
     const passNow = Date.now();
     const present = new Set<string>();
