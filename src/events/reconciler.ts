@@ -73,14 +73,39 @@ function asRecord(value: unknown): Row | null {
     : null;
 }
 
+function stableStringArray(raw: unknown): string {
+  if (!Array.isArray(raw) || raw.length === 0) return "[]";
+  if (raw.length === 1) {
+    return typeof raw[0] === "string" ? `[${JSON.stringify(raw[0])}]` : "[]";
+  }
+  const labels: string[] = [];
+  for (let i = 0; i < raw.length; i += 1) {
+    const one = raw[i];
+    if (typeof one === "string") labels.push(one);
+  }
+  if (labels.length === 0) return "[]";
+  if (labels.length === 1) return `[${JSON.stringify(labels[0]!)}]`;
+  labels.sort();
+  let out = `[${JSON.stringify(labels[0]!)}`;
+  for (let i = 1; i < labels.length; i += 1) {
+    out += `,${JSON.stringify(labels[i]!)}`;
+  }
+  return `${out}]`;
+}
+
 /** JSON with object keys sorted, so equal values print equal. */
 function stable(value: unknown, omitKey?: string): string {
+  if (value === null || value === undefined) return "null";
+  const kind = typeof value;
+  if (kind === "string" || kind === "number" || kind === "boolean") {
+    return JSON.stringify(value);
+  }
   if (Array.isArray(value)) {
     if (value.length === 0) return "[]";
-    let out = "[";
-    for (let i = 0; i < value.length; i += 1) {
-      if (i > 0) out += ",";
-      out += stable(value[i]);
+    if (value.length === 1) return `[${stable(value[0])}]`;
+    let out = `[${stable(value[0])}`;
+    for (let i = 1; i < value.length; i += 1) {
+      out += `,${stable(value[i])}`;
     }
     return `${out}]`;
   }
@@ -88,7 +113,13 @@ function stable(value: unknown, omitKey?: string): string {
   if (record !== null) {
     const keys = Object.keys(record);
     if (keys.length === 0) return "{}";
-    if (keys.length > 1) keys.sort();
+    if (keys.length === 1) {
+      const only = keys[0]!;
+      return only === omitKey
+        ? "{}"
+        : `{${JSON.stringify(only)}:${stable(record[only])}}`;
+    }
+    keys.sort();
     let out = "{";
     let first = true;
     for (let i = 0; i < keys.length; i += 1) {
@@ -100,7 +131,7 @@ function stable(value: unknown, omitKey?: string): string {
     }
     return `${out}}`;
   }
-  return JSON.stringify(value ?? null);
+  return JSON.stringify(value);
 }
 
 export function createReconciler(deps: ReconcilerDeps): Reconciler {
@@ -125,18 +156,10 @@ export function createReconciler(deps: ReconcilerDeps): Reconciler {
     if (row === null) return null;
     const metadata = asRecord(row.metadata);
     if (metadata === null || metadata[roleKey] !== "message") return null;
-    const labels: string[] = [];
-    if (Array.isArray(row.labels)) {
-      for (let i = 0; i < row.labels.length; i += 1) {
-        const one = row.labels[i];
-        if (typeof one === "string") labels.push(one);
-      }
-      if (labels.length > 1) labels.sort();
-    }
     return (
       `{"assignee":${JSON.stringify(typeof row.assignee === "string" ? row.assignee : "")}` +
       `,"description":${JSON.stringify(typeof row.description === "string" ? row.description : "")}` +
-      `,"labels":${stable(labels)}` +
+      `,"labels":${stableStringArray(row.labels)}` +
       `,"metadata":${stable(metadata, stampKey)}` +
       `,"status":${JSON.stringify(typeof row.status === "string" ? row.status : "")}` +
       `,"title":${JSON.stringify(typeof row.title === "string" ? row.title : "")}}`
@@ -205,6 +228,7 @@ export function createReconciler(deps: ReconcilerDeps): Reconciler {
 
   async function pass(): Promise<number> {
     const rows = await listed();
+    const passNow = Date.now();
     const present = new Set<string>();
     /** The first refused write: the other messages are carried regardless. */
     let refused: { error: unknown } | null = null;
@@ -236,10 +260,10 @@ export function createReconciler(deps: ReconcilerDeps): Reconciler {
       }
       const waiting = pending.get(id);
       if (waiting?.print !== print) {
-        pending.set(id, { print, since: Date.now() });
+        pending.set(id, { print, since: passNow });
         continue;
       }
-      if (Date.now() - waiting.since < SETTLE_MS) continue;
+      if (passNow - waiting.since < SETTLE_MS) continue;
       changes.push({ id, print, row });
     }
     let carried = 0;

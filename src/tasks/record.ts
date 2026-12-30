@@ -40,9 +40,11 @@ const TASK_STATES: readonly TaskState[] = [
   "failed",
   "canceled",
 ];
+const TASK_STATE_SET: ReadonlySet<string> = new Set(TASK_STATES);
 
 /** The open states an edit of the root can hold, and a delete can cancel. */
 const HOLDABLE_STATES: readonly TaskState[] = ["waiting", "ready", "claimed"];
+const HOLDABLE_STATE_SET: ReadonlySet<string> = new Set(HOLDABLE_STATES);
 
 /** Who set a task's assignee or prerequisites, matching Board's `Author` shape. */
 export interface TaskAuthor {
@@ -82,10 +84,7 @@ function asRecord(value: unknown): Record<string, unknown> | null {
 }
 
 function isState(value: unknown): value is TaskState {
-  return (
-    typeof value === "string" &&
-    (TASK_STATES as readonly string[]).includes(value)
-  );
+  return typeof value === "string" && TASK_STATE_SET.has(value);
 }
 
 function isBlocked(value: unknown): value is TaskRecord["blocked"] {
@@ -140,11 +139,14 @@ export function decodeTaskRecord(
   ) {
     return { ok: false };
   }
-  if (
-    !Array.isArray(record.needs) ||
-    record.needs.some((need) => typeof need !== "string")
-  ) {
+  if (!Array.isArray(record.needs)) {
     return { ok: false };
+  }
+  const needs = new Array<string>(record.needs.length);
+  for (let i = 0; i < record.needs.length; i += 1) {
+    const need = record.needs[i];
+    if (typeof need !== "string") return { ok: false };
+    needs[i] = need;
   }
   if (!isBlocked(record.blocked)) return { ok: false };
   if (
@@ -171,7 +173,7 @@ export function decodeTaskRecord(
       by: record.by,
       for: (record.for ?? null) as string | null,
       assignedBy: assignedBy ?? null,
-      needs: (record.needs as string[]).slice(),
+      needs,
       needsBy: needsBy ?? null,
       blocked: (record.blocked ?? null) as TaskRecord["blocked"],
       result: (record.result ?? null) as string | null,
@@ -286,7 +288,7 @@ export function leaseOutsideBand(seconds: number | undefined): string | null {
 
 /** Whether a task's record is in a state an edit of its root can hold. */
 export function holdableByEdit(state: TaskState): boolean {
-  return (HOLDABLE_STATES as readonly string[]).includes(state);
+  return HOLDABLE_STATE_SET.has(state);
 }
 
 // ---------------------------------------------------------------------------

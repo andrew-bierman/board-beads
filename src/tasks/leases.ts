@@ -72,10 +72,10 @@ export function createLeaseTimers(onExpire: LeaseExpired): LeaseTimers {
       disarm(key(id, epoch));
     },
     stop(): void {
-      for (const [token, timer] of [...armed]) {
+      for (const timer of armed.values()) {
         clearTimeout(timer);
-        armed.delete(token);
       }
+      armed.clear();
     },
     get size(): number {
       return armed.size;
