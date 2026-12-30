@@ -501,6 +501,16 @@ export async function applyBdLabels(
     }
   }
   if (toAdd.size === 0 && toRemove.size === 0) return;
+  if (toAdd.size === 1 && toRemove.size === 0) {
+    const [label] = toAdd;
+    await store.run(["label", "add", id, label!], actor);
+    return;
+  }
+  if (toRemove.size === 1 && toAdd.size === 0) {
+    const [label] = toRemove;
+    await store.run(["label", "remove", id, label!], actor);
+    return;
+  }
   const args = ["update", id];
   for (const label of toAdd) args.push("--add-label", label);
   for (const label of toRemove) args.push("--remove-label", label);
