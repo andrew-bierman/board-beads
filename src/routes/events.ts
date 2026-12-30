@@ -92,6 +92,8 @@ export type EventsInput = Parameters<Backend["events"]>[1];
 export interface EventRouteTransport extends BdReadTransport {
   /** The typed journal read after an opaque seq cursor. */
   tailEvents(cursor: string): Promise<BdEventsPage>;
+  /** Optional hook notified when a journaled write lands in-process. */
+  onWrite?(listener: () => void): () => void;
 }
 
 export interface EventRouteDeps {
@@ -413,9 +415,10 @@ function matchesFilters(
 export function createAnchorResolver(
   transport: EventRouteTransport,
   loadMessage: (issueId: string) => Promise<MessageView | null>,
+  sharedPostSeqs?: Map<string, number>,
 ): (raw: string, access?: Access) => Promise<string> {
   /** issue id → the seq of its create row, for every create row scanned. */
-  const postSeqs = new Map<string, number>();
+  const postSeqs = sharedPostSeqs ?? new Map<string, number>();
   /** The newest journal seq the placement scan has already read. */
   let scanned = 0;
 
@@ -494,7 +497,27 @@ export function createEventRoutes(deps: EventRouteDeps): EventRoutes {
   const ledger = createMoveLedger(deps.codec);
   // What each message looked like before a row: a row is diffed against the
   // journal's own past, whoever reads it and however often.
-  const history = createMessageHistory(deps);
+  const rawHistory = createMessageHistory(deps);
+  /** Shared create-row index fed by both poller ticks and page reads. */
+  const postSeqs = new Map<string, number>();
+  const history = {
+    get through() {
+      return rawHistory.through;
+    },
+    observe(row: BdJournalRecord) {
+      if (row.op === "create" && !postSeqs.has(row.issueId)) {
+        postSeqs.set(row.issueId, row.seq);
+      }
+      rawHistory.observe(row);
+    },
+    before(issueId: string, seq: number) {
+      return rawHistory.before(issueId, seq);
+    },
+  };
+  const subscribeWrite =
+    typeof deps.transport.onWrite === "function"
+      ? (fn: () => void) => deps.transport.onWrite!(fn)
+      : undefined;
   const poller = createEventPoller({
     tail: (cursor) => deps.transport.tailEvents(cursor),
     loadMessage: loader,
@@ -504,6 +527,7 @@ export function createEventRoutes(deps: EventRouteDeps): EventRoutes {
     history,
     cadenceMs,
     holdMs: deps.holdMs,
+    subscribeWrite,
   });
   // The route classifies rows at the reading caller's own cursor, so it
   // keeps its own diff state; the poller keeps the backend's.
@@ -516,7 +540,7 @@ export function createEventRoutes(deps: EventRouteDeps): EventRoutes {
     history,
     holdMs: deps.holdMs,
   });
-  const resolveAnchor = createAnchorResolver(deps.transport, loader);
+  const resolveAnchor = createAnchorResolver(deps.transport, loader, postSeqs);
 
   const sleep = (ms: number): Promise<void> =>
     new Promise((resolve) => setTimeout(resolve, ms));
@@ -555,6 +579,7 @@ export function createEventRoutes(deps: EventRouteDeps): EventRoutes {
     cursor: string,
     input: EventsInput,
     caller: Caller,
+    preferBuffer = false,
   ): Promise<
     | { kind: "page"; events: BoardEventView[]; cursor: string; held: boolean }
     | { kind: "truncated"; floor: number; head: number | null }
@@ -562,25 +587,32 @@ export function createEventRoutes(deps: EventRouteDeps): EventRoutes {
   > {
     const base = decodeEventCursor(cursor);
     if (!base.ok) throw invalidAfter(cursor);
-    const page = await deps.transport.tailEvents(cursor);
-    // This read just proved the journal answers (a records page — an empty
-    // one included). The loop tails independently and may still be saying
-    // `disabled` off its own empty probe, so the fact travels: the status
-    // is decided by what the journal has answered, not by who asked first.
-    if (page.kind === "records") poller.noteAnswered();
-    if (page.kind === "truncated") {
-      return { kind: "truncated", floor: page.floor, head: page.head };
-    }
-    if (page.kind === "disabled") return { kind: "disabled" };
-    for (const row of page.events) {
-      ledger.observe(row);
-      history.observe(row);
+    const buffered = preferBuffer ? poller.recordsAfter(cursor) : null;
+    let eventsList: BdJournalRecord[];
+    if (buffered !== null) {
+      eventsList = buffered.events;
+    } else {
+      const page = await deps.transport.tailEvents(cursor);
+      // This read just proved the journal answers (a records page — an empty
+      // one included). The loop tails independently and may still be saying
+      // `disabled` off its own empty probe, so the fact travels: the status
+      // is decided by what the journal has answered, not by who asked first.
+      if (page.kind === "records") poller.noteAnswered();
+      if (page.kind === "truncated") {
+        return { kind: "truncated", floor: page.floor, head: page.head };
+      }
+      if (page.kind === "disabled") return { kind: "disabled" };
+      for (const row of page.events) {
+        ledger.observe(row);
+        history.observe(row);
+      }
+      eventsList = page.events;
     }
     const ctx = callerContextOf(caller, deps.actorCards?.() ?? []);
     const matched: BoardEventView[] = [];
     let advanced = base.value;
     let held = false;
-    for (const row of page.events) {
+    for (const row of eventsList) {
       if (row.seq <= advanced) continue;
       const outcome = await translator.translate(row);
       // A held row pins the cursor: a bare create may still become a post,
@@ -636,6 +668,8 @@ export function createEventRoutes(deps: EventRouteDeps): EventRoutes {
     let cursor: string | null = null;
     /** The caller's own anchor, once resolved: what the probe re-checks. */
     let anchor: string | null = null;
+    /** True immediately after a poller wake so the delivering read reuses buffered rows. */
+    let preferPollerBuffer = false;
 
     for (;;) {
       const status = poller.status;
@@ -647,29 +681,24 @@ export function createEventRoutes(deps: EventRouteDeps): EventRoutes {
           if (input.after === undefined) {
             // An after-less read follows from the journal's own head right
             // now — not from wherever this consumer's checkpoint happens to
-            // sit. Its answer is the events that land from this call
-            // onward: a task created before the read is history, and a
-            // checkpoint that lags (the loop idles when nobody waits) must
-            // not turn that history into the page. One tail places the
-            // anchor at the true head; the delivering read tails from it.
-            // The synchronous tick first is what keeps a task's own
-            // creation history: the loop may not have tailed since before
-            // the writes just above this call, and the move ledger the
-            // page walk asks must already know which rows spoke them —
-            // else a later write's label rows (which carry the metadata as
-            // it stood before, previous move included) would read as the
-            // move's first saying, and replay it here.
+            // sit. A synchronous tick places both the move ledger and the
+            // poller's head at the current journal head in one read; only
+            // fall back to a direct tail when the poller could not read live.
             await poller.tick();
-            const headPage = await deps.transport.tailEvents(poller.head());
-            if (headPage.kind === "records") {
-              poller.noteAnswered();
-              for (const row of headPage.events) {
-                ledger.observe(row);
-                history.observe(row);
-              }
-              cursor = headPage.cursor;
-            } else {
+            if (poller.status === "live" && !poller.failing) {
               cursor = poller.head();
+            } else {
+              const headPage = await deps.transport.tailEvents(poller.head());
+              if (headPage.kind === "records") {
+                poller.noteAnswered();
+                for (const row of headPage.events) {
+                  ledger.observe(row);
+                  history.observe(row);
+                }
+                cursor = headPage.cursor;
+              } else {
+                cursor = poller.head();
+              }
             }
           } else {
             const access = callerContextOf(caller, []).access;
@@ -687,7 +716,8 @@ export function createEventRoutes(deps: EventRouteDeps): EventRoutes {
       }
       let page: Awaited<ReturnType<typeof readPage>>;
       try {
-        page = await readPage(cursor, input, caller);
+        page = await readPage(cursor, input, caller, preferPollerBuffer);
+        preferPollerBuffer = false;
       } catch (error) {
         if (error instanceof HttpError) throw error;
         // A failed read retries on cadence until the wait runs out: bd
@@ -742,6 +772,10 @@ export function createEventRoutes(deps: EventRouteDeps): EventRoutes {
       const woken = await Promise.race([wake, lapse.lapsed]);
       lapse.cancel();
       done.abort();
+      // A real wake means the poller just tailed new rows past `cursor` into
+      // its in-memory ring buffer; reuse them directly on the next readPage
+      // unless a bare create is held (which needs a live as-now check).
+      preferPollerBuffer = woken && !held;
       // The safety lapse (not a wake, not a stop) re-checks the caller's
       // own anchor: bd refuses a read below the retained window, and that
       // refusal is this poll's typed re-baseline answer. A real wake skips

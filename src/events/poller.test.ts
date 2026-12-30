@@ -9,6 +9,7 @@ import {
 import { BdTransport, type BdJournalRecord } from "../bd/transport.ts";
 import { createLabels } from "../model/labels.ts";
 import { createMetadataCodec, initialMessageMeta } from "../model/metadata.ts";
+import { createEventRoutes } from "../routes/events.ts";
 import {
   createEventPoller,
   createEventTranslator,
@@ -143,6 +144,195 @@ describe("row classification over a recorded journal", () => {
     // From inside the claim's rows: the previous move they wear stays quiet.
     expect(await read(JOURNAL.slice(8))).toEqual(WHOLE.slice(1));
     expect(await reader()(JOURNAL.slice(9))).toEqual(WHOLE.slice(2));
+  });
+});
+
+describe("poller ring buffer and write-nudge fast paths", () => {
+  test("recordsAfter serves contiguous buffered rows and clears on truncation", async () => {
+    let stage = 0;
+    const poller = createEventPoller({
+      tail: async (cursor) => {
+        if (stage === 0) {
+          return {
+            kind: "records",
+            cursor: "11",
+            events: JOURNAL.slice(0, 3),
+          };
+        }
+        if (stage === 1) {
+          return {
+            kind: "records",
+            cursor: "13",
+            events: JOURNAL.slice(3, 5),
+          };
+        }
+        if (cursor === "13") {
+          return { kind: "truncated", floor: 15, head: 15 };
+        }
+        return { kind: "records", cursor: "15", events: [JOURNAL[6]!] };
+      },
+      loadMessage: async () => null,
+      cadenceMs: 60_000,
+    });
+    try {
+      await poller.tick();
+      expect(poller.head()).toBe("11");
+      expect(
+        poller.recordsAfter("9")?.events.map((entry) => entry.seq),
+      ).toEqual([10, 11]);
+      expect(poller.recordsAfter("11")).toBeNull();
+
+      stage = 1;
+      await poller.tick();
+      expect(poller.head()).toBe("13");
+      expect(
+        poller.recordsAfter("10")?.events.map((entry) => entry.seq),
+      ).toEqual([11, 12, 13]);
+
+      stage = 2;
+      await poller.tick();
+      expect(poller.status).toBe("truncated");
+      expect(poller.recordsAfter("10")).toBeNull();
+    } finally {
+      await poller.stop();
+    }
+  });
+
+  test("subscribeWrite nudges a waiting long-poll without sleeping out the cadence", async () => {
+    let writeHook: (() => void) | undefined;
+    let rows: BdJournalRecord[] = [];
+    let tailCalls = 0;
+    const poller = createEventPoller({
+      tail: async (cursor) => {
+        tailCalls += 1;
+        const since = Number(cursor);
+        const page = rows.filter((entry) => entry.seq > since);
+        const head = page.at(-1)?.seq ?? since;
+        return { kind: "records", cursor: String(head), events: page };
+      },
+      loadMessage: async () => null,
+      cadenceMs: 60_000,
+      subscribeWrite: (fn) => {
+        writeHook = fn;
+        return () => {
+          writeHook = undefined;
+        };
+      },
+    });
+    const fireWrite = (): void => {
+      writeHook?.();
+    };
+    try {
+      poller.start();
+      await poller.tick();
+      expect(writeHook).toBeDefined();
+      const callsBefore = tailCalls;
+
+      // With no waiters or subscribers, nudging does not spawn a tail.
+      fireWrite();
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      expect(tailCalls).toBe(callsBefore);
+
+      // With a waiter parked on head "0", a write nudge wakes immediately.
+      const started = Date.now();
+      const waiting = poller.waitBeyond("0", 10_000);
+      rows = [JOURNAL[0]!];
+      fireWrite();
+      const woken = await waiting;
+      expect(woken).toBeTrue();
+      expect(Date.now() - started).toBeLessThan(2_000);
+      expect(poller.head()).toBe("9");
+      expect(poller.recordsAfter("0")?.events.map((e) => e.seq)).toEqual([9]);
+    } finally {
+      await poller.stop();
+      expect(writeHook).toBeUndefined();
+    }
+  });
+
+  test("events route reuses poller ring buffer on wake and skips redundant head tail", async () => {
+    const encoded = codec.encodeMessage(
+      initialMessageMeta({ channel: "ops", thread: "m-1" }),
+    );
+    if (!encoded.ok) throw new Error("metadata refused");
+    const encoded2 = codec.encodeMessage(
+      initialMessageMeta({ channel: "ops", thread: "m-2" }),
+    );
+    if (!encoded2.ok) throw new Error("metadata refused");
+    const makeCreate = (
+      seq: number,
+      id: string,
+      meta: unknown,
+    ): BdJournalRecord =>
+      ({
+        seq,
+        ts: "2026-12-29T00:00:00Z",
+        op: "create",
+        issueId: id,
+        actor: "alice",
+        issue: {
+          id,
+          title: id,
+          description: id,
+          status: "open",
+          created_at: "2026-12-29T00:00:00Z",
+          created_by: "alice",
+          metadata: meta,
+          labels: ["bb.channel=ops", "bb.root"],
+        },
+      }) as BdJournalRecord;
+
+    const rows: BdJournalRecord[] = [makeCreate(1, "m-1", encoded.value)];
+    let tailCalls = 0;
+    const listeners = new Set<() => void>();
+    const transport = {
+      run: async () => ({ data: [], raw: "[]" }),
+      tailEvents: async (cursor: string) => {
+        tailCalls += 1;
+        const since = Number(cursor);
+        const slice = rows.filter((entry) => entry.seq > since);
+        const head = slice.at(-1)?.seq ?? since;
+        return {
+          kind: "records" as const,
+          cursor: String(head),
+          events: slice,
+        };
+      },
+      onWrite: (fn: () => void) => {
+        listeners.add(fn);
+        return () => listeners.delete(fn);
+      },
+    };
+    const routes = createEventRoutes({
+      transport,
+      codec,
+      labels,
+      cadenceMs: 60_000,
+    });
+    const caller = { self: null, origin: {} };
+    try {
+      routes.poller.start();
+      await routes.poller.tick();
+
+      // after === undefined: poller.tick() + delivering readPage() (no extra headPage tail).
+      const beforeCalls = tailCalls;
+      const pending = routes.events(
+        caller,
+        { wait: 10 },
+        new AbortController().signal,
+      );
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      // Append m-2 and trigger write notification: wakes poller immediately
+      // (1 tail inside poller) and readPage consumes from poller ring buffer (0 extra tails).
+      rows.push(makeCreate(2, "m-2", encoded2.value));
+      for (const fn of listeners) fn();
+      const page = await pending;
+      expect(page.events.map((e) => e.message?.id)).toEqual(["m-2"]);
+      expect(page.cursor).toBe("2");
+      // 1 (poller.tick in after===undefined) + 1 (initial empty readPage) + 1 (nudged poller cycle) = 3 total!
+      expect(tailCalls - beforeCalls).toBe(3);
+    } finally {
+      await routes.poller.stop();
+    }
   });
 });
 

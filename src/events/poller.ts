@@ -231,6 +231,78 @@ function decodeLabelList(data: unknown): string[] {
   if (!Array.isArray(data)) return [];
   return data.filter((entry): entry is string => typeof entry === "string");
 }
+interface ParsedRowSnapshot {
+  record: Record<string, unknown> | null;
+  labels: string[] | null;
+  metadata: unknown;
+  snapshot: { issue: BdIssue; labels: string[] } | null;
+}
+
+/**
+ * Per-record parsed snapshot cache: a single journal row is inspected by
+ * `observe`, `bareCreateRow`, `metadataAtRow`, `labelsAtRow`, `loadMessage`,
+ * and `taskEvents`. Caching per object reference avoids re-parsing JSON up to
+ * 5x per row without retaining rows after they leave memory.
+ */
+const parsedRowCache = new WeakMap<BdJournalRecord, ParsedRowSnapshot>();
+
+function parseRowSnapshot(row: BdJournalRecord): ParsedRowSnapshot {
+  const cached = parsedRowCache.get(row);
+  if (cached !== undefined) return cached;
+  let raw: unknown = row.issue;
+  if (typeof raw === "string" && raw !== "") {
+    try {
+      raw = JSON.parse(raw) as unknown;
+    } catch {
+      const empty: ParsedRowSnapshot = {
+        record: null,
+        labels: null,
+        metadata: null,
+        snapshot: null,
+      };
+      parsedRowCache.set(row, empty);
+      return empty;
+    }
+  }
+  const record = asRecord(raw);
+  if (record === null) {
+    const empty: ParsedRowSnapshot = {
+      record: null,
+      labels: null,
+      metadata: null,
+      snapshot: null,
+    };
+    parsedRowCache.set(row, empty);
+    return empty;
+  }
+  const labels = Array.isArray(record.labels)
+    ? record.labels.filter(
+        (entry): entry is string => typeof entry === "string",
+      )
+    : [];
+  let metadata: unknown = record.metadata;
+  let metadataValid = true;
+  if (typeof metadata === "string" && metadata !== "") {
+    try {
+      metadata = JSON.parse(metadata) as unknown;
+    } catch {
+      metadataValid = false;
+    }
+  }
+  const issue = decodeShowRow({
+    ...record,
+    metadata: metadataValid ? metadata : record.metadata,
+  });
+  const parsed: ParsedRowSnapshot = {
+    record,
+    labels,
+    metadata: metadataValid ? metadata : undefined,
+    snapshot: issue === null ? null : { issue, labels },
+  };
+  parsedRowCache.set(row, parsed);
+  return parsed;
+}
+
 /**
  * The row's own issue snapshot, as a decodable issue with its at-row labels,
  * or null when the row carries none. bd leaves `labels` out of a snapshot
@@ -239,38 +311,7 @@ function decodeLabelList(data: unknown): string[] {
 function snapshotOf(
   row: BdJournalRecord,
 ): { issue: BdIssue; labels: string[] } | null {
-  let snapshot: unknown = row.issue;
-  if (typeof snapshot === "string" && snapshot !== "") {
-    try {
-      snapshot = JSON.parse(snapshot) as unknown;
-    } catch {
-      return null;
-    }
-  }
-  if (
-    snapshot === null ||
-    typeof snapshot !== "object" ||
-    Array.isArray(snapshot)
-  ) {
-    return null;
-  }
-  const record = snapshot as Record<string, unknown>;
-  const labels = Array.isArray(record.labels)
-    ? record.labels.filter(
-        (entry): entry is string => typeof entry === "string",
-      )
-    : [];
-  let metadata: unknown = record.metadata;
-  if (typeof metadata === "string" && metadata !== "") {
-    try {
-      metadata = JSON.parse(metadata) as unknown;
-    } catch {
-      /* bd's own format is an object; leave a string to the decoder */
-    }
-  }
-  const issue = decodeShowRow({ ...record, metadata });
-  if (issue === null) return null;
-  return { issue, labels };
+  return parseRowSnapshot(row).snapshot;
 }
 /**
  * The enrichment read behind classification: a row's own snapshot when it
@@ -534,46 +575,14 @@ function reactionDelta(
  * `labels` in its snapshot at all, which reads as none.
  */
 function labelsAtRow(row: BdJournalRecord): string[] | null {
-  const issue: unknown = row.issue;
-  let snapshot: unknown = issue;
-  if (typeof issue === "string" && issue !== "") {
-    try {
-      snapshot = JSON.parse(issue) as unknown;
-    } catch {
-      return null;
-    }
-  }
-  const record = asRecord(snapshot);
-  if (record === null) return null;
-  const labels = record.labels;
-  if (!Array.isArray(labels)) return [];
-  return labels.filter((entry): entry is string => typeof entry === "string");
+  return parseRowSnapshot(row).labels;
 }
 /**
  * The metadata a row's own snapshot carries, parsed from the journal record,
  * or null when the row attaches none (a write that moved no metadata).
  */
 function metadataAtRow(row: BdJournalRecord): unknown {
-  const issue: unknown = row.issue;
-  let snapshot: unknown = issue;
-  if (typeof issue === "string" && issue !== "") {
-    try {
-      snapshot = JSON.parse(issue) as unknown;
-    } catch {
-      return null;
-    }
-  }
-  const record = asRecord(snapshot);
-  if (record === null) return null;
-  let metadata: unknown = record.metadata;
-  if (typeof metadata === "string" && metadata !== "") {
-    try {
-      metadata = JSON.parse(metadata) as unknown;
-    } catch {
-      return undefined;
-    }
-  }
-  return metadata;
+  return parseRowSnapshot(row).metadata;
 }
 /** The event payload a move entry carries, as the protocol's views serve it. */
 function movePayload(
@@ -758,6 +767,43 @@ export interface MessageHistory {
   readonly through: number;
 }
 
+/** Structural equality for PriorState without allocating JSON strings. */
+function priorStateEqual(a: PriorState | null, b: PriorState | null): boolean {
+  if (a === b) return true;
+  if (a === null || b === null) return false;
+  if (
+    a.id !== b.id ||
+    a.thread !== b.thread ||
+    a.deleted !== b.deleted ||
+    a.revision !== b.revision ||
+    a.text !== b.text
+  ) {
+    return false;
+  }
+  const aLabelKeys = Object.keys(a.labels);
+  const bLabelKeys = Object.keys(b.labels);
+  if (aLabelKeys.length !== bLabelKeys.length) return false;
+  for (let i = 0; i < aLabelKeys.length; i += 1) {
+    const k = aLabelKeys[i]!;
+    if (a.labels[k] !== b.labels[k]) return false;
+  }
+  const aReactKeys = Object.keys(a.reactions);
+  const bReactKeys = Object.keys(b.reactions);
+  if (aReactKeys.length !== bReactKeys.length) return false;
+  for (let i = 0; i < aReactKeys.length; i += 1) {
+    const k = aReactKeys[i]!;
+    const av = a.reactions[k];
+    const bv = b.reactions[k];
+    if (av === undefined || bv === undefined || av.length !== bv.length) {
+      return false;
+    }
+    for (let j = 0; j < av.length; j += 1) {
+      if (av[j] !== bv[j]) return false;
+    }
+  }
+  return true;
+}
+
 export function createMessageHistory(deps: {
   codec: MetadataCodec;
   labels: LabelsApi;
@@ -800,7 +846,7 @@ export function createMessageHistory(deps: {
       if (
         last !== undefined &&
         last.setup === entry.setup &&
-        JSON.stringify(last.state) === JSON.stringify(entry.state)
+        priorStateEqual(last.state, entry.state)
       ) {
         return;
       }
@@ -808,12 +854,17 @@ export function createMessageHistory(deps: {
       else own.push(entry);
     },
     before(issueId, seq) {
-      const own = entries.get(issueId) ?? [];
-      for (let at = own.length - 1; at >= 0; at -= 1) {
-        const entry = own[at]!;
-        if (entry.seq < seq) return entry;
+      const own = entries.get(issueId);
+      if (own === undefined || own.length === 0) return null;
+      if (own[own.length - 1]!.seq < seq) return own[own.length - 1]!;
+      let lo = 0;
+      let hi = own.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        if (own[mid]!.seq < seq) lo = mid + 1;
+        else hi = mid;
       }
-      return null;
+      return lo > 0 ? own[lo - 1]! : null;
     },
   };
 }
@@ -1191,6 +1242,12 @@ export interface EventPollerDeps extends TranslatorDeps {
    * it, whatever cursor they read from.
    */
   ledger?: MoveLedger;
+  /**
+   * Optional subscription for in-process journaled writes (e.g.
+   * `transport.onWrite`), used to nudge a started poller immediately instead
+   * of waiting for the next cadence timer tick.
+   */
+  subscribeWrite?: (fn: () => void) => () => void;
 }
 export interface EventPoller {
   readonly status: PollerStatus;
@@ -1202,6 +1259,22 @@ export interface EventPoller {
   readonly waiting: number;
   /** The newest journal seq seen raw, as a cursor string; "0" before any. */
   head(): string;
+  /**
+   * Return the contiguous raw journal records strictly after `cursor` already
+   * held in the poller's bounded ring buffer, or null when the cursor is not
+   * covered (or no newer rows are buffered yet). Lets woken SSE/long-poll
+   * readers consume freshly-polled rows without spawning duplicate `events tail`
+   * subprocesses.
+   */
+  recordsAfter(
+    cursor: string,
+  ): { events: BdJournalRecord[]; cursor: string } | null;
+  /**
+   * Hint that a journaled write just landed in-process: if the poller is
+   * running and at least one waiter or subscriber is listening, triggers an
+   * immediate tail cycle instead of waiting out the cadence timer.
+   */
+  nudge(): void;
   /** Begin the background tail loop. Nothing runs before this. */
   start(): void;
   /**
@@ -1254,11 +1327,22 @@ export function createEventPoller(deps: EventPollerDeps): EventPoller {
   const IDLE_CADENCE_FLOOR_MS = 1_000;
   /** The longest a journal that keeps failing waits between reads. */
   const FAILURE_CADENCE_CAP_MS = 15_000;
+  /** Recent raw journal rows retained in memory for zero-spawn woken reads. */
+  const ROW_BUFFER_MAX = 2_000;
+  const ROW_BUFFER_SLACK = 256;
   const translator = createEventTranslator(deps);
   /** Tail cycles failed in a row. */
   let failures = 0;
   let status: PollerStatus = "idle";
   let rawHead = "0";
+  /**
+   * Contiguous raw row buffer covering `(bufferBase, bufferHead]`. Cleared on
+   * truncation so pruned cursors always fall through to the tracker for typed
+   * truncation errors.
+   */
+  let bufferBase: number | null = null;
+  let bufferHead = 0;
+  let rowBuffer: BdJournalRecord[] = [];
   /**
    * The classified checkpoint: rows past a held row are never skipped.
    * Null until the start probe ran: the loop begins at the journal head, not
@@ -1277,7 +1361,10 @@ export function createEventPoller(deps: EventPollerDeps): EventPoller {
    */
   let journalEnabledSeen = false;
   let timer: NodeJS.Timeout | undefined;
+  let started = false;
   let stopped = false;
+  let nudged = false;
+  let unsubWrite: (() => void) | null = null;
   /** The tail cycle in flight, if any; set at its start, cleared at its end. */
   let pending: Promise<void> | null = null;
   const warnings: JournalWarning[] = [];
@@ -1341,6 +1428,67 @@ export function createEventPoller(deps: EventPollerDeps): EventPoller {
     deps.ledger?.observe(row);
     deps.history?.observe(row);
   }
+  function recordBufferedRows(
+    baseSeq: number,
+    rows: readonly BdJournalRecord[],
+    headSeq: number,
+  ): void {
+    if (!Number.isSafeInteger(headSeq) || headSeq < 0) return;
+    if (bufferBase === null || baseSeq > bufferHead) {
+      bufferBase = baseSeq;
+      rowBuffer = rows.length > 0 ? [...rows] : [];
+      bufferHead = Math.max(baseSeq, headSeq);
+    } else {
+      for (let i = 0; i < rows.length; i += 1) {
+        const row = rows[i]!;
+        if (row.seq > bufferHead) rowBuffer.push(row);
+      }
+      bufferHead = Math.max(bufferHead, headSeq);
+    }
+    if (rowBuffer.length > ROW_BUFFER_MAX + ROW_BUFFER_SLACK) {
+      rowBuffer = rowBuffer.slice(-ROW_BUFFER_MAX);
+      const first = rowBuffer[0];
+      bufferBase =
+        first !== undefined ? Math.max(0, first.seq - 1) : bufferHead;
+    }
+  }
+  function resetBufferedRows(floor?: number): void {
+    bufferBase = floor === undefined ? null : Math.max(0, floor - 1);
+    rowBuffer = [];
+    bufferHead = bufferBase ?? 0;
+  }
+  function recordsAfter(
+    cursor: string,
+  ): { events: BdJournalRecord[]; cursor: string } | null {
+    if (status !== "live" || failures > 0 || bufferBase === null) return null;
+    const since = Number(cursor);
+    if (!Number.isSafeInteger(since) || since < 0) return null;
+    if (since < bufferBase || since >= bufferHead) return null;
+    let lo = 0;
+    let hi = rowBuffer.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (rowBuffer[mid]!.seq <= since) lo = mid + 1;
+      else hi = mid;
+    }
+    return {
+      events: lo === 0 ? rowBuffer.slice() : rowBuffer.slice(lo),
+      cursor: String(bufferHead),
+    };
+  }
+  function nudge(): void {
+    if (stopped || !started) return;
+    if (!someoneListening() && recordSubs.size === 0) return;
+    if (pending !== null) {
+      nudged = true;
+      return;
+    }
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      timer = undefined;
+    }
+    void runCycle();
+  }
   /**
    * One tail cycle. At most one runs at a time: a call while one is in
    * flight rides the in-flight promise instead of stacking a new cycle, so
@@ -1359,15 +1507,18 @@ export function createEventPoller(deps: EventPollerDeps): EventPoller {
           // stays servable — a read anchors on its own cursor and tails the
           // journal directly — so the rows below the head are skipped here
           // rather than translated one spawn at a time.
+          let probeFrom = 0;
           let probe = await deps.tail("0");
           if (stopped) return;
           if (probe.kind === "truncated") {
             // Retention cut the journal's start: say so, then read what it
             // still holds, or the rows below the head would stay unknown to
             // the ledger and the history.
+            resetBufferedRows(probe.floor);
             for (const fn of truncatedSubs)
               fn({ floor: probe.floor, head: probe.head });
-            probe = await deps.tail(String(Math.max(0, probe.floor - 1)));
+            probeFrom = Math.max(0, probe.floor - 1);
+            probe = await deps.tail(String(probeFrom));
             if (stopped) return;
           }
           if (probe.kind === "records") {
@@ -1381,6 +1532,11 @@ export function createEventPoller(deps: EventPollerDeps): EventPoller {
             for (const row of probe.events) observe(row);
             rawHead = probe.cursor;
             const head = Number(probe.cursor);
+            recordBufferedRows(
+              probeFrom,
+              probe.events,
+              Number.isSafeInteger(head) && head > 0 ? head : probeFrom,
+            );
             checkpoint = Number.isSafeInteger(head) && head > 0 ? head : 0;
             moved = true;
             wakeWaiters();
@@ -1388,6 +1544,7 @@ export function createEventPoller(deps: EventPollerDeps): EventPoller {
           }
           if (probe.kind === "truncated") {
             status = "truncated";
+            resetBufferedRows(probe.floor);
             rawHead = String(probe.head ?? probe.floor);
             checkpoint = Math.max(0, probe.floor - 1);
             moved = true;
@@ -1416,7 +1573,8 @@ export function createEventPoller(deps: EventPollerDeps): EventPoller {
           }
           return;
         }
-        const page = await deps.tail(String(checkpoint));
+        const tailFrom = checkpoint;
+        const page = await deps.tail(String(tailFrom));
         if (stopped) return;
         if (page.kind === "records") {
           status = "live";
@@ -1425,6 +1583,12 @@ export function createEventPoller(deps: EventPollerDeps): EventPoller {
           // this workspace never recorded.
           journalEnabledSeen = true;
           rawHead = page.cursor;
+          const head = Number(page.cursor);
+          recordBufferedRows(
+            tailFrom,
+            page.events,
+            Number.isSafeInteger(head) && head >= 0 ? head : tailFrom,
+          );
           moved = page.events.length > 0;
           // Every row feeds the move ledger first, whatever anyone listens
           // for: a stamped move must be known before a page of a reader
@@ -1468,6 +1632,7 @@ export function createEventPoller(deps: EventPollerDeps): EventPoller {
         }
         if (page.kind === "truncated") {
           status = "truncated";
+          resetBufferedRows(page.floor);
           rawHead = String(page.head ?? page.floor);
           checkpoint = Math.max(0, Math.max(checkpoint, page.floor - 1));
           moved = true;
@@ -1512,11 +1677,21 @@ export function createEventPoller(deps: EventPollerDeps): EventPoller {
       } finally {
         failures = failed ? failures + 1 : 0;
         pending = null;
-        // The loop self-schedules: a cycle that saw movement — or that has
-        // anyone waiting on it — is followed by the tight cadence; a quiet
-        // one nobody waits on drops to the idle cadence until a waiter or
-        // a subscriber asks for freshness again.
-        if (!stopped) scheduleNext(moved || someoneListening());
+        // If an in-process write landed while this cycle was running, coalesce
+        // all writes during the cycle into one immediate follow-up tail instead
+        // of sleeping out a full cadence interval (except after a failure,
+        // where exponential backoff still applies).
+        if (!stopped && !failed && nudged) {
+          nudged = false;
+          void runCycle();
+        } else {
+          nudged = false;
+          // The loop self-schedules: a cycle that saw movement — or that has
+          // anyone waiting on it — is followed by the tight cadence; a quiet
+          // one nobody waits on drops to the idle cadence until a waiter or
+          // a subscriber asks for freshness again.
+          if (!stopped && started) scheduleNext(moved || someoneListening());
+        }
       }
     })();
     return pending;
@@ -1526,12 +1701,19 @@ export function createEventPoller(deps: EventPollerDeps): EventPoller {
     if (!stopped) await runCycle();
   }
   function start(): void {
-    if (stopped || timer !== undefined) return;
+    if (stopped || started) return;
+    started = true;
+    if (deps.subscribeWrite !== undefined && unsubWrite === null) {
+      unsubWrite = deps.subscribeWrite(() => nudge());
+    }
     void runCycle();
     scheduleNext(true);
   }
   async function stop(): Promise<void> {
     stopped = true;
+    nudged = false;
+    unsubWrite?.();
+    unsubWrite = null;
     if (timer !== undefined) {
       clearTimeout(timer);
       timer = undefined;
@@ -1609,6 +1791,8 @@ export function createEventPoller(deps: EventPollerDeps): EventPoller {
       return waiters.size;
     },
     head,
+    recordsAfter,
+    nudge,
     noteAnswered,
     start,
     tick,

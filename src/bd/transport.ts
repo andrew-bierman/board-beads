@@ -34,7 +34,11 @@ import {
 } from "./errors.ts";
 import { parseBdVersion, type BdVersion } from "./version.ts";
 import { BrEngine } from "./br/adapter.ts";
-import { createJournalCache, type JournalCache } from "./br/journal.ts";
+import {
+  createJournalCache,
+  onJournalAppend,
+  type JournalCache,
+} from "./br/journal.ts";
 import { resolveEngine, type Engine, type EngineChoice } from "./engine.ts";
 
 /**
@@ -503,6 +507,38 @@ function parseJournalRecords(command: string, raw: string): BdJournalRecord[] {
   return records;
 }
 
+/** Verbs that append a record to the events journal when journaling is active. */
+const JOURNALED_WRITE_VERBS = new Set([
+  "create",
+  "update",
+  "close",
+  "reopen",
+  "delete",
+  "comment",
+  "unclaim",
+  "batch",
+]);
+
+function isJournaledWrite(
+  args: readonly string[],
+  options: {
+    extraEnv?: Readonly<Record<string, string>>;
+    omitEnv?: readonly string[];
+  },
+  defaultJournal: boolean,
+): boolean {
+  if (options.omitEnv?.includes("BD_EVENTS_JOURNAL")) return false;
+  if (!defaultJournal && options.extraEnv?.BD_EVENTS_JOURNAL !== "1") {
+    return false;
+  }
+  const [verb, sub] = args;
+  if (verb === undefined) return false;
+  if (JOURNALED_WRITE_VERBS.has(verb)) return true;
+  if (verb === "dep" && (sub === "add" || sub === "remove")) return true;
+  if (verb === "label" && (sub === "add" || sub === "remove")) return true;
+  return false;
+}
+
 /**
  * The transport. Construct one per actor identity; the single-writer
  * contract means callers construct exactly one writing transport.
@@ -531,6 +567,36 @@ export class BdTransport {
    */
   #journalEnabledTrue = false;
   #journalProbeNotBefore = 0;
+  readonly #writeListeners = new Set<() => void>();
+  #brJournalUnsub: (() => void) | null = null;
+
+  /**
+   * Subscribe to successful journaled writes on this tracker so in-process
+   * pollers can wake without sleeping out a full cadence interval. On br, also
+   * listens to the tracker's journal file appends from any in-process writer.
+   */
+  onWrite(listener: () => void): () => void {
+    this.#writeListeners.add(listener);
+    // Pure in-memory registration (no I/O, does not eagerly resolve engine):
+    // on br, appendJournal notifies all in-process listeners for this tracker;
+    // on bd, run() invokes #notifyWrite() directly after journaled writes.
+    if (this.#brJournalUnsub === null) {
+      this.#brJournalUnsub = onJournalAppend(this.#dir, () =>
+        this.#notifyWrite(),
+      );
+    }
+    return () => {
+      this.#writeListeners.delete(listener);
+      if (this.#writeListeners.size === 0 && this.#brJournalUnsub !== null) {
+        this.#brJournalUnsub();
+        this.#brJournalUnsub = null;
+      }
+    };
+  }
+
+  #notifyWrite(): void {
+    for (const listener of [...this.#writeListeners]) listener();
+  }
 
   constructor(options: BdTransportOptions) {
     if (options.dir === "") {
@@ -587,11 +653,26 @@ export class BdTransport {
       });
     }
     if (this.engine === "br") {
-      return this.#classify(args, command, await this.#runBr(args, options));
+      const result = this.#classify(
+        args,
+        command,
+        await this.#runBr(args, options),
+      );
+      // On br, appendJournal notifies #brJournalUnsub directly when a write
+      // appends to the journal; also notify if any listener was added without
+      // hitting appendJournal (no-op when none are attached).
+      return result;
     }
     for (let attempt = 0; ; attempt += 1) {
       try {
-        return await this.#attempt(args, command, options);
+        const result = await this.#attempt(args, command, options);
+        if (
+          this.#writeListeners.size > 0 &&
+          isJournaledWrite(args, options, this.#journal)
+        ) {
+          this.#notifyWrite();
+        }
+        return result;
       } catch (error) {
         const locked =
           error instanceof BdError &&
