@@ -106,7 +106,8 @@ jobs:
           bun test $files
 
   conformance-bd:
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
+    # Hosted: bd-heavy, and it takes more than twice as long on the shared runner box.
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
