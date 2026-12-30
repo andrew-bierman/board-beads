@@ -53,10 +53,10 @@ export interface StateRecord {
 export interface PersistedStore {
   /**
    * Every live record of one kind, by key order. Corrupt documents are
-   * skipped, but for readers' inboxes and follows, where nothing healthy
-   * beside a corrupt one is a typed error.
+   * skipped, unless `strict: true` (or readers' inboxes/follows), where
+   * nothing healthy beside a corrupt one is a typed error.
    */
-  list(kind: StateKind): Promise<StateRecord[]>;
+  list(kind: StateKind, options?: { strict?: boolean }): Promise<StateRecord[]>;
   /** One record by kind and key, or null. A corrupt document is a typed error. */
   get(kind: StateKind, key: string): Promise<StateRecord | null>;
   /** Create or replace the record of one kind and key, gated per kind. */
@@ -489,11 +489,16 @@ export function createPersistedStore(store: BoardStore): PersistedStore {
   };
 
   const persisted: PersistedStore = {
-    list: async (kind) => {
+    list: async (kind, options) => {
       const loaded = await loadStateDocuments(store, ns, kind);
-      // Readers' inboxes and follows are loaded whole and written back from
-      // memory: an empty answer would become what they are.
-      if (kind === "reader_inbox" || kind === "reader_follows") {
+      // Readers' inboxes and follows (and strict callers like grants) are
+      // loaded whole and written back or security-sensitive: an empty answer
+      // beside a corrupt document must surface as a typed error.
+      if (
+        options?.strict === true ||
+        kind === "reader_inbox" ||
+        kind === "reader_follows"
+      ) {
         refuseCorrupt(loaded, kind);
       }
       return recordsOf(kind, loaded.records);

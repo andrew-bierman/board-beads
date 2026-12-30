@@ -603,27 +603,30 @@ export function createWatcherRoutes(deps: WatcherRouteDeps): WatcherRoutes {
     };
   };
 
-  /** Create one match for a registration's watcher, unleased until a pull takes it. */
-  const createMatch = async (
+  /** Build one match payload for a registration's watcher, unleased until pulled. */
+  const matchEntry = (
     owner: string,
     watcher: string,
     event: BoardEventView,
     dedupe: string,
-  ): Promise<void> => {
+  ): { key: string; data: Record<string, JsonValue> } => {
     // Derived from what it matched, so a write tried again is the same match.
     const id = `wm-${createHash("sha256").update(dedupe).digest("hex").slice(0, 24)}`;
-    await state.put("match", id, {
-      owner,
-      watcher,
-      thread: eventThread(event),
-      lease: "",
-      until: null,
-      attempt: 0,
-      cursor: event.cursor,
-      done: false,
-      dedupe,
-      event: packEvent(event),
-    });
+    return {
+      key: id,
+      data: {
+        owner,
+        watcher,
+        thread: eventThread(event),
+        lease: "",
+        until: null,
+        attempt: 0,
+        cursor: event.cursor,
+        done: false,
+        dedupe,
+        event: packEvent(event),
+      },
+    };
   };
 
   // --- the matcher: its own consumer over the journal the feed reads ---
@@ -802,6 +805,10 @@ export function createWatcherRoutes(deps: WatcherRouteDeps): WatcherRoutes {
       const seq = Number(event.cursor);
       const message = event.message;
       let rootLabels: Readonly<Record<string, string>> | null = null;
+      const pendingBatch: {
+        dedupe: string;
+        entry: { key: string; data: Record<string, JsonValue> };
+      }[] = [];
       for (const { data } of await registrations()) {
         if (!Number.isSafeInteger(seq) || seq <= Number(data.since)) continue;
         const matched: string[] = [];
@@ -823,16 +830,45 @@ export function createWatcherRoutes(deps: WatcherRouteDeps): WatcherRoutes {
         for (const id of matched) {
           const dedupe = `${data.owner}|${id}|${event.cursor}`;
           if (issuedKeys.has(dedupe)) continue;
-          try {
-            await createMatch(data.owner, id, event, dedupe);
-          } catch (error) {
-            // One too large to store never will be; anything else may pass.
-            if (!(error instanceof HttpError && error.status === 400)) {
-              owed = true;
-              continue;
-            }
+          pendingBatch.push({
+            dedupe,
+            entry: matchEntry(data.owner, id, event, dedupe),
+          });
+        }
+      }
+      if (pendingBatch.length === 1) {
+        const only = pendingBatch[0]!;
+        try {
+          await state.put("match", only.entry.key, only.entry.data);
+          issuedKeys.add(only.dedupe);
+        } catch (error) {
+          if (!(error instanceof HttpError && error.status === 400)) {
+            owed = true;
+          } else {
+            issuedKeys.add(only.dedupe);
           }
-          issuedKeys.add(dedupe);
+        }
+      } else if (pendingBatch.length > 1) {
+        // Persist all matches for this event in one batched document write;
+        // fall back individually on error so one oversized match doesn't block others.
+        try {
+          await state.putAll(
+            "match",
+            pendingBatch.map((one) => one.entry),
+          );
+          for (const one of pendingBatch) issuedKeys.add(one.dedupe);
+        } catch {
+          for (const one of pendingBatch) {
+            try {
+              await state.put("match", one.entry.key, one.entry.data);
+            } catch (error) {
+              if (!(error instanceof HttpError && error.status === 400)) {
+                owed = true;
+                continue;
+              }
+            }
+            issuedKeys.add(one.dedupe);
+          }
         }
       }
     } catch {

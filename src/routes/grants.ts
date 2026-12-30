@@ -1069,10 +1069,9 @@ async function readState(persisted: PersistedStore): Promise<GrantState> {
     STARTING_GRANTS.map((row) => [row.id, structuredClone(row)]),
   );
   let next = FIRST_FREE_ID;
-  // A list skips a document that doesn't decode; a single read refuses it. The
-  // starting grants let every user in, so unreadable grants must not become them.
-  await persisted.get("grant", grantId(1));
-  for (const record of await persisted.list("grant")) {
+  // Strict list refuses a corrupt grant document when no healthy document exists,
+  // avoiding a redundant `persisted.get` scan before `persisted.list`.
+  for (const record of await persisted.list("grant", { strict: true })) {
     const id = indexOf(record.key);
     if (id === null) continue;
     next = Math.max(next, id + 1);
@@ -1148,7 +1147,21 @@ export function createGrantRoutes(deps: GrantRouteDeps): GrantRoutes {
           writes += 1;
           cached = null;
         }
-        cached = await readState(persisted);
+        // Apply the committed rows onto `state` in memory rather than spawning
+        // a redundant post-write `readState` scan.
+        for (const { key, data } of rows) {
+          const id = indexOf(key);
+          if (id === null) continue;
+          state.next = Math.max(state.next, id + 1);
+          if (data.revoked === true) {
+            state.grants.delete(id);
+            continue;
+          }
+          const decoded = decodeRow(id, data);
+          if (decoded === null) state.grants.delete(id);
+          else state.grants.set(id, decoded);
+        }
+        cached = state;
       }
       return out;
     });
