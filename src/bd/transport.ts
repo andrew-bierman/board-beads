@@ -21,8 +21,30 @@ import { existsSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  corrupt,
+  decodeBatchResult,
+  decodeComment,
+  decodeIssue,
+  formatCommand,
+  isJournaledWrite,
+  parseEventCursor,
+  parseJournalRecords,
+  renderBatchLine,
+  truncationFromGap,
+  type BdBatchFields,
+  type BdBatchOp,
+  type BdBatchOpResult,
+  type BdBatchResult,
+  type BdComment,
+  type BdEventsPage,
+  type BdIssue,
+  type BdJournalRecord,
+  type BdResult,
+  type BdUpdateFields,
+  type ExecOutcome,
+} from "./codec.ts";
+import {
   BdArgumentError,
-  BdCorruptOutputError,
   BdCrashError,
   BdError,
   BdJournalTruncatedError,
@@ -33,13 +55,30 @@ import {
   unwrapEnvelope,
 } from "./errors.ts";
 import { parseBdVersion, type BdVersion } from "./version.ts";
-import { BrEngine } from "./br/adapter.ts";
+import { BrEngine, type BrExec } from "./br/adapter.ts";
 import {
   createJournalCache,
   onJournalAppend,
   type JournalCache,
 } from "./br/journal.ts";
 import { resolveEngine, type Engine, type EngineChoice } from "./engine.ts";
+
+export {
+  renderBatchLine,
+  truncationFromGap,
+  wholeList,
+  type BdBatchFields,
+  type BdBatchOp,
+  type BdBatchOpResult,
+  type BdBatchResult,
+  type BdComment,
+  type BdEventsPage,
+  type BdIssue,
+  type BdJournalRecord,
+  type BdResult,
+  type BdUpdateFields,
+  type ExecOutcome,
+} from "./codec.ts";
 
 /**
  * Default per-invocation bound. bd pays engine startup on every call, and
@@ -64,6 +103,7 @@ const KILL_GRACE_MS = 1_000;
 const LOCK_ATTEMPTS = 6;
 const LOCK_BACKOFF_MS = 250;
 const LOCK_BACKOFF_MAX_MS = 2_000;
+const DOLT_LOCK_RE = /database is locked by another dolt process/i;
 /**
  * How long a "never recorded" probe answer stands before the next empty
  * tail asks again — long enough to keep a quiet journal's cadence reads
@@ -99,444 +139,10 @@ export interface BdTransportOptions {
   journal?: boolean;
 }
 
-/** One successful bd invocation: the unwrapped envelope data plus raw bytes. */
-export interface BdResult {
-  /**
-   * The envelope's "data" payload when bd sent one; the parsed JSON when
-   * the output was non-envelope JSON; undefined for non-JSON output.
-   */
-  data: unknown;
-  /** The untouched stdout. */
-  raw: string;
-}
-
-/** The subset of a bd issue the transport decodes. */
-export interface BdIssue {
-  id: string;
-  title: string;
-  status: string;
-  priority: number;
-  issueType?: string;
-  assignee?: string | null;
-  description?: string;
-  dependencyCount?: number | null;
-}
-
-/** The subset of a bd comment the transport decodes. */
-export interface BdComment {
-  id: string;
-  issueId: string;
-  author: string;
-  text: string;
-}
-
-/** Fields for a single-op update. `claim` and `ifAssignee` are single-op only. */
-export interface BdUpdateFields {
-  status?: string;
-  priority?: number;
-  title?: string;
-  assignee?: string;
-  /** Atomic claim (compare-and-set by holder). */
-  claim?: boolean;
-  /**
-   * Guard the update on the current assignee: a mismatch exits 13 and
-   * surfaces as a lost guard. With `status: "in_progress"` this is the
-   * guarded form of a claim.
-   */
-  ifAssignee?: string;
-}
-
-/**
- * Field updates expressible through the batch grammar (close|update|create|
- * dep add|dep remove). The shape cannot carry claims, guards, or metadata,
- * so callers cannot queue an op bd's batch would refuse.
- */
-export interface BdBatchFields {
-  status?: string;
-  priority?: number;
-  title?: string;
-  assignee?: string;
-  /** Override the closed-children refusal on a status move to closed. */
-  force?: boolean;
-}
-
-/**
- * One batch operation. The union only admits bd's batch grammar; anything
- * that must go single-op (claims, heartbeats, guarded updates) is not
- * expressible here.
- */
-export type BdBatchOp =
-  | { op: "close"; id: string; reason?: string }
-  | { op: "update"; id: string; fields: BdBatchFields }
-  | { op: "create"; type: string; priority: number; title: string }
-  | { op: "dep-add"; from: string; to: string; type?: string }
-  | { op: "dep-remove"; from: string; to: string };
-
-/** One applied batch line, as bd reports it. */
-export interface BdBatchOpResult {
-  line: number | null;
-  op: string;
-  target: string;
-}
-
-/** The applied-batch summary bd reports. */
-export interface BdBatchResult {
-  operations: number;
-  results: BdBatchOpResult[];
-}
-
-/** One bare events-journal record (bd emits NDJSON, no envelope). */
-export interface BdJournalRecord {
-  seq: number;
-  ts: string;
-  /** create|update|close|delete|dep_add|dep_remove|comment in practice. */
-  op: string;
-  issueId: string;
-  actor: string;
-  /** The full issue snapshot bd attaches; left opaque here. */
-  issue: unknown;
-}
-
-/**
- * One events read. "records" carries the gapless page after the cursor;
- * "truncated" means the checkpoint fell below the retention floor and the
- * consumer must re-baseline: `floor` is the lowest retained seq, so the
- * survivors read from the cursor `floor - 1`; "disabled" means the journal
- * has never been recording on this workspace.
- */
-export type BdEventsPage =
-  | { kind: "records"; cursor: string; events: BdJournalRecord[] }
-  | { kind: "truncated"; floor: number; head: number | null }
-  | { kind: "disabled" };
-
-/** Outcome of one child process, before classification. */
-export type ExecOutcome =
-  | { kind: "exit"; code: number; stdout: string; stderr: string }
-  | { kind: "signal"; signal: string; stdout: string; stderr: string }
-  | { kind: "timeout"; stdout: string; stderr: string }
-  | { kind: "spawn-error"; error: Error; stdout: string; stderr: string };
-
-/** Build the typed corrupt-output error for a given command. */
-function corrupt(
-  command: string,
-  label: string,
-  detail: string,
-): BdCorruptOutputError {
-  return new BdCorruptOutputError({
-    command,
-    exitCode: 0,
-    message: `${label}: corrupt bd output: ${detail}`,
-  });
-}
-
-/** Narrow an unknown value to a plain object record, or null. */
-function asRecord(value: unknown): Record<string, unknown> | null {
-  if (value === null || typeof value !== "object" || Array.isArray(value)) {
-    return null;
-  }
-  return value as Record<string, unknown>;
-}
-
-/**
- * Decode bd's issue payload, tolerating both shapes bd uses across
- * create/update/show/claim: a single object or a one-element array.
- */
-function decodeIssue(args: readonly string[], result: BdResult): BdIssue {
-  const command = ["bd", ...args].join(" ");
-  const label = commandLabel(args);
-  const data = result.data;
-  const rows = Array.isArray(data) ? data : [data];
-  if (rows.length !== 1) {
-    throw corrupt(command, label, `expected one issue, got ${rows.length}`);
-  }
-  const row = asRecord(rows[0]);
-  if (!row) throw corrupt(command, label, "issue payload is not an object");
-  const id = row.id;
-  if (typeof id !== "string" || id === "") {
-    throw corrupt(command, label, "issue payload has no id");
-  }
-  return {
-    id,
-    title: typeof row.title === "string" ? row.title : "",
-    status: typeof row.status === "string" ? row.status : "",
-    priority: typeof row.priority === "number" ? row.priority : 0,
-    issueType: typeof row.issue_type === "string" ? row.issue_type : undefined,
-    assignee: typeof row.assignee === "string" ? row.assignee : null,
-    description:
-      typeof row.description === "string" ? row.description : undefined,
-    dependencyCount:
-      typeof row.dependency_count === "number" ? row.dependency_count : null,
-  };
-}
-
-/** Decode bd's comment payload (object, or one-element array). */
-function decodeComment(args: readonly string[], result: BdResult): BdComment {
-  const command = ["bd", ...args].join(" ");
-  const label = commandLabel(args);
-  const data = result.data;
-  const rows = Array.isArray(data) ? data : [data];
-  if (rows.length !== 1) {
-    throw corrupt(command, label, `expected one comment, got ${rows.length}`);
-  }
-  const row = asRecord(rows[0]);
-  if (!row) throw corrupt(command, label, "comment payload is not an object");
-  const id = typeof row.id === "string" ? row.id : "";
-  const issueId = typeof row.issue_id === "string" ? row.issue_id : "";
-  const text = typeof row.text === "string" ? row.text : "";
-  if (id === "" || issueId === "") {
-    throw corrupt(command, label, "comment payload has no id or issue_id");
-  }
-  return {
-    id,
-    issueId,
-    author: typeof row.author === "string" ? row.author : "",
-    text,
-  };
-}
-
-/** Decode bd's batch summary. */
-function decodeBatchResult(command: string, result: BdResult): BdBatchResult {
-  const row = asRecord(result.data);
-  if (!row) throw corrupt(command, command, "batch result is not an object");
-  const rows = Array.isArray(row.results) ? row.results : [];
-  const results: BdBatchOpResult[] = rows.map((entry) => {
-    const record = asRecord(entry);
-    return {
-      line: record && typeof record.line === "number" ? record.line : null,
-      op: record && typeof record.op === "string" ? record.op : "",
-      target: record && typeof record.target === "string" ? record.target : "",
-    };
-  });
-  return {
-    operations:
-      typeof row.operations === "number" ? row.operations : results.length,
-    results,
-  };
-}
-
-/**
- * Render one token for the batch grammar, quoting when needed.
- *
- * bd's batch grammar is line-oriented: only a newline splits the line
- * mid-operation, and bd's parser answers with an opaque parse error that
- * rolls the whole transaction back. Refuse it up front, naming the problem,
- * so the batch never reaches bd. Other control characters travel byte-exact
- * inside quotes — verified against bd 1.3.4, including a carriage return and
- * a tab — and are deliberately allowed through.
- */
-function renderToken(value: string): string {
-  if (/\n/.test(value)) {
-    throw new TypeError(
-      "batch tokens cannot carry newline characters: bd's batch grammar is line-oriented, and a token with one would split its line and roll back the batch",
-    );
-  }
-  if (/^[A-Za-z0-9@:._/+=<>-]+$/.test(value)) return value;
-  return `"${value.replace(/([\\"])/g, "\\$1")}"`;
-}
-
-function requireId(value: string, what: string): string {
-  if (value === "") {
-    throw new TypeError(`batch ${what} requires a non-empty id`);
-  }
-  return value;
-}
-
-/**
- * A `list` read's argv as the board means it: every issue the filters name,
- * whatever its status and however many there are. bd's own defaults hide
- * closed issues (`--id` included) and stop at 50 rows, so a read that leaves
- * them standing loses a finished task's thread and a long channel's tail.
- * A read that names a status keeps its own; `open` asks for bd's default
- * view (nothing closed) on purpose.
- */
-export function wholeList(
-  args: readonly string[],
-  options?: { open?: boolean },
-): string[] {
-  if (args[0] !== "list") return [...args];
-  const has = (...flags: string[]): boolean =>
-    args.some((arg) =>
-      flags.some((flag) => arg === flag || arg.startsWith(`${flag}=`)),
-    );
-  const out = [...args];
-  if (options?.open !== true && !has("--all", "--status", "-s")) {
-    out.push("--all");
-  }
-  if (!has("--limit", "-n")) out.push("--limit", "0");
-  return out;
-}
-
-/**
- * Render one batch operation into a grammar line. Caller-shape errors
- * (empty ids, a fieldless update) throw TypeError before bd runs.
- */
-export function renderBatchLine(op: BdBatchOp): string {
-  switch (op.op) {
-    case "close": {
-      const id = requireId(op.id, "close");
-      const reason =
-        op.reason === undefined ? "" : ` ${renderToken(op.reason)}`;
-      return `close ${renderToken(id)}${reason}`;
-    }
-    case "update": {
-      const id = requireId(op.id, "update");
-      const parts: string[] = [];
-      if (op.fields.status !== undefined) {
-        parts.push(`status=${renderToken(op.fields.status)}`);
-      }
-      if (op.fields.priority !== undefined) {
-        parts.push(`priority=${op.fields.priority}`);
-      }
-      if (op.fields.title !== undefined) {
-        parts.push(`title=${renderToken(op.fields.title)}`);
-      }
-      if (op.fields.assignee !== undefined) {
-        parts.push(`assignee=${renderToken(op.fields.assignee)}`);
-      }
-      if (op.fields.force !== undefined) {
-        parts.push(`force=${op.fields.force}`);
-      }
-      if (parts.length === 0) {
-        throw new TypeError("batch update requires at least one field");
-      }
-      return `update ${renderToken(id)} ${parts.join(" ")}`;
-    }
-    case "create":
-      return `create ${renderToken(op.type)} ${op.priority} ${renderToken(op.title)}`;
-    case "dep-add": {
-      const from = requireId(op.from, "dep-add");
-      const to = requireId(op.to, "dep-add");
-      const type = op.type === undefined ? "" : ` ${renderToken(op.type)}`;
-      return `dep add ${renderToken(from)} ${renderToken(to)}${type}`;
-    }
-    case "dep-remove": {
-      const from = requireId(op.from, "dep-remove");
-      const to = requireId(op.to, "dep-remove");
-      return `dep remove ${renderToken(from)} ${renderToken(to)}`;
-    }
-  }
-}
-
-/**
- * Detect journal truncation from the gapless-sequence contract: bd's
- * journal seqs are gapless, so a first returned seq greater than
- * `since + 1` means records below the retention floor were dropped.
- * Returns the floor (the lowest retained seq, as bd's own truncation answer
- * reports it) and head (the newest seq present), or null when the page is
- * contiguous. A reader resumes from `floor - 1`.
- */
-export function truncationFromGap(
-  since: number,
-  records: ReadonlyArray<{ seq: number }>,
-): { floor: number; head: number } | null {
-  if (records.length === 0) return null;
-  const sorted = [...records].sort((a, b) => a.seq - b.seq);
-  const first = sorted[0];
-  const last = sorted.at(-1);
-  if (!first || !last) return null;
-  if (first.seq > since + 1) return { floor: first.seq, head: last.seq };
-  return null;
-}
-
-/** Parse an opaque event cursor string into bd's numeric --since. */
-function parseEventCursor(cursor: string, command: string): number {
-  const value = Number(cursor);
-  if (cursor.trim() === "" || !Number.isSafeInteger(value) || value < 0) {
-    throw new BdTransportError({
-      command,
-      message: `invalid events cursor ${JSON.stringify(cursor)}: expected a non-negative integer string`,
-    });
-  }
-  return value;
-}
-
-/** Parse the journal's bare NDJSON records, skipping human note lines. */
-function parseJournalRecords(command: string, raw: string): BdJournalRecord[] {
-  const records: BdJournalRecord[] = [];
-  // Records carry whole issues: name a bad one by its place, not its text.
-  const where = (): string => {
-    const last = records.at(-1);
-    return last === undefined ? "the first read" : `after seq ${last.seq}`;
-  };
-  for (const line of raw.split("\n")) {
-    const text = line.trim();
-    if (text === "" || !text.startsWith("{")) continue;
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(text);
-    } catch {
-      throw corrupt(
-        command,
-        command,
-        `unparseable journal record (${where()})`,
-      );
-    }
-    const row = asRecord(parsed);
-    if (!row) {
-      throw corrupt(
-        command,
-        command,
-        `unparseable journal record (${where()})`,
-      );
-    }
-    const seq = typeof row.seq === "number" ? row.seq : null;
-    const ts = typeof row.ts === "string" ? row.ts : null;
-    const op = typeof row.op === "string" ? row.op : null;
-    const issueId = typeof row.issue_id === "string" ? row.issue_id : null;
-    const actor = typeof row.actor === "string" ? row.actor : "";
-    if (seq === null || ts === null || op === null || issueId === null) {
-      throw corrupt(
-        command,
-        command,
-        `journal record missing seq/ts/op/issue_id (${where()})`,
-      );
-    }
-    records.push({
-      seq,
-      ts,
-      op,
-      issueId,
-      actor,
-      // The issue snapshot bd attaches, kept as it came (an object today, a
-      // JSON string tolerated): rows carry their own label state, which is
-      // what replayed event walks classify from.
-      issue: row.issue ?? null,
-    });
-  }
-  records.sort((a, b) => a.seq - b.seq);
-  return records;
-}
-
-/** Verbs that append a record to the events journal when journaling is active. */
-const JOURNALED_WRITE_VERBS = new Set([
-  "create",
-  "update",
-  "close",
-  "reopen",
-  "delete",
-  "comment",
-  "unclaim",
-  "batch",
-]);
-
-function isJournaledWrite(
-  args: readonly string[],
-  options: {
-    extraEnv?: Readonly<Record<string, string>>;
-    omitEnv?: readonly string[];
-  },
-  defaultJournal: boolean,
-): boolean {
-  if (options.omitEnv?.includes("BD_EVENTS_JOURNAL")) return false;
-  if (!defaultJournal && options.extraEnv?.BD_EVENTS_JOURNAL !== "1") {
-    return false;
-  }
-  const [verb, sub] = args;
-  if (verb === undefined) return false;
-  if (JOURNALED_WRITE_VERBS.has(verb)) return true;
-  if (verb === "dep" && (sub === "add" || sub === "remove")) return true;
-  if (verb === "label" && (sub === "add" || sub === "remove")) return true;
-  return false;
+function joinChunks(chunks: string[]): string {
+  if (chunks.length === 0) return "";
+  if (chunks.length === 1) return chunks[0]!;
+  return chunks.join("");
 }
 
 /**
@@ -545,6 +151,7 @@ function isJournaledWrite(
  */
 export class BdTransport {
   readonly #dir: string;
+  readonly #beadsDir: string;
   readonly #actor: string;
   readonly #bin: string;
   readonly #brBin: string;
@@ -552,6 +159,9 @@ export class BdTransport {
   #engine: Engine | null = null;
   /** The br engine's journal reader cache, kept for this transport's life. */
   readonly #brJournal: JournalCache = createJournalCache();
+  readonly #brExec: BrExec;
+  #brEnginePlain: BrEngine | null = null;
+  #brEngineJournal: BrEngine | null = null;
   readonly #timeoutMs: number;
   readonly #journal: boolean;
   /**
@@ -595,6 +205,13 @@ export class BdTransport {
   }
 
   #notifyWrite(): void {
+    const size = this.#writeListeners.size;
+    if (size === 0) return;
+    if (size === 1) {
+      const only = this.#writeListeners.values().next().value;
+      only?.();
+      return;
+    }
     for (const listener of [...this.#writeListeners]) listener();
   }
 
@@ -606,12 +223,23 @@ export class BdTransport {
       throw new TypeError("BdTransport requires an actor identity");
     }
     this.#dir = options.dir;
+    this.#beadsDir = join(options.dir, ".beads");
     this.#actor = options.actor;
     this.#bin = options.bin ?? "bd";
     this.#brBin = options.brBin ?? "br";
     this.#engineChoice = options.engine ?? "auto";
     this.#timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     this.#journal = options.journal ?? false;
+    this.#brExec = (brArgs) => this.#exec(brArgs, {}, [], this.#brBin);
+  }
+
+  /**
+   * The engine this transport drives: fixed by the `engine` option, or read
+   * off the tracker at the first call for `auto`.
+   */
+  get engine(): Engine {
+    this.#engine ??= resolveEngine(this.#engineChoice, this.#dir);
+    return this.#engine;
   }
 
   /**
@@ -628,15 +256,6 @@ export class BdTransport {
    * op has run: a short bounded retry is safe for reads and writes alike.
    * Every other classification keeps its one-shot semantics.
    */
-  /**
-   * The engine this transport drives: fixed by the `engine` option, or read
-   * off the tracker at the first call for `auto`.
-   */
-  get engine(): Engine {
-    this.#engine ??= resolveEngine(this.#engineChoice, this.#dir);
-    return this.#engine;
-  }
-
   async run(
     args: readonly string[],
     options: {
@@ -645,27 +264,20 @@ export class BdTransport {
       omitEnv?: readonly string[];
     } = {},
   ): Promise<BdResult> {
-    const command = ["bd", ...args].join(" ");
-    if (args.some((arg) => arg.includes("\0"))) {
-      throw new BdArgumentError({
-        command,
-        message: `${commandLabel(args)}: the input carries a NUL byte, which no command argument can hold`,
-      });
+    for (let i = 0; i < args.length; i += 1) {
+      if (args[i]!.includes("\0")) {
+        throw new BdArgumentError({
+          command: formatCommand(args),
+          message: `${commandLabel(args)}: the input carries a NUL byte, which no command argument can hold`,
+        });
+      }
     }
     if (this.engine === "br") {
-      const result = this.#classify(
-        args,
-        command,
-        await this.#runBr(args, options),
-      );
-      // On br, appendJournal notifies #brJournalUnsub directly when a write
-      // appends to the journal; also notify if any listener was added without
-      // hitting appendJournal (no-op when none are attached).
-      return result;
+      return this.#classify(args, await this.#runBr(args, options));
     }
     for (let attempt = 0; ; attempt += 1) {
       try {
-        const result = await this.#attempt(args, command, options);
+        const result = await this.#attempt(args, options);
         if (
           this.#writeListeners.size > 0 &&
           isJournaledWrite(args, options, this.#journal)
@@ -679,9 +291,7 @@ export class BdTransport {
           // An exit bd chose, judged on its own words: a call we killed may
           // have written, whatever text it carried.
           error.exitCode !== null &&
-          /database is locked by another dolt process/i.test(
-            `${error.stdout}\n${error.stderr}`,
-          );
+          (DOLT_LOCK_RE.test(error.stderr) || DOLT_LOCK_RE.test(error.stdout));
         if (!locked || attempt >= LOCK_ATTEMPTS - 1) throw error;
         // Exponential hops with jitter, capped: the attempts also space
         // themselves by the engine start each one pays, so the jitter only
@@ -699,7 +309,6 @@ export class BdTransport {
   /** One spawn-and-classify attempt, shared by the lock-retry loop. */
   async #attempt(
     args: readonly string[],
-    command: string,
     options: {
       extraEnv?: Readonly<Record<string, string>>;
       omitEnv?: readonly string[];
@@ -710,7 +319,37 @@ export class BdTransport {
       options.extraEnv ?? {},
       options.omitEnv ?? [],
     );
-    return this.#classify(args, command, outcome);
+    return this.#classify(args, outcome);
+  }
+
+  #getBrEngine(actor: string, journal: boolean): BrEngine {
+    if (actor === this.#actor) {
+      if (journal) {
+        this.#brEngineJournal ??= new BrEngine({
+          dir: this.#dir,
+          actor: this.#actor,
+          journal: true,
+          journalCache: this.#brJournal,
+          exec: this.#brExec,
+        });
+        return this.#brEngineJournal;
+      }
+      this.#brEnginePlain ??= new BrEngine({
+        dir: this.#dir,
+        actor: this.#actor,
+        journal: false,
+        journalCache: this.#brJournal,
+        exec: this.#brExec,
+      });
+      return this.#brEnginePlain;
+    }
+    return new BrEngine({
+      dir: this.#dir,
+      actor,
+      journal,
+      journalCache: this.#brJournal,
+      exec: this.#brExec,
+    });
   }
 
   /**
@@ -726,39 +365,31 @@ export class BdTransport {
       omitEnv?: readonly string[];
     },
   ): Promise<ExecOutcome> {
-    const omitted = options.omitEnv ?? [];
+    const omitted = options.omitEnv;
     const journal =
-      !omitted.includes("BD_EVENTS_JOURNAL") &&
+      !(omitted !== undefined && omitted.includes("BD_EVENTS_JOURNAL")) &&
       (this.#journal || options.extraEnv?.BD_EVENTS_JOURNAL === "1");
-    const engine = new BrEngine({
-      dir: this.#dir,
-      // A per-call BEADS_ACTOR names who writes, as it does for bd.
-      actor: options.extraEnv?.BEADS_ACTOR ?? this.#actor,
-      journal,
-      journalCache: this.#brJournal,
-      exec: (brArgs) => this.#exec(brArgs, {}, [], this.#brBin),
-    });
+    // A per-call BEADS_ACTOR names who writes, as it does for bd.
+    const actor = options.extraEnv?.BEADS_ACTOR ?? this.#actor;
+    const engine = this.#getBrEngine(actor, journal);
     try {
       return await engine.run(args);
     } catch (error) {
       // The engine's own files (its journal, its lock) failed under it.
       if (error instanceof BdError) throw error;
       throw new BdTransportError({
-        command: ["bd", ...args].join(" "),
+        command: formatCommand(args),
         message: `${commandLabel(args)}: the br engine failed: ${error instanceof Error ? error.message : String(error)}`,
       });
     }
   }
 
   /** Turn one finished invocation into its result or its typed error. */
-  #classify(
-    args: readonly string[],
-    command: string,
-    outcome: ExecOutcome,
-  ): BdResult {
-    const label = commandLabel(args);
+  #classify(args: readonly string[], outcome: ExecOutcome): BdResult {
     switch (outcome.kind) {
-      case "spawn-error":
+      case "spawn-error": {
+        const command = formatCommand(args);
+        const label = commandLabel(args);
         if ((outcome.error as NodeJS.ErrnoException).code === "E2BIG") {
           throw new BdArgumentError({
             command,
@@ -779,21 +410,22 @@ export class BdTransport {
           stderr: outcome.stderr,
           message: `${label}: ${outcome.error.message}`,
         });
+      }
       case "timeout":
         throw new BdTransportError({
-          command,
+          command: formatCommand(args),
           stdout: outcome.stdout,
           stderr: outcome.stderr,
-          message: `${label} timed out after ${this.#timeoutMs}ms (sent SIGTERM, then SIGKILL to the process group)`,
+          message: `${commandLabel(args)} timed out after ${this.#timeoutMs}ms (sent SIGTERM, then SIGKILL to the process group)`,
         });
       case "signal":
         throw new BdCrashError({
-          command,
+          command: formatCommand(args),
           exitCode: null,
           stdout: outcome.stdout,
           stderr: outcome.stderr,
           signal: outcome.signal,
-          message: `${label} was killed by signal ${outcome.signal}`,
+          message: `${commandLabel(args)} was killed by signal ${outcome.signal}`,
         });
       case "exit":
         if (outcome.code !== 0) {
@@ -813,8 +445,8 @@ export class BdTransport {
     ) {
       // Read as data this would be an empty tracker.
       throw corrupt(
-        command,
-        label,
+        formatCommand(args),
+        commandLabel(args),
         `expected JSON, got ${outcome.stdout.length} characters that don't parse`,
       );
     }
@@ -1017,7 +649,7 @@ export class BdTransport {
       // an ambient BEADS_DIR would redirect to another tracker, and leaving it
       // unset lets bd walk up parent directories to an ancestor `.beads` when
       // `this.#dir/.beads` is missing or unreadable.
-      BEADS_DIR: join(this.#dir, ".beads"),
+      BEADS_DIR: this.#beadsDir,
       ...(this.#journal ? { BD_EVENTS_JOURNAL: "1" } : {}),
       ...extraEnv,
     };
@@ -1052,19 +684,19 @@ export class BdTransport {
         });
         return;
       }
-      let stdout = "";
-      let stderr = "";
+      const stdoutChunks: string[] = [];
+      const stderrChunks: string[] = [];
       let settled = false;
       let timedOut = false;
       let timer: NodeJS.Timeout | undefined;
       let killTimer: NodeJS.Timeout | undefined;
       child.stdout.setEncoding("utf8");
       child.stdout.on("data", (chunk: string) => {
-        stdout += chunk;
+        stdoutChunks.push(chunk);
       });
       child.stderr.setEncoding("utf8");
       child.stderr.on("data", (chunk: string) => {
-        stderr += chunk;
+        stderrChunks.push(chunk);
       });
       const finish = (outcome: ExecOutcome): void => {
         if (settled) return;
@@ -1074,9 +706,16 @@ export class BdTransport {
         resolve(outcome);
       };
       child.on("error", (error: Error) => {
-        finish({ kind: "spawn-error", error, stdout, stderr });
+        finish({
+          kind: "spawn-error",
+          error,
+          stdout: joinChunks(stdoutChunks),
+          stderr: joinChunks(stderrChunks),
+        });
       });
       child.on("close", (code, signal) => {
+        const stdout = joinChunks(stdoutChunks);
+        const stderr = joinChunks(stderrChunks);
         if (timedOut) {
           finish({ kind: "timeout", stdout, stderr });
         } else if (code === null && signal !== null) {
@@ -1101,7 +740,11 @@ export class BdTransport {
           killTimer = setTimeout(() => {
             child.stdout.destroy();
             child.stderr.destroy();
-            finish({ kind: "timeout", stdout, stderr });
+            finish({
+              kind: "timeout",
+              stdout: joinChunks(stdoutChunks),
+              stderr: joinChunks(stderrChunks),
+            });
           }, KILL_GRACE_MS);
         }, KILL_GRACE_MS);
       }, this.#timeoutMs);
