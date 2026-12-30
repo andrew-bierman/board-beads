@@ -20,3 +20,9 @@ export {
 } from "./bridge/bridge.ts";
 export { type BridgeState, fileState, memoryState } from "./bridge/state.ts";
 export { boardAt } from "./bridge/connect.ts";
+export {
+  type WakeByUrlOptions,
+  type WakeByUrlPayload,
+  type WakeDeliveryError,
+  verifyWakeSignature,
+} from "./routes/watchers/wake-url.ts";
