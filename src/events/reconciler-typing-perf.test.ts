@@ -11,6 +11,7 @@ import type { BoardStore } from "../routes/threads.ts";
 import { createTypingRoutes } from "../routes/typing.ts";
 import { createLeaseTimers } from "../tasks/leases.ts";
 import { decodeTaskRecord, holdableByEdit } from "../tasks/record.ts";
+import { createEventPoller } from "./poller.ts";
 import { createReconciler } from "./reconciler.ts";
 
 describe("reconciler, typing, and profiles hot paths", () => {
@@ -87,6 +88,128 @@ describe("reconciler, typing, and profiles hot paths", () => {
     expect(writes).toHaveLength(1);
     expect(writes[0]?.[0]).toBe("update");
     expect(writes[0]?.[1]).toBe("bd-1");
+  });
+
+  test("reconciler does not stamp a write the backend made before the poller's first read", async () => {
+    const codec = createMetadataCodec();
+    let rows: Record<string, unknown>[] = [];
+    let journalRows: {
+      seq: number;
+      ts: string;
+      op: string;
+      issueId: string;
+      actor: string;
+      issue: Record<string, unknown>;
+    }[] = [];
+    let releaseProbe!: () => void;
+    let probeStarted!: () => void;
+    const probeInFlight = new Promise<void>((resolve) => {
+      probeStarted = resolve;
+    });
+    const probeGate = new Promise<void>((resolve) => {
+      releaseProbe = resolve;
+    });
+    let firstTail = true;
+
+    const poller = createEventPoller({
+      cadenceMs: 60_000,
+      loadMessage: async () => null,
+      tail: async (cursor) => {
+        if (firstTail) {
+          firstTail = false;
+          probeStarted();
+          await probeGate;
+        }
+        const since = Number(cursor);
+        const events = journalRows.filter((row) => row.seq > since);
+        const head = journalRows.at(-1)?.seq ?? since;
+        return { kind: "records", events, cursor: String(head) };
+      },
+    });
+
+    const writes: string[][] = [];
+    const reconciler = createReconciler({
+      codec,
+      systemActor: "board-beads",
+      poller,
+      intervalMs: 60_000,
+      read: async () => ({
+        code: 0,
+        stdout: "",
+        stderr: "",
+        raw: "",
+        data: rows,
+      }),
+      run: async (args) => {
+        writes.push(args);
+        return { code: 0, stdout: "", stderr: "", raw: "", data: null };
+      },
+    });
+
+    try {
+      poller.start();
+      await probeInFlight;
+      reconciler.start();
+      // Let reconciler's initial pass start while the poller probe is still in flight.
+      await new Promise((resolve) => setTimeout(resolve, 20));
+
+      // Backend writes post 0 and reacts to it before the poller's probe finishes.
+      const postWithReaction = {
+        id: "bd-1",
+        title: "post 0",
+        description: "post 0",
+        status: "open",
+        assignee: "",
+        labels: [],
+        metadata: {
+          "bb.role": "message",
+          "bb.channel": "ops",
+          "bb.reactions": { eyes: ["board:client"] },
+          "bb.revision": 1,
+          "bb.version": 2,
+        },
+      };
+      rows = [postWithReaction];
+      journalRows = [
+        {
+          seq: 1,
+          ts: "2026-01-01T00:00:00Z",
+          op: "create",
+          issueId: "bd-1",
+          actor: "board:client",
+          issue: {
+            ...postWithReaction,
+            metadata: {
+              "bb.role": "message",
+              "bb.channel": "ops",
+              "bb.version": 1,
+            },
+          },
+        },
+        {
+          seq: 2,
+          ts: "2026-01-01T00:00:00Z",
+          op: "update",
+          issueId: "bd-1",
+          actor: "board:client",
+          issue: postWithReaction,
+        },
+      ];
+
+      // Now the initial probe finishes and returns both rows, advancing checkpoint to 2.
+      releaseProbe();
+      await reconciler.tick();
+      await poller.tick();
+
+      // Two passes spaced past SETTLE_MS must not stamp the backend's own write.
+      await reconciler.tick();
+      await new Promise((resolve) => setTimeout(resolve, 1_050));
+      expect(await reconciler.tick()).toBe(0);
+      expect(writes).toEqual([]);
+    } finally {
+      reconciler.stop();
+      await poller.stop();
+    }
   });
 
   test("typing routes share unfiltered cursor cache, track earliest expiry, and clear on post", async () => {
