@@ -36,6 +36,7 @@ import { createSyncRoutes } from "./routes/sync.ts";
 import { createTaskRoutes } from "./routes/tasks.ts";
 import { createTypingRoutes } from "./routes/typing.ts";
 import { createWatcherRoutes } from "./routes/watchers.ts";
+import type { WakeByUrlOptions } from "./routes/watchers/wake-url.ts";
 import {
   createBoardStore,
   threadsRoutes,
@@ -61,6 +62,12 @@ export interface BeadsBackendOptions extends BoardStoreOptions {
    * for git.
    */
   blob?: BlobStore;
+  /**
+   * Opt-in webhook wake-up delivery (`POST <url>/wake`) for watcher
+   * registrations that supply a `url`. Omitted (or `false`) preserves the
+   * default 501 `no_wake_by_url` response; `wake_by_path` always stays 501.
+   */
+  wakeByUrl?: boolean | WakeByUrlOptions;
 }
 
 /**
@@ -168,7 +175,10 @@ export function beads(options: BeadsBackendOptions): BeadsBackend {
     store,
     attachments: files.attachments,
   });
-  const watchers = createWatcherRoutes({ store });
+  const watchers = createWatcherRoutes({
+    store,
+    wakeByUrl: options.wakeByUrl,
+  });
   const sync = createSyncRoutes({ store, attachments: files.attachments });
   // The schema registry: the definitions board() holds blocks against.
   const schemas = createSchemaRoutes({ store });

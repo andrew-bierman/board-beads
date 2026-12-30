@@ -6,10 +6,10 @@
  *   - `register` replaces the principal's registration with compiled tails
  *     (each tail's filter flags are parsed here, backend-side, at register
  *     time, so a hostile tail is refused with its watcher named). At most 32
- *     watchers one registration holds. Wake-by-path and wake-by-url answer
- *     501 `no_wake_by_path` / `no_wake_by_url`: this board wakes nothing —
- *     its discovery deliberately omits `wake_by_path` — so every registrant
- *     pulls.
+ *     watchers one registration holds. Wake-by-path always answers 501
+ *     `no_wake_by_path` (discovery omits `wake_by_path`). Wake-by-url also
+ *     answers 501 `no_wake_by_url` by default, or validates & dispatches
+ *     bounded HTTPS webhook wake-ups when `beads({ wakeByUrl })` is enabled.
  *   - a consumer loop over the same journal the event feed reads (the
  *     transport's typed read, classified through the model's translator and
  *     loader) matches every live registration's compiled tails — and, for a
@@ -69,6 +69,11 @@ import {
   tailMatches,
   type CompiledTail,
 } from "./watchers/tails.ts";
+import {
+  createWakeDispatcher,
+  normalizeWakeByUrlOptions,
+  type WakeByUrlOptions,
+} from "./watchers/wake-url.ts";
 
 /** How many watchers one registration may hold (the protocol's own bound). */
 export const REGISTERED_WATCHERS_MAX: number = 32;
@@ -107,6 +112,8 @@ export interface WatcherRouteDeps {
   store: BoardStore;
   /** Journal re-read cadence for the matcher (ms); tests may tighten it. */
   cadenceMs?: number;
+  /** Opt-in webhook wake-up delivery for registrations with a `url`. */
+  wakeByUrl?: boolean | WakeByUrlOptions;
 }
 
 export interface WatcherRoutes {
@@ -222,6 +229,8 @@ interface RegistrationData {
   hash: string;
   /** The journal seq the registration starts matching at. */
   since: string;
+  /** Normalized base URL for opt-in `POST <url>/wake`, or null when pulling. */
+  url: string | null;
 }
 
 function asRegistration(
@@ -266,6 +275,7 @@ function asRegistration(
     sync,
     hash: data.hash,
     since: data.since,
+    url: typeof data.url === "string" && data.url.length > 0 ? data.url : null,
   };
 }
 
@@ -308,13 +318,16 @@ function viewOf(data: RegistrationData): RegistrationView {
     ) as RegistrationData["watch"],
     sync: data.sync.map((entry) => ({ ...entry })),
     hash: data.hash,
-    url: null,
+    url: data.url,
   };
 }
 
 export function createWatcherRoutes(deps: WatcherRouteDeps): WatcherRoutes {
   const store = deps.store;
   const state: PersistedStore = createPersistedStore(store);
+  const resolvedWake = normalizeWakeByUrlOptions(deps.wakeByUrl);
+  const wakeDispatcher =
+    resolvedWake === null ? null : createWakeDispatcher(resolvedWake);
   const principalKeyOf = (who: RouteCaller): string => who.principalId;
 
   /**
@@ -631,6 +644,7 @@ export function createWatcherRoutes(deps: WatcherRouteDeps): WatcherRoutes {
       let rootLabels: Readonly<Record<string, string>> | null = null;
       const pendingBatch: {
         dedupe: string;
+        registration: RegistrationData;
         entry: { key: string; data: Record<string, JsonValue> };
       }[] = [];
       for (const { data } of liveRegistrations) {
@@ -656,15 +670,30 @@ export function createWatcherRoutes(deps: WatcherRouteDeps): WatcherRoutes {
           if (issuedKeys.has(dedupe)) continue;
           pendingBatch.push({
             dedupe,
+            registration: data,
             entry: matchEntry(data.owner, id, event, dedupe),
           });
         }
       }
+      const wakeCounts = new Map<
+        string,
+        { registration: RegistrationData; count: number }
+      >();
+      const noteLanded = (registration: RegistrationData): void => {
+        if (wakeDispatcher === null || registration.url === null) return;
+        const existing = wakeCounts.get(registration.owner);
+        if (existing === undefined) {
+          wakeCounts.set(registration.owner, { registration, count: 1 });
+        } else {
+          existing.count += 1;
+        }
+      };
       if (pendingBatch.length === 1) {
         const only = pendingBatch[0]!;
         try {
           await state.put("match", only.entry.key, only.entry.data);
           issuedKeys.add(only.dedupe);
+          noteLanded(only.registration);
         } catch (error) {
           if (!(error instanceof HttpError && error.status === 400)) {
             owed = true;
@@ -680,18 +709,35 @@ export function createWatcherRoutes(deps: WatcherRouteDeps): WatcherRoutes {
             "match",
             pendingBatch.map((one) => one.entry),
           );
-          for (const one of pendingBatch) issuedKeys.add(one.dedupe);
+          for (const one of pendingBatch) {
+            issuedKeys.add(one.dedupe);
+            noteLanded(one.registration);
+          }
         } catch {
           for (const one of pendingBatch) {
             try {
               await state.put("match", one.entry.key, one.entry.data);
+              issuedKeys.add(one.dedupe);
+              noteLanded(one.registration);
             } catch (error) {
               if (!(error instanceof HttpError && error.status === 400)) {
                 owed = true;
                 continue;
               }
+              issuedKeys.add(one.dedupe);
             }
-            issuedKeys.add(one.dedupe);
+          }
+        }
+      }
+      if (wakeDispatcher !== null && wakeCounts.size > 0) {
+        for (const { registration, count } of wakeCounts.values()) {
+          if (registration.url !== null) {
+            wakeDispatcher.notify({
+              owner: registration.owner,
+              url: registration.url,
+              hash: registration.hash,
+              matches: count,
+            });
           }
         }
       }
@@ -719,9 +765,9 @@ export function createWatcherRoutes(deps: WatcherRouteDeps): WatcherRoutes {
     },
 
     /**
-     * Register: replaces the principal's registration. Wake-by-path and
-     * wake-by-url answer their 501s — this board wakes nothing, and its
-     * discovery omits `wake_by_path` to say so.
+     * Register: replaces the principal's registration. Wake-by-path always
+     * answers 501 `no_wake_by_path` (discovery omits `wake_by_path`).
+     * Wake-by-url answers 501 `no_wake_by_url` unless `wakeByUrl` is opted in.
      */
     async register(caller, input) {
       await store.ensureReady();
@@ -745,12 +791,21 @@ export function createWatcherRoutes(deps: WatcherRouteDeps): WatcherRoutes {
           "this board wakes nothing by path: pull your matches instead",
         );
       }
-      if (typeof body.url === "string" && body.url.length > 0) {
-        throw new HttpError(
-          501,
-          "no_wake_by_url",
-          "this board wakes nothing by url: pull your matches instead",
-        );
+      let wakeUrl: string | null = null;
+      if (body.url !== undefined && body.url !== null) {
+        if (typeof body.url !== "string") {
+          throw badRequest("url must be a string", "invalid_wake_url");
+        }
+        if (body.url.length > 0) {
+          if (wakeDispatcher === null) {
+            throw new HttpError(
+              501,
+              "no_wake_by_url",
+              "this board wakes nothing by url: pull your matches instead",
+            );
+          }
+          wakeUrl = await wakeDispatcher.validateUrl(body.url);
+        }
       }
       if (
         body.watch === null ||
@@ -842,6 +897,7 @@ export function createWatcherRoutes(deps: WatcherRouteDeps): WatcherRoutes {
         sync,
         hash,
         since,
+        url: wakeUrl,
       };
       await state.put(
         "registration",
@@ -1033,6 +1089,7 @@ export function createWatcherRoutes(deps: WatcherRouteDeps): WatcherRoutes {
     ready: ensureStarted,
     stop: () => {
       stopped = true;
+      wakeDispatcher?.stop();
       stopOnWrite?.();
       stopOnWrite = null;
       if (timer !== undefined) {
