@@ -11,7 +11,33 @@
  * and a label that needs no escaping is stored unchanged.
  */
 
-const PLAIN = /^[A-Za-z0-9:-]$/;
+const PLAIN_ASCII = (() => {
+  const table = new Uint8Array(128);
+  const plain =
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789:-";
+  for (let i = 0; i < plain.length; i += 1) {
+    table[plain.charCodeAt(i)] = 1;
+  }
+  return table;
+})();
+
+const HEX_LOWER_ESCAPE = Array.from(
+  { length: 256 },
+  (_, byte) => `_${byte.toString(16).padStart(2, "0")}`,
+);
+
+const ASCII_CHARS = Array.from({ length: 128 }, (_, code) =>
+  String.fromCharCode(code),
+);
+
+const UTF8_ENCODER = new TextEncoder();
+const UTF8_FATAL_DECODER = new TextDecoder("utf-8", { fatal: true });
+
+function hexNibbleLower(code: number): number {
+  if (code >= 0x30 && code <= 0x39) return code - 0x30;
+  if (code >= 0x61 && code <= 0x66) return code - 0x61 + 10;
+  return -1;
+}
 
 /** The longest label br stores. */
 export const BR_LABEL_MAX = 50;
@@ -21,22 +47,89 @@ export const BR_LABEL_MAX = 50;
  * deep channel, a long value) is kept beside the issue's metadata instead.
  */
 export function fitsBrLabel(label: string): boolean {
-  return encodeBrLabel(label).length <= BR_LABEL_MAX;
+  let encodedLen = 0;
+  for (let i = 0; i < label.length; i += 1) {
+    const code = label.charCodeAt(i);
+    if (code < 0x80) {
+      encodedLen += PLAIN_ASCII[code] === 1 ? 1 : 3;
+    } else if (code < 0x800) {
+      encodedLen += 6;
+    } else if (code >= 0xd800 && code <= 0xdbff && i + 1 < label.length) {
+      const next = label.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        encodedLen += 12;
+        i += 1;
+      } else {
+        encodedLen += 9;
+      }
+    } else {
+      encodedLen += 9;
+    }
+    if (encodedLen > BR_LABEL_MAX) return false;
+  }
+  return true;
 }
 
 /** The br spelling of a bd label. */
 export function encodeBrLabel(label: string): string {
-  let out = "";
-  for (const char of label) {
-    if (PLAIN.test(char)) {
-      out += char;
+  let firstEscape = -1;
+  for (let i = 0; i < label.length; i += 1) {
+    const code = label.charCodeAt(i);
+    if (code >= 0x80 || PLAIN_ASCII[code] === 0) {
+      firstEscape = i;
+      break;
+    }
+  }
+  if (firstEscape === -1) return label;
+
+  let out = firstEscape > 0 ? label.slice(0, firstEscape) : "";
+  for (let i = firstEscape; i < label.length; i += 1) {
+    const code = label.charCodeAt(i);
+    if (code < 0x80) {
+      out +=
+        PLAIN_ASCII[code] === 1 ? ASCII_CHARS[code]! : HEX_LOWER_ESCAPE[code]!;
       continue;
     }
-    for (const byte of new TextEncoder().encode(char)) {
-      out += `_${byte.toString(16).padStart(2, "0")}`;
+    let ch = label[i]!;
+    if (code >= 0xd800 && code <= 0xdbff && i + 1 < label.length) {
+      const next = label.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        ch = label.slice(i, i + 2);
+        i += 1;
+      }
+    }
+    const bytes = UTF8_ENCODER.encode(ch);
+    for (let b = 0; b < bytes.length; b += 1) {
+      out += HEX_LOWER_ESCAPE[bytes[b]!]!;
     }
   }
   return out;
+}
+
+function decodeBrLabelUtf8(stored: string): string {
+  const bytes = new Uint8Array(stored.length);
+  let write = 0;
+  for (let i = 0; i < stored.length;) {
+    const code = stored.charCodeAt(i);
+    if (code === 0x5f) {
+      if (i + 2 >= stored.length) return stored;
+      const hi = hexNibbleLower(stored.charCodeAt(i + 1));
+      const lo = hexNibbleLower(stored.charCodeAt(i + 2));
+      if (hi < 0 || lo < 0) return stored;
+      bytes[write] = (hi << 4) | lo;
+      write += 1;
+      i += 3;
+      continue;
+    }
+    bytes[write] = code;
+    write += 1;
+    i += 1;
+  }
+  try {
+    return UTF8_FATAL_DECODER.decode(bytes.subarray(0, write));
+  } catch {
+    return stored;
+  }
 }
 
 /**
@@ -45,25 +138,40 @@ export function encodeBrLabel(label: string): string {
  * label is never lost or misread as one of ours.
  */
 export function decodeBrLabel(stored: string): string {
-  if (!stored.includes("_")) return stored;
-  const bytes: number[] = [];
-  for (let i = 0; i < stored.length;) {
-    const char = stored[i]!;
-    if (char === "_") {
-      const hex = stored.slice(i + 1, i + 3);
-      if (!/^[0-9a-f]{2}$/.test(hex)) return stored;
-      bytes.push(Number.parseInt(hex, 16));
+  const firstUnderscore = stored.indexOf("_");
+  if (firstUnderscore === -1) return stored;
+
+  // Fast ASCII path: 99.9% of labels (e.g. `bb_2echannel_3dgeneral`) contain only
+  // ASCII chars and ASCII hex escapes (`< 0x80`), requiring zero TypedArray or TextDecoder calls.
+  for (let p = 0; p < firstUnderscore; p += 1) {
+    if (stored.charCodeAt(p) >= 0x80) return decodeBrLabelUtf8(stored);
+  }
+
+  let out = firstUnderscore > 0 ? stored.slice(0, firstUnderscore) : "";
+  let plainStart = -1;
+  for (let i = firstUnderscore; i < stored.length;) {
+    const code = stored.charCodeAt(i);
+    if (code === 0x5f) {
+      if (plainStart !== -1) {
+        out += stored.slice(plainStart, i);
+        plainStart = -1;
+      }
+      if (i + 2 >= stored.length) return stored;
+      const hi = hexNibbleLower(stored.charCodeAt(i + 1));
+      const lo = hexNibbleLower(stored.charCodeAt(i + 2));
+      if (hi < 0 || lo < 0) return stored;
+      const byte = (hi << 4) | lo;
+      if (byte >= 0x80) return decodeBrLabelUtf8(stored);
+      out += ASCII_CHARS[byte]!;
       i += 3;
       continue;
     }
-    bytes.push(char.charCodeAt(0));
+    if (code >= 0x80) return decodeBrLabelUtf8(stored);
+    if (plainStart === -1) plainStart = i;
     i += 1;
   }
-  try {
-    return new TextDecoder("utf-8", { fatal: true }).decode(
-      new Uint8Array(bytes),
-    );
-  } catch {
-    return stored;
+  if (plainStart !== -1) {
+    out += stored.slice(plainStart);
   }
+  return out;
 }

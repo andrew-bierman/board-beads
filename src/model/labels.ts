@@ -32,6 +32,7 @@ export function isAuthorLabel(name: string): boolean {
 export function createLabels(options?: { namespace?: string }): LabelsApi {
   const namespace = options?.namespace ?? "bb";
   const ownPrefix = `${namespace}.`;
+  const ownPrefixHasEq = ownPrefix.includes("=");
 
   const isOwnLabel = (name: string): boolean => name.startsWith(ownPrefix);
 
@@ -76,11 +77,14 @@ export function createLabels(options?: { namespace?: string }): LabelsApi {
     const labels: Record<string, string> = {};
     for (let i = 0; i < bdLabels.length; i += 1) {
       const bdLabel = bdLabels[i]!;
+      // Fast-path skip internal namespace labels (e.g. `bb.channel=...`, `bb.seq=...`)
+      // before scanning for `=` or slicing name/value substrings.
+      if (!ownPrefixHasEq && bdLabel.startsWith(ownPrefix)) continue;
       const eq = bdLabel.indexOf("=");
       const name = eq === -1 ? bdLabel : bdLabel.slice(0, eq);
-      const value = eq === -1 ? "" : bdLabel.slice(eq + 1);
-      if (isOwnLabel(name)) continue;
+      if (ownPrefixHasEq && isOwnLabel(name)) continue;
       if (name.length > 0) {
+        const value = eq === -1 ? "" : bdLabel.slice(eq + 1);
         // Own-property write only needed for `__proto__`, which otherwise sets
         // the prototype instead of an own key.
         if (name === "__proto__") {
@@ -129,13 +133,18 @@ export function guardLabelWrite(
       ? { code: "invalid_label", label: encoded }
       : null;
   };
-  for (const [name, value] of Object.entries(write.set ?? {})) {
-    const refusal = check(name, value);
-    if (refusal !== null) return refusal;
+  if (write.set !== undefined) {
+    for (const name in write.set) {
+      if (!Object.hasOwn(write.set, name)) continue;
+      const refusal = check(name, write.set[name]!);
+      if (refusal !== null) return refusal;
+    }
   }
-  for (const name of write.unset ?? []) {
-    const refusal = check(name, "");
-    if (refusal !== null) return refusal;
+  if (write.unset !== undefined) {
+    for (let i = 0; i < write.unset.length; i += 1) {
+      const refusal = check(write.unset[i]!, "");
+      if (refusal !== null) return refusal;
+    }
   }
   return null;
 }
