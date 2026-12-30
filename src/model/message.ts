@@ -88,6 +88,8 @@ export interface ViewDeps {
   authorFor: (slug: string | null) => MessageAuthorIdentity | null;
   /** The issue's bd label strings (`bd label list`), when already fetched. */
   bdLabels?: readonly string[];
+  /** Already-decoded message metadata, when the caller decoded it during row load. */
+  decodedMeta?: MessageMeta;
 }
 
 /**
@@ -101,9 +103,14 @@ export function issueToMessage(
   deps: ViewDeps,
 ): ReadResult<MessageView> {
   if (issue === null) return NOT_FOUND;
-  const decoded = deps.codec.decode(issue.metadata);
-  if (!decoded.ok || decoded.value.role !== "message") return NOT_FOUND;
-  const meta: MessageMeta = decoded.value;
+  let meta: MessageMeta;
+  if (deps.decodedMeta !== undefined) {
+    meta = deps.decodedMeta;
+  } else {
+    const decoded = deps.codec.decode(issue.metadata);
+    if (!decoded.ok || decoded.value.role !== "message") return NOT_FOUND;
+    meta = decoded.value;
+  }
 
   const isRoot = meta.thread === issue.id;
   const creator = creatorOf(
@@ -238,8 +245,14 @@ export async function probeRepliesTo(run: BdRunFn): Promise<ThreadCapability> {
   }
   const childId = replied.stdout.trim();
   const dep = await run(repliesToDepArgs(childId, parentId));
-  // Cleanup is best-effort: the probe must never leave its temp issues behind when it can help it.
-  await run(["delete", childId, "--force"]).catch(() => undefined);
-  await run(["delete", parentId, "--force"]).catch(() => undefined);
+  // Cleanup is best-effort: delete both throwaway issues in one invocation,
+  // falling back to individual deletes if a tracker refuses multi-id delete.
+  const cleaned = await run(["delete", childId, parentId, "--force"]).catch(
+    () => ({ code: 1, stdout: "", stderr: "" }),
+  );
+  if (cleaned.code !== 0) {
+    await run(["delete", childId, "--force"]).catch(() => undefined);
+    await run(["delete", parentId, "--force"]).catch(() => undefined);
+  }
   return { repliesTo: dep.code === 0 };
 }

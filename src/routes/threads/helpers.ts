@@ -4,7 +4,7 @@ import type { Access, Permission } from "@vercel/board/access";
 import type { BdResult } from "../../bd/transport.ts";
 import { deriveActorSlug } from "../../model/actors.ts";
 import { decodeMessageCursor, encodeOlderCursor } from "../../model/cursors.ts";
-import { createLabels, guardLabelWrite } from "../../model/labels.ts";
+import { guardLabelWrite } from "../../model/labels.ts";
 import { creatorOf } from "../../model/metadata.ts";
 import { isProfileName, wroteAsAuthor } from "../../model/profiles.ts";
 import type {
@@ -314,8 +314,7 @@ export function entryLabels(
   store: BoardStore,
   entry: MessageEntry,
 ): Record<string, string> {
-  const api = createLabels({ namespace: store.codec.namespace });
-  return api.fromBdLabels(entry.row.labels);
+  return store.labels.fromBdLabels(entry.row.labels);
 }
 
 /** A listed row as a message, or null (foreign, corrupt, or no message). */
@@ -354,11 +353,13 @@ export const EMPTY_CURSOR: string = encodeOlderCursor({
 /**
  * Resolve a channel-messages cursor: the composite pair for an empty page, or
  * a message id of this channel, whose sequence the read continues from.
+ * Checks already-loaded `entries` first to avoid a redundant `entryById` spawn.
  */
 export async function resolveFeedSeq(
   store: BoardStore,
   raw: string,
   channel: string,
+  entries?: readonly MessageEntry[],
 ): Promise<number> {
   if (raw === EMPTY_CURSOR) return 0;
   const asMessage = decodeMessageCursor(raw);
@@ -368,7 +369,19 @@ export async function resolveFeedSeq(
       "invalid_cursor",
     );
   }
-  const entry = await store.entryById(asMessage.value);
+  let entry: MessageEntry | null = null;
+  if (entries !== undefined) {
+    for (let i = 0; i < entries.length; i += 1) {
+      const candidate = entries[i]!;
+      if (candidate.row.issue.id === asMessage.value) {
+        entry = candidate;
+        break;
+      }
+    }
+  }
+  if (entry === null) {
+    entry = await store.entryById(asMessage.value);
+  }
   if (entry === null || entry.meta.channel !== channel) {
     throw badRequest(
       `${JSON.stringify(raw)} isn't a cursor on this board`,

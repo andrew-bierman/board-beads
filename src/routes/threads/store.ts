@@ -233,7 +233,24 @@ export function createBoardStore(options: BoardStoreOptions): BoardStore {
     return value === undefined ? null : value;
   };
 
-  const parseCard = (raw: string | null): ActorCard | null => {
+  const identityOfCard = (card: ActorCard): MessageAuthorIdentity => ({
+    by: {
+      actor: card.actorId ?? card.actor,
+      principal: card.principal,
+      profile: card.profile,
+    },
+    view: {
+      kind: card.kind as MessageAuthorIdentity["view"]["kind"],
+      handle: card.handle,
+      name: card.name,
+      avatar: card.avatar,
+      ...(card.via !== undefined && { via: card.via }),
+      ...(card.platform !== undefined && { platform: card.platform }),
+      ...(card.person !== undefined && { person: card.person }),
+    },
+  });
+
+  const parseCardUncached = (raw: string | null): ActorCard | null => {
     if (raw === null) return null;
     let parsed: unknown;
     try {
@@ -283,13 +300,69 @@ export function createBoardStore(options: BoardStoreOptions): BoardStore {
     };
   };
 
+  /**
+   * Parsed actor-card cache tied to `state.assignments.principals` identity
+   * (replaced immutably on `loadState` and `mapIdentity`), eliminating repeated
+   * `JSON.parse` calls on every rendered message, event, and actor query.
+   */
+  let cachedPrincipalsRef: Readonly<Record<string, string>> | null = null;
+  let cachedActorCards: ActorCard[] = [];
+  const cachedBySlug = new Map<
+    string,
+    { raw: string; card: ActorCard; identity: MessageAuthorIdentity }
+  >();
+  const cachedByRaw = new Map<string, ActorCard | null>();
+
+  const ensureCardCache = (): void => {
+    const principals = state.assignments.principals;
+    if (cachedPrincipalsRef === principals) return;
+    cachedPrincipalsRef = principals;
+    cachedActorCards = [];
+    cachedBySlug.clear();
+    cachedByRaw.clear();
+    for (const key in principals) {
+      if (!Object.hasOwn(principals, key) || !key.startsWith("card:")) continue;
+      const raw = principals[key]!;
+      const card = parseCardUncached(raw);
+      cachedByRaw.set(raw, card);
+      if (card === null) continue;
+      cachedActorCards.push(card);
+      cachedBySlug.set(key.slice(5), {
+        raw,
+        card,
+        identity: identityOfCard(card),
+      });
+    }
+  };
+
+  const parseCard = (raw: string | null): ActorCard | null => {
+    if (raw === null) return null;
+    ensureCardCache();
+    const cached = cachedByRaw.get(raw);
+    if (cached !== undefined) return cached;
+    return parseCardUncached(raw);
+  };
+
+  const cachedCardForSlug = (slug: string): ActorCard | null => {
+    const raw = cardRaw(slug);
+    if (raw === null) return null;
+    ensureCardCache();
+    const hit = cachedBySlug.get(slug);
+    if (hit !== undefined && hit.raw === raw) return hit.card;
+    const card = parseCardUncached(raw);
+    if (card !== null) {
+      cachedBySlug.set(slug, { raw, card, identity: identityOfCard(card) });
+    }
+    return card;
+  };
+
   const taskWriteGuard = createTaskWriteGuard({
     store: () => store,
     codec,
     systemActor,
     gate0,
     gating,
-    cardForSlug: (slug) => parseCard(cardRaw(slug)),
+    cardForSlug: cachedCardForSlug,
   });
 
   const store: BoardStore = {
@@ -402,6 +475,7 @@ export function createBoardStore(options: BoardStoreOptions): BoardStore {
         labels,
         authorFor: (slug) => store.authorForSlug(slug),
         bdLabels: entry.row.labels,
+        decodedMeta: entry.meta,
       });
       if (!built.ok) return built;
       const record = taskRecordOf(codec, entry.row.issue.metadata);
@@ -416,13 +490,8 @@ export function createBoardStore(options: BoardStoreOptions): BoardStore {
     },
     state: () => state,
     actorCards: (): ActorCard[] => {
-      const cards: ActorCard[] = [];
-      for (const [key, value] of Object.entries(state.assignments.principals)) {
-        if (!key.startsWith("card:")) continue;
-        const card = parseCard(value);
-        if (card !== null) cards.push(card);
-      }
-      return cards;
+      ensureCardCache();
+      return cachedActorCards.slice();
     },
     parseCard,
     mapIdentity: async (identity: RouteIdentity): Promise<string> => {
@@ -444,7 +513,7 @@ export function createBoardStore(options: BoardStoreOptions): BoardStore {
         ) {
           const slug = state.assignments.principals[above];
           if (slug === undefined) continue;
-          const parentCard = parseCard(cardRaw(slug));
+          const parentCard = cachedCardForSlug(slug);
           if (parentCard?.avatar) return parentCard.avatar;
         }
         return null;
@@ -563,24 +632,16 @@ export function createBoardStore(options: BoardStoreOptions): BoardStore {
     },
     authorForSlug: (slug: string | null): MessageAuthorIdentity | null => {
       if (slug === null) return null;
-      const card = parseCard(cardRaw(slug));
+      const raw = cardRaw(slug);
+      if (raw === null) return null;
+      ensureCardCache();
+      const hit = cachedBySlug.get(slug);
+      if (hit !== undefined && hit.raw === raw) return hit.identity;
+      const card = parseCardUncached(raw);
       if (card === null) return null;
-      return {
-        by: {
-          actor: card.actorId ?? card.actor,
-          principal: card.principal,
-          profile: card.profile,
-        },
-        view: {
-          kind: card.kind as MessageAuthorIdentity["view"]["kind"],
-          handle: card.handle,
-          name: card.name,
-          avatar: card.avatar,
-          ...(card.via !== undefined && { via: card.via }),
-          ...(card.platform !== undefined && { platform: card.platform }),
-          ...(card.person !== undefined && { person: card.person }),
-        },
-      };
+      const identity = identityOfCard(card);
+      cachedBySlug.set(slug, { raw, card, identity });
+      return identity;
     },
     nextSeq: async (): Promise<number> => {
       state.seq += 1;
