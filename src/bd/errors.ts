@@ -148,6 +148,10 @@ function asRecord(value: unknown): Record<string, unknown> | null {
   return value as Record<string, unknown>;
 }
 
+const LABEL_TARGET_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
+const ERROR_LINE_RE = /^error\b/i;
+const WARNING_PREFIX_RE = /^(warning|fix|or):/i;
+
 /**
  * Extract the payload from bd's {"data": ..., "schema_version": ...} JSON
  * envelope, tolerating non-envelope bytes: non-JSON output and JSON without
@@ -159,14 +163,41 @@ export function unwrapEnvelope(raw: string): {
   raw: string;
   envelope: boolean;
 } {
-  const text = raw.trim();
-  const unparseable = { data: undefined, raw, envelope: false };
-  if (!text.startsWith("{") && !text.startsWith("[")) return unparseable;
+  const len = raw.length;
+  let start = 0;
+  let hasNonJsonWhitespace = false;
+  while (start < len) {
+    const code = raw.charCodeAt(start);
+    if (code === 32 || code === 10 || code === 13 || code === 9) {
+      start += 1;
+      continue;
+    }
+    if (code < 0x80) break;
+    if (raw[start]!.trim() === "") {
+      hasNonJsonWhitespace = true;
+      start += 1;
+      continue;
+    }
+    break;
+  }
+  if (start >= len) return { data: undefined, raw, envelope: false };
+  const first = raw.charCodeAt(start);
+  if (first !== 123 && first !== 91) {
+    return { data: undefined, raw, envelope: false };
+  }
+  if (
+    !hasNonJsonWhitespace &&
+    raw.charCodeAt(len - 1) >= 0x80 &&
+    raw[len - 1]!.trim() === ""
+  ) {
+    hasNonJsonWhitespace = true;
+  }
   let parsed: unknown;
   try {
-    parsed = JSON.parse(text);
+    // JSON.parse natively skips ASCII JSON whitespace without copying multi-MB payloads.
+    parsed = JSON.parse(hasNonJsonWhitespace ? raw.trim() : raw);
   } catch {
-    return unparseable;
+    return { data: undefined, raw, envelope: false };
   }
   const record = asRecord(parsed);
   if (record && record.data !== undefined) {
@@ -195,7 +226,7 @@ export function commandLabel(args: readonly string[]): string {
   if (
     words[0] !== "create" &&
     target !== undefined &&
-    /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/.test(target)
+    LABEL_TARGET_RE.test(target)
   ) {
     words.push(target);
   }
@@ -207,20 +238,35 @@ export function commandLabel(args: readonly string[]): string {
  * else its first line that isn't an operator warning (bd prints those ahead
  * of the failure).
  */
-function failureText(stdout: string, stderr: string): string {
-  const error = asRecord(unwrapEnvelope(stdout).data)?.error;
+function failureText(
+  stdout: string,
+  stderr: string,
+  envelopeData: unknown,
+): string {
+  const error = asRecord(envelopeData)?.error;
   if (typeof error === "string") return error;
   const nested = asRecord(error)?.message;
   if (typeof nested === "string") return nested;
-  const lines = `${stderr}\n${stdout}`
-    .split("\n")
-    .map((entry) => entry.trim())
-    .filter((entry) => entry !== "");
-  return (
-    lines.find((entry) => /^error\b/i.test(entry)) ??
-    lines.find((entry) => !/^(warning|fix|or):/i.test(entry)) ??
-    ""
-  );
+  let fallback = "";
+  for (const source of [stderr, stdout]) {
+    if (source === "") continue;
+    let start = 0;
+    const len = source.length;
+    while (start <= len) {
+      const nl = source.indexOf("\n", start);
+      const end = nl === -1 ? len : nl;
+      const line = source.slice(start, end).trim();
+      if (line !== "") {
+        if (ERROR_LINE_RE.test(line)) return line;
+        if (fallback === "" && !WARNING_PREFIX_RE.test(line)) {
+          fallback = line;
+        }
+      }
+      if (nl === -1) break;
+      start = nl + 1;
+    }
+  }
+  return fallback;
 }
 
 /**
@@ -228,11 +274,11 @@ function failureText(stdout: string, stderr: string): string {
  * exit 1 whose stdout envelope carries code "events_journal_truncated" and
  * the retained window.
  */
-function truncationEnvelope(stdout: string): {
+function truncationEnvelope(envelopeData: unknown): {
   floor: number;
   head: number | null;
 } | null {
-  const record = asRecord(unwrapEnvelope(stdout).data);
+  const record = asRecord(envelopeData);
   if (!record || record.code !== "events_journal_truncated") return null;
   if (typeof record.floor !== "number") return null;
   return {
@@ -269,8 +315,6 @@ export function classifyBdExit(
   const verb = args[0] ?? "";
   const command = ["bd", ...args].join(" ");
   const label = commandLabel(args);
-  const said = failureText(stdout, stderr);
-  const body = `${stdout}\n${stderr}`;
   if (code === 13) {
     return new BdLostGuardError({
       command,
@@ -280,6 +324,8 @@ export function classifyBdExit(
       message: `${label}: guard precondition no longer held (exit 13)`,
     });
   }
+  const envelopeData = unwrapEnvelope(stdout).data;
+  const said = failureText(stdout, stderr, envelopeData);
   if (code === 14) {
     return new BdFrozenError({
       command,
@@ -290,7 +336,7 @@ export function classifyBdExit(
     });
   }
   if (code === 1) {
-    const truncated = truncationEnvelope(stdout);
+    const truncated = truncationEnvelope(envelopeData);
     if (truncated) {
       return new BdJournalTruncatedError({
         command,
@@ -302,6 +348,7 @@ export function classifyBdExit(
         message: `${label}: events journal truncated: checkpoint is below the retained window (floor ${truncated.floor})`,
       });
     }
+    const body = `${stdout}\n${stderr}`;
     if (verb === "unclaim" && UNCLAIM_GUARD_PATTERN.test(body)) {
       return new BdLostGuardError({
         command,
