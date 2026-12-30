@@ -16,7 +16,7 @@ concurrency:
 jobs:
   node-e2e:
     name: node-e2e (${{ matrix.engine }})
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
     # The script reports a stuck step or a leaked handle itself, well inside this.
     timeout-minutes: 15
     strategy:
