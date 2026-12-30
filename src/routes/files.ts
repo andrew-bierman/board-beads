@@ -157,8 +157,10 @@ export function fsBlobStore(dir: string): BlobStore {
       }
     },
     async head(key) {
+      const path = pathOf(key);
       try {
-        return { size: (await stat(pathOf(key))).size };
+        const info = await stat(path);
+        return info.isFile() ? { size: info.size } : null;
       } catch {
         return null;
       }
@@ -174,8 +176,18 @@ export function memoryBlobStore(): BlobStore {
       files.set(key, { data: data.slice(), contentType });
     },
     get: async (key) => files.get(key) ?? null,
+    head: async (key) => {
+      const found = files.get(key);
+      return found === undefined ? null : { size: found.data.byteLength };
+    },
   };
 }
+
+export {
+  type DirectUploadsOptions,
+  type DirectUploadsResult,
+  withDirectUploads,
+} from "./files/direct-uploads.ts";
 
 const dataKey = (id: string): string => `board/attachments/${id}`;
 const metaKey = (id: string): string => `board/attachments/${id}.json`;

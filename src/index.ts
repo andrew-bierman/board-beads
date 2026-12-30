@@ -6,8 +6,11 @@ export {
 export {
   ATTACHMENT_BYTES_MAX,
   type BlobStore,
+  type DirectUploadsOptions,
+  type DirectUploadsResult,
   fsBlobStore,
   memoryBlobStore,
+  withDirectUploads,
 } from "./routes/files.ts";
 export {
   type Bridge,
